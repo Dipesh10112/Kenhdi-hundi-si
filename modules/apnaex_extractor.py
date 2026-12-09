@@ -315,12 +315,27 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
 
     ordered = []
     seen = set()
-    for u in (matched_non_drm + active_non_drm + matched_drm + active_drm + legacy_links):
+    # Keep top candidates from EACH category so multiple DRM qualities never push out legacy/download_link fallbacks
+    candidate_pool = (
+        (matched_non_drm + active_non_drm)[:4]
+        + (matched_drm + active_drm)[:3]
+        + legacy_links[:3]
+    )
+    for u in candidate_pool:
         if u not in seen:
             seen.add(u)
             ordered.append(u)
 
-    return "||".join(ordered[:6]) if ordered else ""
+    return "||".join(ordered) if ordered else ""
+
+
+def _has_active_non_drm(urls: list[str]) -> bool:
+    return any(
+        "/uploadvideo" not in u.lower()
+        and "/drm/" not in u.lower()
+        and "drm-hls" not in u.lower()
+        for u in urls
+    )
 
 
 async def resolve_single_video_url(
@@ -340,10 +355,10 @@ async def resolve_single_video_url(
     if item_data:
         _add_urls(extract_best_video_url(item_data, preferred_resolution=preferred_resolution))
 
-    # If we already have a non-legacy active link from item_data, return immediately
-    if any("/uploadvideo" not in u.lower() for u in collected_urls):
-        res_str = "||".join(collected_urls[:6])
-        LOGGER.info(f"[VideoURL Direct] id={video_id} -> {res_str[:95]}")
+    # Only short-circuit from item_data if we already have an active non-DRM stream
+    if _has_active_non_drm(collected_urls):
+        res_str = "||".join(collected_urls[:8])
+        LOGGER.info(f"[VideoURL Direct] id={video_id} -> {res_str[:160]}")
         return res_str
 
     if video_id:
@@ -363,16 +378,22 @@ async def resolve_single_video_url(
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
-                if any("/uploadvideo" not in u.lower() for u in collected_urls):
+                if _has_active_non_drm(collected_urls):
                     break
 
     if collected_urls:
-        # Prioritize non-legacy URLs first while keeping legacy URLs as final fallback
-        non_legacy = [u for u in collected_urls if "/uploadvideo" not in u.lower()]
+        non_drm = [
+            u for u in collected_urls
+            if "/uploadvideo" not in u.lower() and "/drm/" not in u.lower() and "drm-hls" not in u.lower()
+        ]
+        drm = [
+            u for u in collected_urls
+            if "/drm/" in u.lower() or "drm-hls" in u.lower()
+        ]
         legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
-        final_list = (non_legacy + legacy)[:6]
+        final_list = (non_drm[:4] + drm[:3] + legacy[:3])
         res_str = "||".join(final_list)
-        LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:95]}")
+        LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:160]}")
         return res_str
 
     LOGGER.error(f"[VideoURL Failed] No URL found for video_id={video_id}")

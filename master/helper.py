@@ -194,17 +194,25 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
         for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
             urls.append(f"{base_host}{non_drm_dir}/{fname}{query}")
 
-        uuid_match = re.search(r"(/drm/[0-9a-fA-F-]{36})", path)
+        uuid_match = re.search(r"/drm/([0-9a-fA-F-]{36})", path)
         if uuid_match:
-            uuid_root = uuid_match.group(1)
+            uuid_id = uuid_match.group(1)
+            uuid_root = f"/drm/{uuid_id}"
+            vid_root = f"/videos/{uuid_id}"
             for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
                 urls.append(f"{base_host}{uuid_root}/{fname}{query}")
+                urls.append(f"{base_host}{vid_root}/{fname}{query}")
             for q in qualities:
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/master.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/index.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/playlist.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/hls/master.m3u8{query}")
+                urls.append(f"{base_host}{uuid_root}/{q}/hls/index.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/index.m3u8{query}")
+                urls.append(f"{base_host}{vid_root}/{q}/hls/master.m3u8{query}")
+                urls.append(f"{base_host}{vid_root}/{q}/hls/index.m3u8{query}")
+                urls.append(f"{base_host}{vid_root}/{q}/master.m3u8{query}")
+                urls.append(f"{base_host}{vid_root}/{q}/index.m3u8{query}")
 
     if "/master-" in path:
         if not path.lower().endswith(".m3u8"):
@@ -420,7 +428,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 raw_candidates = _generate_candidate_urls(clean_url, resolution=resolution)
                 verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)
                 if not verified_hits:
-                    last_err = f"{probe_status} on {clean_url[:80]}"
+                    last_err = f"{probe_status} on {clean_url[:160]}"
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
                     # If blocked by non-404 (e.g. 403/timeout/TLS), still attempt mobile ffmpeg/yt-dlp on primary URL
                     if "404" not in probe_status:
