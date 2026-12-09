@@ -105,9 +105,9 @@ THUMBNAIL_OPTIONS = """<b>🖼 Custom Video Thumbnail (Optional)</b>
 
 Send a direct image URL (<code>https://...</code>) for video thumbnails, or send <code>no</code> for auto-generated thumbnail:"""
 
-GROUP_SETUP = """<b>👥 Target Forum Group ID</b>
+GROUP_SETUP = """<b>👥 Target Group / Channel ID</b>
 
-Send the Telegram <b>Group / Supergroup ID</b> (e.g. <code>-1001234567890</code>) where Topics are enabled and the bot is Admin:"""
+Send the Telegram <b>Group / Supergroup ID</b> (with Topics enabled) <b>OR Channel ID</b> (e.g. <code>-1001234567890</code>) where the bot is Admin:"""
 
 CONFIRM_CONFIG = """✅ <b>Batch Configuration Saved!</b>
 

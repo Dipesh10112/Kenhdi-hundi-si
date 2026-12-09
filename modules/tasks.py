@@ -42,6 +42,10 @@ TOPIC_LOCKS: dict[str, asyncio.Lock] = {}
 TOPIC_MEM_CACHE: dict[str, int] = {}
 TOPIC_THUMB_LOCKS: dict[str, asyncio.Lock] = {}
 TOPIC_THUMB_POSTED: set[str] = set()
+TOPIC_HEADER_LOCKS: dict[str, asyncio.Lock] = {}
+TOPIC_HEADER_POSTED: set[str] = set()
+CHAT_IS_FORUM_CACHE: dict[int, bool] = {}
+CHANNEL_LAST_TOPIC: dict[str, str] = {}
 
 ERROR_URL_MARKERS = (
     "error",
@@ -96,6 +100,10 @@ async def delete_batch_data(course_id, chat_id=None) -> dict:
         thumb_keys = [k for k in TOPIC_THUMB_POSTED if k.startswith(f"{target_chat}:")]
         for k in thumb_keys:
             TOPIC_THUMB_POSTED.discard(k)
+        header_keys = [k for k in TOPIC_HEADER_POSTED if k.startswith(f"{target_chat}:")]
+        for k in header_keys:
+            TOPIC_HEADER_POSTED.discard(k)
+        CHANNEL_LAST_TOPIC.pop(str(target_chat), None)
 
     save_dir = os.path.join("downloads", cid)
     try:
@@ -276,6 +284,89 @@ async def _maybe_await(val):
     if inspect.isawaitable(val):
         return await val
     return val
+
+
+async def _chat_supports_topics(bot, chat_id) -> bool:
+    """Return True if target chat is a Telegram Forum Supergroup, False for Channels / non-forum groups."""
+    if not chat_id:
+        return False
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    if cid in CHAT_IS_FORUM_CACHE:
+        return CHAT_IS_FORUM_CACHE[cid]
+    try:
+        chat = await bot.get_chat(cid)
+        is_forum = bool(getattr(chat, "is_forum", False))
+        CHAT_IS_FORUM_CACHE[cid] = is_forum
+        return is_forum
+    except Exception:
+        return False
+
+
+async def _ensure_topic_header_text(
+    bot,
+    chat_id,
+    course_name: str,
+    forum_title: str,
+    subject_name: str = "",
+    forum_id: int | None = None,
+    course_id="",
+) -> None:
+    """Post Batch Name + Topic Name as a text message before the first lecture of a topic (Group & Channel)."""
+    if not chat_id:
+        return
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return
+
+    clean_topic = " ".join(str(forum_title or "General").split()).strip()
+    clean_batch = " ".join(str(course_name or "Batch").split()).strip()
+    clean_sub = " ".join(str(subject_name or "").split()).strip()
+
+    if forum_id and int(forum_id) > 1:
+        cache_key = f"{cid}:{int(forum_id)}"
+        if cache_key in TOPIC_HEADER_POSTED:
+            return
+        lock = TOPIC_HEADER_LOCKS.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            if cache_key in TOPIC_HEADER_POSTED:
+                return
+            lines = [
+                f"📚 <b>Batch:</b> {html.escape(clean_batch)}",
+                f"📂 <b>Topic:</b> {html.escape(clean_topic)}",
+            ]
+            if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
+                lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
+            try:
+                await bot.send_message(
+                    chat_id=cid,
+                    text="\n".join(lines),
+                    message_thread_id=int(forum_id),
+                )
+                TOPIC_HEADER_POSTED.add(cache_key)
+            except Exception as he:
+                LOGGER.warning(f"Could not post forum topic header for '{clean_topic}': {he}")
+    else:
+        channel_key = f"{cid}:{course_id}"
+        norm_topic = clean_topic.lower()
+        lock = TOPIC_HEADER_LOCKS.setdefault(channel_key, asyncio.Lock())
+        async with lock:
+            if CHANNEL_LAST_TOPIC.get(channel_key) == norm_topic:
+                return
+            lines = [
+                f"📚 <b>Batch:</b> {html.escape(clean_batch)}",
+                f"📂 <b>Topic:</b> {html.escape(clean_topic)}",
+            ]
+            if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
+                lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
+            try:
+                await bot.send_message(chat_id=cid, text="\n".join(lines))
+                CHANNEL_LAST_TOPIC[channel_key] = norm_topic
+            except Exception as he:
+                LOGGER.warning(f"Could not post channel topic header for '{clean_topic}': {he}")
 
 
 async def _get_or_create_forum_topic(bot, chat_id, topic_title: str) -> int | None:
@@ -590,26 +681,49 @@ async def process_single_item(
         log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
 
     forum_title = _resolve_forum_topic_title(subjectname, topicname, chapter_name)
-    if not forum_id or int(forum_id) <= 1:
-        forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title)
+    is_forum_chat = await _chat_supports_topics(bot, chat_id)
 
-    if not forum_id or int(forum_id) <= 1:
-        LOGGER.error(f"[Strict Topic Routing] Could not resolve Forum Topic for '{forum_title}' — aborting General dump!")
-        counters["failed"] += 1
-        await _notify_failed_file(
-            bot,
-            course_id,
-            name,
-            reason=f"Could not create Forum Topic '{forum_title}'",
-            url_preview=url_data.get("url", ""),
-            log_forum_id=log_forum_id,
+    if is_forum_chat:
+        if not forum_id or int(forum_id) <= 1:
+            forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title)
+
+        if not forum_id or int(forum_id) <= 1:
+            LOGGER.error(f"[Strict Topic Routing] Could not resolve Forum Topic for '{forum_title}' — aborting General dump!")
+            counters["failed"] += 1
+            await _notify_failed_file(
+                bot,
+                course_id,
+                name,
+                reason=f"Could not create Forum Topic '{forum_title}'",
+                url_preview=url_data.get("url", ""),
+                log_forum_id=log_forum_id,
+            )
+            return False
+
+        target_thread_id: int | None = int(forum_id)
+        await _ensure_topic_thumbnail(
+            bot, chat_id, target_thread_id, thumb, course_name, course_id
         )
-        return False
-
-    target_thread_id = int(forum_id)
-    await _ensure_topic_thumbnail(
-        bot, chat_id, target_thread_id, thumb, course_name, course_id
-    )
+        await _ensure_topic_header_text(
+            bot,
+            chat_id,
+            course_name,
+            forum_title,
+            subject_name=subjectname,
+            forum_id=target_thread_id,
+            course_id=course_id,
+        )
+    else:
+        target_thread_id = None
+        await _ensure_topic_header_text(
+            bot,
+            chat_id,
+            course_name,
+            forum_title,
+            subject_name=subjectname,
+            forum_id=None,
+            course_id=course_id,
+        )
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     video_caption, pdf_caption = _format_item_captions(
         style_key, name, course_name, subjectname, topicname, ts_str, credit
@@ -687,12 +801,14 @@ async def process_single_item(
                     f"https://www.youtube.com/watch?v={yt_video_id}",
                     f"https://www.youtube.com/watch?v={yt_video_id}"
                 )
-                sent_msg = await bot.send_message(
+                yt_kwargs = dict(
                     chat_id=int(chat_id),
                     text=msg.YT_VIDEO_CAPTION + f"\n\n📚 <b>Subject:</b> {html.escape(subjectname)}\n🗂 <b>Topic:</b> {html.escape(topicname)}\n<b>{html.escape(name)}</b>",
                     reply_markup=kb,
-                    message_thread_id=target_thread_id,
                 )
+                if target_thread_id and int(target_thread_id) > 1:
+                    yt_kwargs["message_thread_id"] = int(target_thread_id)
+                sent_msg = await bot.send_message(**yt_kwargs)
                 await db_instance.save_msg_id(primary_url, sent_msg.id)
                 await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
                 counters["video"] += 1
@@ -705,7 +821,13 @@ async def process_single_item(
 
             try:
                 filename = await helper.download_video(
-                    url, name, save_dir, credit, progress_cb=progress_cb, resolution=resolution
+                    url,
+                    name,
+                    save_dir,
+                    credit,
+                    progress_cb=progress_cb,
+                    resolution=resolution,
+                    api_base=url_data.get("api_base", ""),
                 )
                 if is_batch_stopped(course_id):
                     return False
@@ -777,14 +899,16 @@ async def process_single_item(
                                 f"📦 <code>{helper._format_bytes(cur)} / {helper._format_bytes(tot)}</code>"
                             )
 
-                    prog = await bot.send_document(
+                    pdf_send_kwargs = dict(
                         chat_id=int(chat_id),
                         document=pdf_path,
                         caption=pdf_caption,
                         file_name=f"{name}.pdf",
-                        message_thread_id=target_thread_id,
                         progress=_pdf_up_progress,
                     )
+                    if target_thread_id and int(target_thread_id) > 1:
+                        pdf_send_kwargs["message_thread_id"] = int(target_thread_id)
+                    prog = await bot.send_document(**pdf_send_kwargs)
                     await _copy_to_log_group(bot, prog, primary_url, log_forum_id)
 
                     await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
@@ -841,13 +965,15 @@ async def process_single_item(
                     f"🛠 <i>Powered by <b>{DEV_BRAND}</b></i>"
                 )
 
-                prog = await bot.send_document(
+                quiz_send_kwargs = dict(
                     chat_id=int(chat_id),
                     document=html_path,
                     caption=quiz_caption,
                     file_name=f"{name}.html",
-                    message_thread_id=target_thread_id,
                 )
+                if target_thread_id and int(target_thread_id) > 1:
+                    quiz_send_kwargs["message_thread_id"] = int(target_thread_id)
+                prog = await bot.send_document(**quiz_send_kwargs)
                 await _copy_to_log_group(bot, prog, primary_url, log_forum_id)
 
                 await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
@@ -955,6 +1081,8 @@ async def start_live_stream_batch(
 
     batch_key = str(course_id).strip()
     STOP_FLAGS[batch_key] = False
+    if chat_id:
+        CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
         "name": course_name,
         "chat_id": chat_id,
@@ -1060,11 +1188,21 @@ async def start_live_stream_batch(
             topc = item.get("topicName", "General")
             chap = item.get("chapterName", "")
             forum_title = _resolve_forum_topic_title(subj, topc, chap)
-            forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title)
+            is_forum_chat = await _chat_supports_topics(bot, chat_id)
+            forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title) if is_forum_chat else None
             if forum_id:
                 await _ensure_topic_thumbnail(
                     bot, chat_id, forum_id, thumb, course_name, course_id
                 )
+            await _ensure_topic_header_text(
+                bot,
+                chat_id,
+                course_name,
+                forum_title,
+                subject_name=subj,
+                forum_id=forum_id,
+                course_id=course_id,
+            )
 
             if forum_id and forum_id != live_state.get("active_topic_id"):
                 old_t_msg = live_state.get("topic_status_msg")
@@ -1191,6 +1329,8 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
 
     batch_key = str(course_id).strip()
     STOP_FLAGS[batch_key] = False
+    if chat_id:
+        CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
         "name": course_name,
         "chat_id": chat_id,

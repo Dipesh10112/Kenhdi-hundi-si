@@ -20,9 +20,9 @@ async def check_and_send_from_db(
     forum_id=None,
     is_pdf: bool = False,
 ):
-    """Check if a file is already uploaded in LOG_CHANNEL DB and forward it into the Subject Forum Topic."""
+    """Check if a file is already uploaded in LOG_CHANNEL DB and forward it into the target Forum Topic or Channel."""
     try:
-        if not Config.LOG_GROUP_ID or not forum_id or int(forum_id) <= 1:
+        if not Config.LOG_GROUP_ID:
             return False
 
         file_data = await db_instance.get_msg_id(url)
@@ -30,13 +30,15 @@ async def check_and_send_from_db(
             msg_id = int(file_data)
             target_caption = pdf_caption if is_pdf else video_caption
             try:
-                await bot.copy_message(
-                    chat_id=int(group_id),
-                    from_chat_id=int(Config.LOG_GROUP_ID),
-                    message_id=msg_id,
-                    caption=target_caption,
-                    message_thread_id=int(forum_id),
-                )
+                copy_kwargs = {
+                    "chat_id": int(group_id),
+                    "from_chat_id": int(Config.LOG_GROUP_ID),
+                    "message_id": msg_id,
+                    "caption": target_caption,
+                }
+                if forum_id and int(forum_id) > 1:
+                    copy_kwargs["message_thread_id"] = int(forum_id)
+                await bot.copy_message(**copy_kwargs)
                 return True
             except FloodWait as e:
                 LOGGER.warning(f"FloodWait: Sleeping {e.value}s")

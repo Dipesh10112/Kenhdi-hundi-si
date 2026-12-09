@@ -2,7 +2,7 @@
 modules/manager.py - Group/topic management
 Fixed argument order in save_topic(GROUP_ID, subjectname, forum_id) & duplicate topic prevention
 """
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, ChatMemberStatus
 from pyrogram.errors import ChatAdminRequired, ChatWriteForbidden
 from master.database import db_instance
 from logger import LOGGER
@@ -35,17 +35,20 @@ async def set_chat(bot, GROUP_ID, editable1):
         chat = await bot.get_chat(int(GROUP_ID))
         bot_member = await bot.get_chat_member(int(GROUP_ID), (await bot.get_me()).id)
 
-        if chat.type in [ChatType.GROUP, ChatType.SUPERGROUP]:
-            if bot_member.privileges:
+        if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
+            is_admin = bool(getattr(bot_member, "privileges", None)) or (
+                getattr(bot_member, "status", None) in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+            )
+            if is_admin:
                 return True
             else:
                 await editable1.edit_text(
-                    "<b>❌ Bot needs admin permissions in the group!</b>"
+                    "<b>❌ Bot needs admin permissions in the group/channel!</b>"
                 )
                 return False
         else:
             await editable1.edit_text(
-                "<b>❌ Invalid group ID. Please provide a valid group/supergroup ID.</b>"
+                "<b>❌ Invalid chat ID. Please provide a valid Group, Supergroup, or Channel ID.</b>"
             )
             return False
     except ChatAdminRequired:

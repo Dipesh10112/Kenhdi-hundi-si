@@ -98,34 +98,71 @@ def _find_downloaded_file(save_dir: str, video_name: str) -> str | None:
     return None
 
 
-def _build_classx_headers(stream_url: str) -> tuple[dict, str, str]:
-    """Build dynamic Referer & Origin headers for ClassX v2 / AppX CDN."""
-    referer = "https://web.classx.co.in/"
-    origin = "https://web.classx.co.in"
-
-    match = re.search(r"/videos/([a-zA-Z0-9_-]+)-data/", stream_url)
-    if match:
-        tenant = match.group(1)
-        origin = f"https://{tenant}.classx.co.in"
-        referer = f"{origin}/"
-
+def _build_classx_header_profiles(stream_url: str, api_base: str = "") -> list[tuple[dict, str, str]]:
+    """Build ordered header profiles (App Web Referer -> web.classx.co.in -> okhttp mobile) for ClassX CDNs."""
     ua = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
-    headers_dict = {
-        "User-Agent": ua,
-        "Referer": referer,
-        "Origin": origin,
+    profiles = []
+    seen_refs = set()
+
+    def _add_web_profile(origin_url: str):
+        origin_clean = origin_url.rstrip("/")
+        if origin_clean in seen_refs:
+            return
+        seen_refs.add(origin_clean)
+        ref = f"{origin_clean}/"
+        h_dict = {
+            "User-Agent": ua,
+            "Referer": ref,
+            "Origin": origin_clean,
+            "Accept": "*/*",
+        }
+        h_str = (
+            f"User-Agent: {ua}\r\n"
+            f"Referer: {ref}\r\n"
+            f"Origin: {origin_clean}\r\n"
+            f"Accept: */*\r\n"
+        )
+        profiles.append((h_dict, h_str, ref))
+
+    match = re.search(r"/videos/([a-zA-Z0-9_-]+)-data/", stream_url)
+    if match:
+        _add_web_profile(f"https://{match.group(1)}.classx.co.in")
+
+    if api_base:
+        parsed_api = urlparse(api_base if api_base.startswith("http") else f"https://{api_base}")
+        if parsed_api.netloc:
+            host = parsed_api.netloc
+            if "api." in host:
+                web_host = re.sub(r"api(?=\.)", "", host, count=1)
+                _add_web_profile(f"https://{web_host}")
+            _add_web_profile(f"https://{host}")
+
+    _add_web_profile("https://web.classx.co.in")
+
+    mobile_dict = {
+        "User-Agent": "okhttp/4.9.1",
+        "Client-Service": "Appx",
+        "Auth-Key": "appxapi",
+        "source": "website",
         "Accept": "*/*",
     }
-    headers_str = (
-        f"User-Agent: {ua}\r\n"
-        f"Referer: {referer}\r\n"
-        f"Origin: {origin}\r\n"
-        f"Accept: */*\r\n"
+    mobile_str = (
+        "User-Agent: okhttp/4.9.1\r\n"
+        "Client-Service: Appx\r\n"
+        "Auth-Key: appxapi\r\n"
+        "source: website\r\n"
+        "Accept: */*\r\n"
     )
-    return headers_dict, headers_str, referer
+    profiles.append((mobile_dict, mobile_str, ""))
+    return profiles
+
+
+def _build_classx_headers(stream_url: str, api_base: str = "") -> tuple[dict, str, str]:
+    """Return primary header profile for ClassX v2 / AppX CDN."""
+    return _build_classx_header_profiles(stream_url, api_base=api_base)[0]
 
 
 def _ordered_quality_list(resolution: str = "best") -> tuple[str, ...]:
@@ -150,21 +187,22 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
 
     if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
         parent_dir = path.rsplit("/", 1)[0]
-        urls.append(f"{base_host}{parent_dir}/master.m3u8{query}")
-        urls.append(f"{base_host}{parent_dir}/index.m3u8{query}")
+        for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+            urls.append(f"{base_host}{parent_dir}/{fname}{query}")
 
         non_drm_dir = parent_dir.replace("/drm-hls", "/hls").replace("/drm/", "/videos/")
-        urls.append(f"{base_host}{non_drm_dir}/master.m3u8{query}")
-        urls.append(f"{base_host}{non_drm_dir}/index.m3u8{query}")
+        for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+            urls.append(f"{base_host}{non_drm_dir}/{fname}{query}")
 
         uuid_match = re.search(r"(/drm/[0-9a-fA-F-]{36})", path)
         if uuid_match:
             uuid_root = uuid_match.group(1)
-            urls.append(f"{base_host}{uuid_root}/master.m3u8{query}")
-            urls.append(f"{base_host}{uuid_root}/index.m3u8{query}")
+            for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+                urls.append(f"{base_host}{uuid_root}/{fname}{query}")
             for q in qualities:
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/master.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/index.m3u8{query}")
+                urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/playlist.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/hls/master.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/index.m3u8{query}")
 
@@ -185,33 +223,44 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
     return unique_urls
 
 
-async def _verify_working_candidate_urls(candidate_urls: list[str], headers_dict: dict) -> list[str]:
-    """Sequentially probe candidate URLs and return responsive URLs (or empty list if all 404)."""
+async def _verify_working_candidate_urls(
+    candidate_urls: list[str], header_profiles: list[tuple[dict, str, str]]
+) -> tuple[list[tuple[str, dict, str, str]], str]:
+    """Probe candidate URLs across header profiles without sending Range on playlists; return hits + last status."""
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
 
     timeout = aiohttp.ClientTimeout(total=10, connect=5)
     connector = aiohttp.TCPConnector(ssl=ssl_ctx)
-    probe_headers = {**headers_dict, "Range": "bytes=0-512"}
 
-    valid_urls = []
+    valid_hits = []
+    last_status = "No response"
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             for cand in candidate_urls:
-                try:
-                    async with session.get(cand, headers=probe_headers, allow_redirects=True) as resp:
-                        ctype = resp.headers.get("Content-Type", "").lower()
-                        if resp.status in (200, 206) and "text/html" not in ctype:
-                            LOGGER.info(f"[URL Probe OK] HTTP {resp.status} -> {cand[:95]}")
-                            valid_urls.append(cand)
-                            break
-                except Exception:
-                    pass
+                is_direct_media = cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm", ".ts"))
+                for h_dict, h_str, ref in header_profiles:
+                    probe_headers = {**h_dict, "Range": "bytes=0-512"} if is_direct_media else dict(h_dict)
+                    try:
+                        async with session.get(cand, headers=probe_headers, allow_redirects=True) as resp:
+                            ctype = resp.headers.get("Content-Type", "").lower()
+                            last_status = f"HTTP {resp.status}"
+                            if resp.status in (200, 206) and "text/html" not in ctype:
+                                LOGGER.info(f"[URL Probe OK] HTTP {resp.status} -> {cand[:95]}")
+                                valid_hits.append((cand, h_dict, h_str, ref))
+                                return valid_hits, last_status
+                            # Only retry other header profiles on auth/forbidden responses
+                            if resp.status not in (401, 403):
+                                break
+                    except Exception as e:
+                        last_status = f"{type(e).__name__}"
+                        break
     except Exception as e:
+        last_status = f"{type(e).__name__}: {e}"
         LOGGER.error(f"URL probe session error: {e}")
 
-    return valid_urls
+    return valid_hits, last_status
 
 
 async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float, progress_cb, stop_event: asyncio.Event):
@@ -264,6 +313,14 @@ async def _run_fast_ytdlp(
     if res_digits.isdigit() and not is_direct_file:
         format_flag = f'-f "bestvideo[height<={res_digits}]+bestaudio/best[height<={res_digits}]/best" '
 
+    referer_flag = f'--referer {shlex.quote(referer)} ' if referer else ''
+    origin_val = headers_dict.get("Origin", "")
+    origin_flag = f'--add-header "Origin:{origin_val}" ' if origin_val else ''
+    extra_hdrs = ""
+    for hk in ("Client-Service", "Auth-Key", "source"):
+        if headers_dict.get(hk):
+            extra_hdrs += f'--add-header "{hk}:{headers_dict[hk]}" '
+
     cmd_ytdlp = (
         f'yt-dlp --no-part --no-check-certificate --no-warnings '
         f'--concurrent-fragments 16 '
@@ -271,9 +328,9 @@ async def _run_fast_ytdlp(
         f'--retries 2 --fragment-retries 2 '
         f'{format_flag}'
         f'{aria_flags}'
-        f'--referer {shlex.quote(referer)} '
+        f'{referer_flag}'
         f'--add-header "User-Agent:{headers_dict["User-Agent"]}" '
-        f'--add-header "Origin:{headers_dict["Origin"]}" '
+        f'{origin_flag}{extra_hdrs}'
         f'--merge-output-format mkv '
         f'-o {safe_out} {safe_url}'
     )
@@ -333,7 +390,7 @@ async def _run_ffmpeg_hls(
     return False, err
 
 
-async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best"):
+async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best", api_base=""):
     try:
         video_name = await sanitize_name(name)
         os.makedirs(save_dir, exist_ok=True)
@@ -354,27 +411,33 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if "*" in raw_url and not is_yt:
                 clean_url, dec_key = raw_url.split("*", 1)
 
-            headers_dict, headers_arg, referer = _build_classx_headers(clean_url)
+            header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base)
 
             if is_yt:
-                verified_urls = [clean_url]
+                h_dict, h_str, ref = header_profiles[0]
+                verified_hits = [(clean_url, h_dict, h_str, ref)]
             else:
                 raw_candidates = _generate_candidate_urls(clean_url, resolution=resolution)
-                verified_urls = await _verify_working_candidate_urls(raw_candidates, headers_dict)
-                if not verified_urls:
-                    last_err = f"404 Not Found on {clean_url[:80]}"
+                verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)
+                if not verified_hits:
+                    last_err = f"{probe_status} on {clean_url[:80]}"
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
-                    continue
+                    # If blocked by non-404 (e.g. 403/timeout/TLS), still attempt mobile ffmpeg/yt-dlp on primary URL
+                    if "404" not in probe_status:
+                        m_dict, m_str, m_ref = header_profiles[-1]
+                        verified_hits = [(clean_url, m_dict, m_str, m_ref)]
+                    else:
+                        continue
 
             # --- STAGE 1 (PRIMARY): 16-Thread Concurrent yt-dlp / aria2c ---
-            for cand in verified_urls[:4]:
+            for cand, h_dict, h_str, ref in verified_hits[:4]:
                 found, err = await _run_fast_ytdlp(
                     cand,
                     save_dir,
                     video_name,
                     output_path,
-                    headers_dict,
-                    referer,
+                    h_dict,
+                    ref,
                     progress_cb=progress_cb,
                     resolution=resolution,
                 )
@@ -388,9 +451,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
 
             # --- STAGE 2 (FALLBACK): Direct ffmpeg HLS / AES-128 ---
             if not is_yt:
-                for cand in verified_urls[:4]:
+                for cand, h_dict, h_str, ref in verified_hits[:4]:
                     ok, err = await _run_ffmpeg_hls(
-                        cand, save_dir, video_name, output_path, headers_arg, progress_cb=progress_cb
+                        cand, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
                     )
                     if ok:
                         if dec_key:

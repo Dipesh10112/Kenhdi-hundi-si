@@ -16,6 +16,7 @@ import jwt
 import pytz
 import requests
 from datetime import datetime
+from pyrogram.enums import ChatType, ChatMemberStatus
 from pyrogram.handlers import CallbackQueryHandler
 from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as KM
 from logger import LOGGER
@@ -334,18 +335,26 @@ async def timezone(zone):
 
 
 async def set_chat(bot, GROUP_ID, editable1):
-    """Verify bot has access to a group."""
+    """Verify bot has admin access to a group, supergroup, or channel."""
     try:
-        await bot.get_chat(int(GROUP_ID))
-        bot_member = await bot.get_chat_member(int(GROUP_ID), (await bot.get_me()).id)
-
-        if bot_member.privileges:
-            return True
-        else:
+        chat = await bot.get_chat(int(GROUP_ID))
+        if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
             await editable1.edit_text(
-                "<b>❌ Bot needs admin permissions in the group!</b>"
+                "<b>❌ Invalid chat ID. Please provide a valid Group, Supergroup, or Channel ID.</b>"
             )
             return False
+
+        bot_member = await bot.get_chat_member(int(GROUP_ID), (await bot.get_me()).id)
+        is_admin = bool(getattr(bot_member, "privileges", None)) or (
+            getattr(bot_member, "status", None) in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+        )
+        if is_admin:
+            return True
+
+        await editable1.edit_text(
+            "<b>❌ Bot needs admin permissions in the group/channel!</b>"
+        )
+        return False
     except Exception as e:
         await editable1.edit_text(f"<b>❌ Error setting chat: {e}</b>")
         return False

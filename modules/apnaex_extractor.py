@@ -320,7 +320,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
             seen.add(u)
             ordered.append(u)
 
-    return "||".join(ordered[:3]) if ordered else ""
+    return "||".join(ordered[:6]) if ordered else ""
 
 
 async def resolve_single_video_url(
@@ -342,7 +342,7 @@ async def resolve_single_video_url(
 
     # If we already have a non-legacy active link from item_data, return immediately
     if any("/uploadvideo" not in u.lower() for u in collected_urls):
-        res_str = "||".join(collected_urls[:3])
+        res_str = "||".join(collected_urls[:6])
         LOGGER.info(f"[VideoURL Direct] id={video_id} -> {res_str[:95]}")
         return res_str
 
@@ -370,7 +370,7 @@ async def resolve_single_video_url(
         # Prioritize non-legacy URLs first while keeping legacy URLs as final fallback
         non_legacy = [u for u in collected_urls if "/uploadvideo" not in u.lower()]
         legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
-        final_list = (non_legacy + legacy)[:3]
+        final_list = (non_legacy + legacy)[:6]
         res_str = "||".join(final_list)
         LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:95]}")
         return res_str
@@ -379,31 +379,80 @@ async def resolve_single_video_url(
     return ""
 
 
+PDF_FIELD_KEYS = (
+    "pdf_link",
+    "pdf_link2",
+    "file_link",
+    "pdfUrl",
+    "work_sheet",
+    "notes_link",
+    "class_notes",
+    "pdf_url",
+    "ebook_link",
+    "doc_link",
+    "material_url",
+)
+
+
 def _extract_quiz_id(item: dict) -> str:
     """Detect if a lecture/folder item has an attached Quiz / Test Series ID."""
     if not isinstance(item, dict):
         return ""
 
     mtype = str(item.get("material_type") or item.get("contentType") or item.get("type") or "").upper()
-    for q_key in ("quiz_id", "test_id", "test_series_id", "quizId", "testId", "test_title_id"):
+    for q_key in (
+        "quiz_id",
+        "test_id",
+        "test_series_id",
+        "quizId",
+        "testId",
+        "test_title_id",
+        "testSeriesId",
+        "quiz_master_id",
+        "test_series_detail_id",
+    ):
         val = item.get(q_key)
-        if val is not None and str(val).strip() not in ("", "0", "None", "null", "false", "False"):
-            return str(val).strip()
+        sval = str(val).strip() if val is not None else ""
+        if sval and sval.lower() not in ("", "0", "-1", "none", "null", "false", "undefined") and not sval.startswith("-"):
+            return sval
 
     if mtype in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST"):
         fallback_id = item.get("id") or item.get("_id")
-        if fallback_id and str(fallback_id).strip() not in ("", "0"):
-            return str(fallback_id).strip()
+        sval = str(fallback_id).strip() if fallback_id is not None else ""
+        if sval and sval not in ("0", "-1") and not sval.startswith("-"):
+            return sval
 
     return ""
 
 
-async def fetch_quiz_questions(session, api_base: str, batch_id, quiz_id: str, headers: dict) -> list[dict]:
-    """Fetch quiz questions & answers from ClassX/AppX test endpoints."""
+async def fetch_quiz_questions(
+    session, api_base: str, batch_id, quiz_id: str, headers: dict, item_data: dict | None = None
+) -> list[dict]:
+    """Fetch quiz questions & answers from inline fields, JSON URLs, or ClassX/AppX test endpoints."""
+    if isinstance(item_data, dict):
+        inline_q = item_data.get("questions") or item_data.get("question_list")
+        if isinstance(inline_q, list) and len(inline_q) > 0:
+            return inline_q
+
+        for qurl_key in ("questions_url", "test_questions_url", "json_url", "question_json", "quiz_url"):
+            raw_qu = item_data.get(qurl_key)
+            if isinstance(raw_qu, str) and raw_qu.strip():
+                dec_qu = _try_decrypt_url(raw_qu.strip())
+                if dec_qu:
+                    res = await fetch(session, dec_qu, headers)
+                    data = res.get("data") or res.get("questions") or (res if isinstance(res, list) else [])
+                    if isinstance(data, dict):
+                        data = data.get("questions") or data.get("question_list") or []
+                    if isinstance(data, list) and len(data) > 0:
+                        return data
+
     endpoints = [
         f"{api_base}/get/test_question_list?test_id={quiz_id}&course_id={batch_id}",
         f"{api_base}/get/get_test_questions?test_id={quiz_id}&course_id={batch_id}",
+        f"{api_base}/get/get_test_question_list?test_id={quiz_id}&course_id={batch_id}",
         f"{api_base}/get/livecoursetestbyid?courseid={batch_id}&testid={quiz_id}",
+        f"{api_base}/get/testquestionbytestid?testid={quiz_id}&courseid={batch_id}",
+        f"{api_base}/get/test_titlev2?test_id={quiz_id}&course_id={batch_id}",
         f"{api_base}/get/quiz_questions?quiz_id={quiz_id}&course_id={batch_id}",
     ]
     for ep in endpoints:
@@ -432,6 +481,8 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
             q.get("question")
             or q.get("question_title")
             or q.get("ques")
+            or q.get("question_eng")
+            or q.get("question_hindi")
             or q.get("title")
             or f"Question {idx}"
         )
@@ -439,6 +490,8 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
             q.get("answer")
             or q.get("correct_option")
             or q.get("correct_ans")
+            or q.get("correct_answer")
+            or q.get("right_option")
             or q.get("ans")
             or ""
         ).strip().upper()
@@ -450,29 +503,53 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
         )
 
         options = []
-        for opt_idx, opt_keys in enumerate(
-            [
-                ("option_1", "option1", "opt1", "a", "option_a"),
-                ("option_2", "option2", "opt2", "b", "option_b"),
-                ("option_3", "option3", "opt3", "c", "option_c"),
-                ("option_4", "option4", "opt4", "d", "option_d"),
-                ("option_5", "option5", "opt5", "e", "option_e"),
-            ],
-            start=1,
-        ):
-            opt_val = ""
-            for k in opt_keys:
-                if q.get(k) not in (None, ""):
-                    opt_val = str(q.get(k)).strip()
-                    break
-            if opt_val:
-                letter = chr(64 + opt_idx)
-                is_correct = (
-                    ans_raw == letter
-                    or ans_raw == str(opt_idx)
-                    or ans_raw == f"OPTION_{opt_idx}"
-                )
-                options.append((letter, opt_val, is_correct))
+        raw_opts_list = q.get("options")
+        if isinstance(raw_opts_list, list) and raw_opts_list:
+            for opt_idx, opt_entry in enumerate(raw_opts_list[:6], start=1):
+                if isinstance(opt_entry, dict):
+                    opt_val = str(
+                        opt_entry.get("text")
+                        or opt_entry.get("option")
+                        or opt_entry.get("title")
+                        or opt_entry.get("value")
+                        or ""
+                    ).strip()
+                    opt_is_corr = bool(opt_entry.get("is_correct") or opt_entry.get("correct"))
+                else:
+                    opt_val = str(opt_entry).strip()
+                    opt_is_corr = False
+                if opt_val:
+                    letter = chr(64 + opt_idx)
+                    is_correct = opt_is_corr or (
+                        ans_raw == letter
+                        or ans_raw == str(opt_idx)
+                        or ans_raw == f"OPTION_{opt_idx}"
+                    )
+                    options.append((letter, opt_val, is_correct))
+        else:
+            for opt_idx, opt_keys in enumerate(
+                [
+                    ("option_1", "option1", "opt1", "a", "option_a"),
+                    ("option_2", "option2", "opt2", "b", "option_b"),
+                    ("option_3", "option3", "opt3", "c", "option_c"),
+                    ("option_4", "option4", "opt4", "d", "option_d"),
+                    ("option_5", "option5", "opt5", "e", "option_e"),
+                ],
+                start=1,
+            ):
+                opt_val = ""
+                for k in opt_keys:
+                    if q.get(k) not in (None, ""):
+                        opt_val = str(q.get(k)).strip()
+                        break
+                if opt_val:
+                    letter = chr(64 + opt_idx)
+                    is_correct = (
+                        ans_raw == letter
+                        or ans_raw == str(opt_idx)
+                        or ans_raw == f"OPTION_{opt_idx}"
+                    )
+                    options.append((letter, opt_val, is_correct))
 
         opts_markup = []
         correct_label = ans_raw or "N/A"
@@ -561,27 +638,45 @@ def _pick_smart_forum_chapter(subject_name: str, chapter_name: str) -> str:
     return clean_chap
 
 
+def _normalize_pair_title(title: str) -> str:
+    """Normalize a lecture/PDF title so matching Video & PDF pair together cleanly."""
+    if not title:
+        return ""
+    s = str(title).lower()
+    s = re.sub(r"^0*\d{1,3}\s*[\.\-\)\:\s]+", "", s)
+    s = re.sub(r"[\-\_\|\:\.\(\)\[\]/]+", " ", s)
+    noise_words = {
+        "video", "videos", "lecture", "lectures", "lec", "class", "classes",
+        "pdf", "pdfs", "notes", "note", "handwritten", "worksheet", "work",
+        "sheet", "solution", "solutions", "sol", "quiz", "test", "part", "hd",
+        "live", "recorded", "practice", "ebook",
+    }
+    tokens = [t for t in s.split() if t and t not in noise_words]
+    return " ".join(tokens).strip()
+
+
 def _interleave_chapter_items(items: list) -> list:
     """
-    Pairs Videos and matching PDFs/Notes from separate folders (e.g., LECTURES & CLASS PDF)
-    into exact App/Web sequence:
+    Pairs Videos and matching PDFs/Notes/Quizzes (by lecture number OR matching lecture title):
     Lecture 1 Video -> Lecture 1 PDF -> Lecture 2 Video -> Lecture 2 PDF -> ...
-    And ensures standalone PDFs never download before Videos when unpaired.
+    And ensures unpaired PDFs never download before Videos.
     """
     if not items:
         return []
 
-    buckets: dict[int, list] = {}
-    unnumbered: list = []
+    videos = []
+    attachments = []
 
     for idx, it in enumerate(items):
         raw_title = str(it.get("Title") or it.get("title") or it.get("topic_name") or it.get("name") or "")
         lec_num = _extract_lecture_number(raw_title)
+        norm_title = _normalize_pair_title(raw_title)
+        sort_key = _extract_sort_key(it)
         mtype = str(it.get("material_type") or it.get("contentType") or it.get("type") or "").upper()
         has_vid = bool(extract_best_video_url(it)) or mtype == "VIDEO" or it.get("ytFlag") == 1
         has_any_pdf = any(
-            isinstance(it.get(k), str) and it.get(k).strip().lower() not in ("", "0", "none", "null", "false")
-            for k in ("pdf_link", "pdf_link2", "file_link", "pdfUrl", "work_sheet")
+            isinstance(it.get(k), str) and it.get(k).strip().lower() not in ("", "0", "none", "null", "false", "undefined")
+            for k in PDF_FIELD_KEYS
         )
         is_explicit_pdf = (mtype in ("PDF", "NOTES", "DOCUMENT", "EBOOK") and not has_vid) or (
             not has_vid
@@ -595,25 +690,66 @@ def _interleave_chapter_items(items: list) -> list:
             and it.get("ytFlag") != 1
         )
         kind_rank = 1 if is_explicit_pdf else (2 if is_explicit_quiz else 0)
+        entry = (kind_rank, lec_num, norm_title, sort_key, idx, it)
 
-        if lec_num < 999999:
-            buckets.setdefault(lec_num, []).append((kind_rank, idx, it))
+        if kind_rank == 0:
+            videos.append(entry)
         else:
-            unnumbered.append((kind_rank, idx, it))
+            attachments.append(entry)
+
+    if not videos:
+        attachments.sort(key=lambda x: (x[3], x[0], x[4]))
+        return [x[5] for x in attachments]
+
+    videos.sort(key=lambda x: (0 if x[1] < 999999 else 1, x[1], x[3], x[4]))
+    attached_by_vid: list[list] = [[] for _ in range(len(videos))]
+    orphan_attachments = []
+
+    for att in attachments:
+        _, att_num, att_title, _, _, _ = att
+        matched_v_idx = None
+
+        # 1. Exact lecture number match (tie-break with title similarity)
+        if att_num < 999999:
+            num_candidates = [vi for vi, v in enumerate(videos) if v[1] == att_num]
+            if num_candidates:
+                matched_v_idx = num_candidates[0]
+                if att_title:
+                    for vi in num_candidates:
+                        vt = videos[vi][2]
+                        if vt and (vt == att_title or vt in att_title or att_title in vt):
+                            matched_v_idx = vi
+                            break
+
+        # 2. Exact or strong normalized title match
+        if matched_v_idx is None and att_title:
+            for vi, v in enumerate(videos):
+                if v[2] and v[2] == att_title:
+                    matched_v_idx = vi
+                    break
+            if matched_v_idx is None and len(att_title) >= 5:
+                best_len = 0
+                for vi, v in enumerate(videos):
+                    vt = v[2]
+                    if vt and len(vt) >= 5 and (vt in att_title or att_title in vt):
+                        score = min(len(vt), len(att_title))
+                        if score > best_len:
+                            best_len = score
+                            matched_v_idx = vi
+
+        if matched_v_idx is not None:
+            attached_by_vid[matched_v_idx].append(att)
+        else:
+            orphan_attachments.append(att)
 
     ordered = []
-    unpaired_tail = list(unnumbered)
-    for lec_num in sorted(buckets.keys()):
-        group = sorted(buckets[lec_num], key=lambda x: (x[0], x[1]))
-        has_bucket_video = any(x[0] == 0 for x in group)
-        if has_bucket_video or not any(x[0] == 0 for x in unnumbered):
-            ordered.extend(x[2] for x in group)
-        else:
-            # Avoid pushing orphan numbered PDFs ahead of unnumbered videos
-            unpaired_tail.extend(group)
+    for vi, v in enumerate(videos):
+        ordered.append(v[5])
+        paired = sorted(attached_by_vid[vi], key=lambda x: (x[0], x[3], x[4]))
+        ordered.extend(x[5] for x in paired)
 
-    unpaired_tail.sort(key=lambda x: (x[0], _extract_sort_key(x[2]), x[1]))
-    ordered.extend(x[2] for x in unpaired_tail)
+    orphan_attachments.sort(key=lambda x: (x[0], x[3], x[4]))
+    ordered.extend(x[5] for x in orphan_attachments)
     return ordered
 
 
@@ -679,7 +815,7 @@ async def _enqueue_content_items(
 
         valid_pdfs: list[tuple[str, str]] = []
         seen_pdf_urls = set()
-        for pdf_field in ("pdf_link", "pdf_link2", "file_link", "pdfUrl", "work_sheet"):
+        for pdf_field in PDF_FIELD_KEYS:
             raw_pdf = item.get(pdf_field, "")
             if not raw_pdf or not isinstance(raw_pdf, str):
                 continue
@@ -782,30 +918,33 @@ async def _enqueue_content_items(
                 stats["stopped"] = True
                 return
 
-            questions = await fetch_quiz_questions(session, api_base, batch_id, quiz_id, headers)
-            if questions:
-                quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
-                html_content = build_quiz_html_content(
-                    quiz_label, clean_subject, item_trail, questions
-                )
-                virtual_quiz_url = f"{api_base.rstrip('/')}/quiz/{batch_id}/{quiz_id}"
-                stats["scanned"] += 1
-                await queue.put({
-                    "url": virtual_quiz_url,
-                    "name": quiz_label,
-                    "type": "quiz_html",
-                    "html_content": html_content,
-                    "quiz_id": quiz_id,
-                    "question_count": len(questions),
-                    "chapterName": forum_chapter,
-                    "topicName": item_trail,
-                    "subjectName": clean_subject,
-                    "timestamp": timestamp,
-                    "api_base": api_base,
-                    "batch_id": batch_id,
-                    "token": token,
-                    "userid": userid,
-                })
+            seen_qids = stats.setdefault("_seen_quiz_ids", set())
+            if quiz_id not in seen_qids:
+                questions = await fetch_quiz_questions(session, api_base, batch_id, quiz_id, headers, item_data=item)
+                if questions:
+                    seen_qids.add(quiz_id)
+                    quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
+                    html_content = build_quiz_html_content(
+                        quiz_label, clean_subject, item_trail, questions
+                    )
+                    virtual_quiz_url = f"{api_base.rstrip('/')}/quiz/{batch_id}/{quiz_id}"
+                    stats["scanned"] += 1
+                    await queue.put({
+                        "url": virtual_quiz_url,
+                        "name": quiz_label,
+                        "type": "quiz_html",
+                        "html_content": html_content,
+                        "quiz_id": quiz_id,
+                        "question_count": len(questions),
+                        "chapterName": forum_chapter,
+                        "topicName": item_trail,
+                        "subjectName": clean_subject,
+                        "timestamp": timestamp,
+                        "api_base": api_base,
+                        "batch_id": batch_id,
+                        "token": token,
+                        "userid": userid,
+                    })
 
 
 async def _collect_folder_items_recursive(
@@ -824,6 +963,10 @@ async def _collect_folder_items_recursive(
     url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={parent_id}&start=-1"
     res = await fetch(session, url, headers)
     entries = res.get("data", []) if isinstance(res, dict) else []
+    if (not isinstance(entries, list) or not entries) and str(parent_id) == "-1":
+        fallback_url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id=0&start=-1"
+        res = await fetch(session, fallback_url, headers)
+        entries = res.get("data", []) if isinstance(res, dict) else []
     if not isinstance(entries, list) or not entries:
         return []
 
@@ -874,6 +1017,10 @@ async def _crawl_folder_tree(
     url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={parent_id}&start=-1"
     res = await fetch(session, url, headers)
     entries = res.get("data", []) if isinstance(res, dict) else []
+    if (not isinstance(entries, list) or not entries) and str(parent_id) == "-1":
+        fallback_url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id=0&start=-1"
+        res = await fetch(session, fallback_url, headers)
+        entries = res.get("data", []) if isinstance(res, dict) else []
     if not isinstance(entries, list) or not entries:
         return
 
@@ -982,6 +1129,71 @@ async def _crawl_folder_tree(
                 )
 
 
+async def _scan_course_level_quizzes(
+    session,
+    api_base: str,
+    batch_id,
+    headers: dict,
+    token: str,
+    userid,
+    queue: asyncio.Queue,
+    stats: dict,
+    stop_check=None,
+):
+    """Scan course-level test/quiz endpoints across AppX/ClassX apps and emit HTML quizzes."""
+    if stop_check and stop_check():
+        return
+    test_list_endpoints = [
+        f"{api_base}/get/livecoursetest?courseid={batch_id}&start=-1",
+        f"{api_base}/get/test_title_list?course_id={batch_id}&start=-1",
+        f"{api_base}/get/get_all_test_by_course?course_id={batch_id}&start=-1",
+    ]
+    seen_qids = stats.setdefault("_seen_quiz_ids", set())
+    for ep in test_list_endpoints:
+        if stop_check and stop_check():
+            return
+        res = await fetch(session, ep, headers)
+        data = res.get("data", []) if isinstance(res, dict) else []
+        if not isinstance(data, list) or not data:
+            continue
+        for t in _sort_bottom_to_top(data):
+            if stop_check and stop_check():
+                stats["stopped"] = True
+                return
+            if not isinstance(t, dict):
+                continue
+            qid = _extract_quiz_id(t) or str(t.get("id") or t.get("test_id") or t.get("testid") or "").strip()
+            if not qid or qid in ("0", "-1") or qid.startswith("-") or qid in seen_qids:
+                continue
+            questions = await fetch_quiz_questions(session, api_base, batch_id, qid, headers, item_data=t)
+            if not questions:
+                continue
+            seen_qids.add(qid)
+            raw_title = t.get("Title") or t.get("title") or t.get("test_title") or t.get("name") or f"Quiz {qid}"
+            title = " ".join(str(raw_title).split())
+            quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
+            html_content = build_quiz_html_content(quiz_label, "Quizzes & Tests", "Tests & Quizzes", questions)
+            virtual_quiz_url = f"{api_base.rstrip('/')}/quiz/{batch_id}/{qid}"
+            stats["scanned"] += 1
+            await queue.put({
+                "url": virtual_quiz_url,
+                "name": quiz_label,
+                "type": "quiz_html",
+                "html_content": html_content,
+                "quiz_id": qid,
+                "question_count": len(questions),
+                "chapterName": "Quizzes & Tests",
+                "topicName": "Tests & Quizzes",
+                "subjectName": "Quizzes & Tests",
+                "timestamp": t.get("strtotime") or t.get("date_and_time") or "",
+                "api_base": api_base,
+                "batch_id": batch_id,
+                "token": token,
+                "userid": userid,
+            })
+        break
+
+
 async def stream_batch_apnaex_logic(
     batch_id, api_base, token, userid, queue: asyncio.Queue, stats: dict, stop_check=None, selected_subjects=None, resolution: str = "best"
 ):
@@ -1019,6 +1231,9 @@ async def stream_batch_apnaex_logic(
                     stats,
                     stop_check,
                     resolution=resolution,
+                )
+                await _scan_course_level_quizzes(
+                    session, api_base, batch_id, headers, token, userid, queue, stats, stop_check
                 )
                 return
 
@@ -1115,6 +1330,10 @@ async def stream_batch_apnaex_logic(
                                 primary_chapter_name=smart_chap,
                                 resolution=resolution,
                             )
+
+            await _scan_course_level_quizzes(
+                session, api_base, batch_id, headers, token, userid, queue, stats, stop_check
+            )
     except RateLimitError as rle:
         stats["rate_limited"] = str(rle)
         raise
