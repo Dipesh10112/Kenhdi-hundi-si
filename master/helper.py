@@ -184,6 +184,16 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
     query = f"?{parsed.query}" if parsed.query else ""
     base_host = f"{parsed.scheme}://{parsed.netloc}"
     qualities = _ordered_quality_list(resolution)
+    clean_queries = [query] if query else [""]
+    if "edge-cache-token" in query.lower():
+        clean_queries.append("")
+
+    # Fix ClassX duplicate '.m3u8.m3u8' suffix first (keeping exact signed query)
+    if path.lower().endswith(".m3u8.m3u8"):
+        urls.append(f"{base_host}{path[:-5]}{query}")
+    m_dec_m3u8 = re.match(r"^(.*/master-\d+)\.\d+\.m3u8(?:\.m3u8)?$", path, re.I)
+    if m_dec_m3u8:
+        urls.append(f"{base_host}{m_dec_m3u8.group(1)}.m3u8{query}")
 
     if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
         parent_dir = path.rsplit("/", 1)[0]
@@ -191,8 +201,9 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
             urls.append(f"{base_host}{parent_dir}/{fname}{query}")
 
         non_drm_dir = parent_dir.replace("/drm-hls", "/hls").replace("/drm/", "/videos/")
-        for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
-            urls.append(f"{base_host}{non_drm_dir}/{fname}{query}")
+        for q_str in clean_queries:
+            for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+                urls.append(f"{base_host}{non_drm_dir}/{fname}{q_str}")
 
         uuid_match = re.search(r"/drm/([0-9a-fA-F-]{36})", path)
         if uuid_match:
@@ -201,7 +212,8 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
             vid_root = f"/videos/{uuid_id}"
             for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
                 urls.append(f"{base_host}{uuid_root}/{fname}{query}")
-                urls.append(f"{base_host}{vid_root}/{fname}{query}")
+                for q_str in clean_queries:
+                    urls.append(f"{base_host}{vid_root}/{fname}{q_str}")
             for q in qualities:
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/master.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/index.m3u8{query}")
@@ -209,10 +221,11 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
                 urls.append(f"{base_host}{uuid_root}/{q}/hls/master.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/hls/index.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/index.m3u8{query}")
-                urls.append(f"{base_host}{vid_root}/{q}/hls/master.m3u8{query}")
-                urls.append(f"{base_host}{vid_root}/{q}/hls/index.m3u8{query}")
-                urls.append(f"{base_host}{vid_root}/{q}/master.m3u8{query}")
-                urls.append(f"{base_host}{vid_root}/{q}/index.m3u8{query}")
+                for q_str in clean_queries:
+                    urls.append(f"{base_host}{vid_root}/{q}/hls/master.m3u8{q_str}")
+                    urls.append(f"{base_host}{vid_root}/{q}/hls/index.m3u8{q_str}")
+                    urls.append(f"{base_host}{vid_root}/{q}/master.m3u8{q_str}")
+                    urls.append(f"{base_host}{vid_root}/{q}/index.m3u8{q_str}")
 
     if "/master-" in path:
         if not path.lower().endswith(".m3u8"):
@@ -234,7 +247,7 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
 async def _verify_working_candidate_urls(
     candidate_urls: list[str], header_profiles: list[tuple[dict, str, str]]
 ) -> tuple[list[tuple[str, dict, str, str]], str]:
-    """Probe candidate URLs across header profiles without sending Range on playlists; return hits + last status."""
+    """Probe candidate URLs across header profiles; preserve primary URL status if all fail."""
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -243,10 +256,11 @@ async def _verify_working_candidate_urls(
     connector = aiohttp.TCPConnector(ssl=ssl_ctx)
 
     valid_hits = []
+    primary_status = ""
     last_status = "No response"
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            for cand in candidate_urls:
+            for c_idx, cand in enumerate(candidate_urls):
                 is_direct_media = cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm", ".ts"))
                 for h_dict, h_str, ref in header_profiles:
                     probe_headers = {**h_dict, "Range": "bytes=0-512"} if is_direct_media else dict(h_dict)
@@ -254,21 +268,24 @@ async def _verify_working_candidate_urls(
                         async with session.get(cand, headers=probe_headers, allow_redirects=True) as resp:
                             ctype = resp.headers.get("Content-Type", "").lower()
                             last_status = f"HTTP {resp.status}"
+                            if c_idx == 0 and not primary_status:
+                                primary_status = last_status
                             if resp.status in (200, 206) and "text/html" not in ctype:
-                                LOGGER.info(f"[URL Probe OK] HTTP {resp.status} -> {cand[:95]}")
+                                LOGGER.info(f"[URL Probe OK] HTTP {resp.status} -> {cand[:140]}")
                                 valid_hits.append((cand, h_dict, h_str, ref))
                                 return valid_hits, last_status
-                            # Only retry other header profiles on auth/forbidden responses
                             if resp.status not in (401, 403):
                                 break
                     except Exception as e:
                         last_status = f"{type(e).__name__}"
+                        if c_idx == 0 and not primary_status:
+                            primary_status = last_status
                         break
     except Exception as e:
         last_status = f"{type(e).__name__}: {e}"
         LOGGER.error(f"URL probe session error: {e}")
 
-    return valid_hits, last_status
+    return valid_hits, (primary_status or last_status)
 
 
 async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float, progress_cb, stop_event: asyncio.Event):

@@ -377,6 +377,7 @@ async def resolve_single_video_url(
             if isinstance(vid_data, list) and vid_data:
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
+                LOGGER.info(f"[VideoDetails Keys] id={video_id} keys={list(vid_data.keys())[:20]}")
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
                 if _has_active_non_drm(collected_urls):
                     break
