@@ -149,19 +149,30 @@ async def fetch(session, url, headers):
                     return {}
 
                 try:
-                    soup = BeautifulSoup(content, 'html.parser')
-                    return json.loads(str(soup))
+                    return json.loads(content)
                 except json.JSONDecodeError:
                     try:
-                        return json.loads(content)
+                        soup = BeautifulSoup(content, 'html.parser')
+                        return json.loads(str(soup))
                     except Exception:
+                        match = re.search(r'\{"status":', content, re.DOTALL)
+                        if match:
+                            json_str = content[match.start():]
+                            depth = 0
+                            for idx_c, ch in enumerate(json_str):
+                                if ch == '{':
+                                    depth += 1
+                                elif ch == '}':
+                                    depth -= 1
+                                if depth == 0:
+                                    try:
+                                        return json.loads(json_str[: idx_c + 1])
+                                    except Exception:
+                                        break
                         LOGGER.error(f"JSON Decode Error for {url}. Content: {content[:300]}")
                         return {}
                 except Exception:
-                    try:
-                        return json.loads(content)
-                    except Exception:
-                        return {}
+                    return {}
         except RateLimitError:
             raise
         except Exception as e:
@@ -176,11 +187,17 @@ def _try_decrypt_url(val: str) -> str:
     val = val.strip()
     if val.lower() in ("0", "none", "null", "false", "undefined", ""):
         return ""
+    if val.startswith("//"):
+        return f"https:{val}"
     if val.startswith("http"):
         return val
     dec = decrypt(val)
-    if dec and dec.startswith("http"):
-        return dec
+    if dec:
+        dec = dec.strip()
+        if dec.startswith("//"):
+            return f"https:{dec}"
+        if dec.startswith("http"):
+            return dec
     return ""
 
 
@@ -260,20 +277,35 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
     active_drm = []
     legacy_links = []
 
-    for list_key in ("encrypted_links", "download_links", "links", "video_links", "quality_links", "formats"):
+    for list_key in ("encrypted_links", "download_links", "links", "video_links", "quality_links", "formats", "drm_links"):
         link_list = video_data.get(list_key)
         if isinstance(link_list, list):
             for item in link_list:
                 if not isinstance(item, dict):
                     continue
-                raw_path = item.get("path") or item.get("url") or item.get("link") or item.get("file") or ""
+                raw_path = (
+                    item.get("path")
+                    or item.get("url")
+                    or item.get("link")
+                    or item.get("file")
+                    or item.get("videoUrl")
+                    or item.get("hlsUrl")
+                    or item.get("mpdUrl")
+                    or item.get("streamUrl")
+                    or item.get("mediaUrl")
+                    or item.get("downloadUrl")
+                    or item.get("fileUrl")
+                    or item.get("src")
+                    or ""
+                )
                 raw_key = item.get("key") or item.get("drm_key") or item.get("xor_key") or ""
                 dec_path = _try_decrypt_url(raw_path)
                 if dec_path:
                     dec_key = decrypt(raw_key) if raw_key else ""
                     if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
                         dec_key = raw_key.strip()
-                    full_u = f"{dec_path}*{dec_key}" if dec_key else dec_path
+                    is_direct_xor_media = dec_path.lower().split("?")[0].endswith((".mp4", ".mkv", ".webm"))
+                    full_u = f"{dec_path}*{dec_key}" if (dec_key and is_direct_xor_media) else dec_path
                     is_drm = "/drm/" in dec_path.lower() or "drm-hls" in dec_path.lower()
                     is_res_match = bool(pref_res and (_matches_resolution(item, pref_res) or _matches_resolution(dec_path, pref_res)))
                     if is_drm:
@@ -281,21 +313,40 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                     else:
                         (matched_non_drm if is_res_match else active_non_drm).append(full_u)
 
-    for field in (
+    video_fields = [
         "hls_url",
+        "hlsUrl",
         "stream_url",
+        "streamUrl",
         "recording_url",
         "play_url",
         "m3u8_url",
         "download_link",
+        "download_url",
+        "downloadUrl",
         "mp4_url",
+        "mpd_url",
+        "mpdUrl",
         "videoUrl",
         "video_url",
+        "video_link",
+        "videoLink",
         "media_url",
+        "mediaUrl",
+        "file_url",
+        "fileUrl",
+        "source_url",
+        "sourceUrl",
         "url",
         "link",
         "file_link",
-    ):
+        "path",
+        "src",
+    ]
+    if str(video_data.get("material_type") or "").upper() == "VIDEO":
+        video_fields.extend(["pdf_link", "pdf_link2"])
+
+    for field in video_fields:
         raw_val = video_data.get(field, "")
         if not raw_val or not isinstance(raw_val, str):
             continue
@@ -362,6 +413,9 @@ async def resolve_single_video_url(
         return res_str
 
     if video_id:
+        headers_noauth = {
+            k: v for k, v in headers.items() if k.lower() not in ("authorization", "user-id")
+        }
         endpoints = [
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=0",
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=1&folder_wise_course=0",
@@ -371,16 +425,44 @@ async def resolve_single_video_url(
         ]
         for vid_api in endpoints:
             vid_res = await fetch(session, vid_api, headers)
+            if not isinstance(vid_res, dict) or not vid_res.get("data"):
+                vid_res = await fetch(session, vid_api, headers_noauth)
             if not isinstance(vid_res, dict):
                 continue
             vid_data = vid_res.get("data", {})
             if isinstance(vid_data, list) and vid_data:
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
-                LOGGER.info(f"[VideoDetails Keys] id={video_id} keys={list(vid_data.keys())[:20]}")
+                LOGGER.info(f"[VideoDetails Keys] id={video_id} keys={list(vid_data.keys())[:25]}")
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
                 if _has_active_non_drm(collected_urls):
                     break
+
+        # Try get_mpd_drm_links endpoint if no active non-DRM URL was found yet
+        if not _has_active_non_drm(collected_urls):
+            drm_endpoints = [
+                f"{api_base}/get/get_mpd_drm_links?videoid={video_id}&folder_wise_course=1",
+                f"{api_base}/get/get_mpd_drm_links?videoid={video_id}&folder_wise_course=0",
+            ]
+            for drm_api in drm_endpoints:
+                drm_res = await fetch(session, drm_api, headers)
+                if not isinstance(drm_res, dict) or not drm_res.get("data"):
+                    drm_res = await fetch(session, drm_api, headers_noauth)
+                if not isinstance(drm_res, dict):
+                    continue
+                drm_data = drm_res.get("data")
+                if isinstance(drm_data, list) and drm_data:
+                    LOGGER.info(f"[MPD/DRM Links Found] id={video_id} count={len(drm_data)}")
+                    _add_urls(
+                        extract_best_video_url({"drm_links": drm_data}, preferred_resolution=preferred_resolution)
+                    )
+                    if collected_urls:
+                        break
+                elif isinstance(drm_data, dict) and drm_data:
+                    LOGGER.info(f"[MPD/DRM Dict Found] id={video_id} keys={list(drm_data.keys())[:20]}")
+                    _add_urls(extract_best_video_url(drm_data, preferred_resolution=preferred_resolution))
+                    if collected_urls:
+                        break
 
     if collected_urls:
         non_drm = [

@@ -467,7 +467,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     resolution=resolution,
                 )
                 if found:
-                    if dec_key:
+                    if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
                         _xor_decrypt_video_file(found, dec_key)
                     LOGGER.info(f"[yt-dlp-16x] Downloaded: {video_name} ({os.path.getsize(found)} bytes)")
                     return found
@@ -481,7 +481,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                         cand, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
                     )
                     if ok:
-                        if dec_key:
+                        if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
                             _xor_decrypt_video_file(output_path, dec_key)
                         LOGGER.info(f"[ffmpeg-hls] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
                         return output_path
