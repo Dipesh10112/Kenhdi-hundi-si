@@ -642,7 +642,13 @@ async def _refresh_video_url(url_data: dict) -> str:
     try:
         async with aiohttp.ClientSession() as session:
             return await resolve_single_video_url(
-                session, api_base, batch_id, video_id, headers, item_data=None
+                session,
+                api_base,
+                batch_id,
+                video_id,
+                headers,
+                item_data=None,
+                preferred_resolution=str(url_data.get("resolution") or "best"),
             )
     except RateLimitError:
         raise

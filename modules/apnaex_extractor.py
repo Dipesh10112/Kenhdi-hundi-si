@@ -283,7 +283,12 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
             for item in link_list:
                 if not isinstance(item, dict):
                     continue
-                raw_path = (
+                raw_key = item.get("key") or item.get("drm_key") or item.get("xor_key") or ""
+                dec_key = decrypt(raw_key) if raw_key else ""
+                if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
+                    dec_key = raw_key.strip()
+
+                raw_candidates = [
                     item.get("path")
                     or item.get("url")
                     or item.get("link")
@@ -296,14 +301,14 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                     or item.get("downloadUrl")
                     or item.get("fileUrl")
                     or item.get("src")
-                    or ""
-                )
-                raw_key = item.get("key") or item.get("drm_key") or item.get("xor_key") or ""
-                dec_path = _try_decrypt_url(raw_path)
-                if dec_path:
-                    dec_key = decrypt(raw_key) if raw_key else ""
-                    if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
-                        dec_key = raw_key.strip()
+                    or "",
+                    item.get("backup_url1") or item.get("backupUrl1") or item.get("backup_url") or "",
+                    item.get("backup_url2") or item.get("backupUrl2") or "",
+                ]
+                for raw_path in raw_candidates:
+                    dec_path = _try_decrypt_url(raw_path)
+                    if not dec_path:
+                        continue
                     is_direct_xor_media = dec_path.lower().split("?")[0].endswith((".mp4", ".mkv", ".webm"))
                     full_u = f"{dec_path}*{dec_key}" if (dec_key and is_direct_xor_media) else dec_path
                     is_drm = "/drm/" in dec_path.lower() or "drm-hls" in dec_path.lower()
@@ -416,11 +421,13 @@ async def resolve_single_video_url(
         headers_noauth = {
             k: v for k, v in headers.items() if k.lower() not in ("authorization", "user-id")
         }
+        item_ytflag = 1 if (isinstance(item_data, dict) and str(item_data.get("ytFlag", "0")).strip() == "1") else 0
+        alt_ytflag = 0 if item_ytflag == 1 else 1
         endpoints = [
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=0",
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=1&folder_wise_course=0",
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=1",
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=1&folder_wise_course=1",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course=1",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course=0",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course=1",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course=0",
             f"{api_base}/get/getVideoDetails?course_id={batch_id}&video_id={video_id}",
         ]
         for vid_api in endpoints:
@@ -1016,8 +1023,8 @@ async def _enqueue_content_items(
                 "userid": userid,
             })
 
-        # --- 3. QUIZ / ATTEMPT QUIZ -> INTERACTIVE HTML FILE ---
-        if quiz_id:
+        # --- 3. QUIZ / ATTEMPT QUIZ -> INTERACTIVE HTML FILE (skip VIDEO items) ---
+        if quiz_id and material_type != "VIDEO":
             if stop_check and stop_check():
                 stats["stopped"] = True
                 return
@@ -1051,6 +1058,24 @@ async def _enqueue_content_items(
                     })
 
 
+async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict, parent_id: str) -> list[dict]:
+    """Fetch folder items trying folder_contentsv3 first, then folder_contentsv2 (with parent_id=0 fallback)."""
+    pid_candidates = [str(parent_id)]
+    if str(parent_id) == "-1":
+        pid_candidates.append("0")
+
+    for pid in pid_candidates:
+        for ep in (
+            f"{api_base}/get/folder_contentsv3?course_id={batch_id}&parent_id={pid}&start=-1",
+            f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={pid}&start=-1",
+        ):
+            res = await fetch(session, ep, headers)
+            entries = res.get("data", []) if isinstance(res, dict) else []
+            if isinstance(entries, list) and entries:
+                return entries
+    return []
+
+
 async def _collect_folder_items_recursive(
     session,
     api_base: str,
@@ -1064,14 +1089,8 @@ async def _collect_folder_items_recursive(
     if stop_check and stop_check():
         return []
 
-    url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={parent_id}&start=-1"
-    res = await fetch(session, url, headers)
-    entries = res.get("data", []) if isinstance(res, dict) else []
-    if (not isinstance(entries, list) or not entries) and str(parent_id) == "-1":
-        fallback_url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id=0&start=-1"
-        res = await fetch(session, fallback_url, headers)
-        entries = res.get("data", []) if isinstance(res, dict) else []
-    if not isinstance(entries, list) or not entries:
+    entries = await _fetch_folder_entries(session, api_base, batch_id, headers, parent_id)
+    if not entries:
         return []
 
     ordered_entries = _sort_bottom_to_top(entries)
@@ -1118,14 +1137,8 @@ async def _crawl_folder_tree(
         stats["stopped"] = True
         return
 
-    url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={parent_id}&start=-1"
-    res = await fetch(session, url, headers)
-    entries = res.get("data", []) if isinstance(res, dict) else []
-    if (not isinstance(entries, list) or not entries) and str(parent_id) == "-1":
-        fallback_url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id=0&start=-1"
-        res = await fetch(session, fallback_url, headers)
-        entries = res.get("data", []) if isinstance(res, dict) else []
-    if not isinstance(entries, list) or not entries:
+    entries = await _fetch_folder_entries(session, api_base, batch_id, headers, parent_id)
+    if not entries:
         return
 
     ordered_entries = _sort_bottom_to_top(entries)

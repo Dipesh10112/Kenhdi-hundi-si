@@ -108,16 +108,21 @@ async def fetch_appx_v2(api, Batch_id, hdr, u=-1, TopicName=None, SubjectName=No
     try:
         all_urls = []
 
-        # Use folder_contentsv2 endpoint
-        content_url = f"{api}/get/folder_contentsv2?course_id={Batch_id}&start={u}"
-        res = await scraper.get(content_url, headers=hdr)
-
-        if res.status_code != 200:
+        # Try folder_contentsv3 first, then folder_contentsv2
+        items = None
+        for ep in (
+            f"{api}/get/folder_contentsv3?course_id={Batch_id}&parent_id={u}&start=-1",
+            f"{api}/get/folder_contentsv2?course_id={Batch_id}&start={u}",
+        ):
+            res = await scraper.get(ep, headers=hdr)
+            if res.status_code == 200:
+                parsed = res.json()
+                data_list = parsed.get("data", []) if isinstance(parsed, dict) else parsed
+                if isinstance(data_list, list) and data_list:
+                    items = data_list
+                    break
+        if not items:
             return []
-
-        items = res.json()
-        if isinstance(items, dict):
-            items = items.get("data", [])
 
         for item in items:
             r = item.get("_id", item.get("id", ""))
@@ -225,51 +230,92 @@ async def get_video_url(api, i, hdr, batch_id=""):
     try:
         if isinstance(i, dict):
             video_id = i.get("video_id") or i.get("_id") or i.get("id", "")
+            yt_flag = i.get("ytFlag", 0)
         else:
             video_id = i
+            yt_flag = 0
 
-        querystring = {
-            "course_id": batch_id,
-            "video_id": video_id,
-            "ytflag": 0,
-            "folder_wise_course": 0
-        }
-        video_url = f"{api}/get/fetchVideoDetailsById"
-        res = await scraper.get(video_url, headers=hdr, params=querystring)
+        hdr_noauth = {k: v for k, v in hdr.items() if k.lower() not in ("authorization", "user-id")}
 
-        if res.status_code != 200:
-            return None
+        for fwc in (1, 0):
+            querystring = {
+                "course_id": batch_id,
+                "video_id": video_id,
+                "ytflag": yt_flag,
+                "folder_wise_course": fwc,
+            }
+            video_url = f"{api}/get/fetchVideoDetailsById"
+            res = await scraper.get(video_url, headers=hdr, params=querystring)
+            if res.status_code != 200:
+                res = await scraper.get(video_url, headers=hdr_noauth, params=querystring)
+            if res.status_code != 200:
+                continue
 
-        data = res.json()
-        if isinstance(data, dict):
-            data = data.get("data", data)
+            data = res.json()
+            if isinstance(data, dict):
+                data = data.get("data", data)
+            if not isinstance(data, dict) or not data:
+                continue
 
-        # 1. Modern encrypted_links list format
-        encrypted_links = data.get("encrypted_links") or data.get("download_links")
-        if isinstance(encrypted_links, list) and encrypted_links:
-            for item in encrypted_links:
-                path = item.get("path", "")
-                key = item.get("key", "")
-                if path:
-                    dec_path = path if path.startswith("http") else await utils.decrypt_link(path)
-                    if dec_path and str(dec_path).startswith("http"):
-                        if key:
-                            dec_key = await utils.decrypt_link(key)
-                            if dec_key and dec_key != key:
-                                return f"{dec_path}*{dec_key}"
-                        return dec_path
+            # 1. Modern encrypted_links list format (with backup_url1 / backup_url2)
+            encrypted_links = data.get("encrypted_links") or data.get("download_links")
+            if isinstance(encrypted_links, list) and encrypted_links:
+                for item in encrypted_links:
+                    if not isinstance(item, dict):
+                        continue
+                    key = item.get("key", "")
+                    for raw_p in (
+                        item.get("path", ""),
+                        item.get("backup_url1", ""),
+                        item.get("backup_url2", ""),
+                    ):
+                        if not raw_p:
+                            continue
+                        dec_path = raw_p if str(raw_p).startswith("http") else await utils.decrypt_link(raw_p)
+                        if dec_path and str(dec_path).startswith("http"):
+                            is_mp4 = dec_path.lower().split("?")[0].endswith((".mp4", ".mkv", ".webm"))
+                            if key and is_mp4:
+                                dec_key = await utils.decrypt_link(key)
+                                if dec_key and dec_key != key:
+                                    return f"{dec_path}*{dec_key}"
+                            return dec_path
 
-        # 2. Standard download_link / videoUrl fields
-        for field in ("download_link", "videoUrl", "url", "link"):
-            enc_link = data.get(field, "")
-            if enc_link:
-                if "youtu.be/" in str(enc_link) or "youtube.com" in str(enc_link):
-                    return enc_link
-                if str(enc_link).startswith("http"):
-                    return enc_link
-                dec_link = await utils.decrypt_link(enc_link)
-                if dec_link and str(dec_link).startswith("http"):
-                    return dec_link
+            # 2. Standard download_link / videoUrl / hls_url fields
+            for field in ("hls_url", "stream_url", "download_link", "videoUrl", "video_url", "url", "link"):
+                enc_link = data.get(field, "")
+                if enc_link:
+                    if "youtu.be/" in str(enc_link) or "youtube.com" in str(enc_link):
+                        return enc_link
+                    if str(enc_link).startswith("http"):
+                        return enc_link
+                    dec_link = await utils.decrypt_link(enc_link)
+                    if dec_link and str(dec_link).startswith("http"):
+                        return dec_link
+
+            # 3. Fallback to get_mpd_drm_links
+            drm_res = await scraper.get(
+                f"{api}/get/get_mpd_drm_links",
+                headers=hdr,
+                params={"videoid": video_id, "folder_wise_course": fwc},
+            )
+            if drm_res.status_code != 200:
+                drm_res = await scraper.get(
+                    f"{api}/get/get_mpd_drm_links",
+                    headers=hdr_noauth,
+                    params={"videoid": video_id, "folder_wise_course": fwc},
+                )
+            if drm_res.status_code == 200:
+                drm_json = drm_res.json()
+                drm_list = drm_json.get("data", []) if isinstance(drm_json, dict) else []
+                if isinstance(drm_list, list):
+                    for drm_item in drm_list:
+                        if not isinstance(drm_item, dict):
+                            continue
+                        raw_p = drm_item.get("path") or drm_item.get("url") or ""
+                        if raw_p:
+                            dec_p = raw_p if str(raw_p).startswith("http") else await utils.decrypt_link(raw_p)
+                            if dec_p and str(dec_p).startswith("http"):
+                                return dec_p
 
         LOGGER.warning(f"No valid video link found for video_id: {video_id}")
         return None
