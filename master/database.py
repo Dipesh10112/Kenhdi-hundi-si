@@ -1,0 +1,368 @@
+"""
+master/database.py - Async MongoDB Persistence Layer
+Supports User Authorization, Saved App Logins, Batches, Complete Batch Wipe,
+Scheduled Batches, Imported AppX Apps, Deduplicated Forum Topics & Uploaded File Tracking.
+"""
+
+from datetime import datetime, timezone, timedelta
+from motor.motor_asyncio import AsyncIOMotorClient
+from config import Config
+from logger import LOGGER
+
+
+class Database:
+    def __init__(self, uri: str, db_name: str = "GutsMediaDownloader"):
+        self.client = AsyncIOMotorClient(uri)
+        self.db = self.client[db_name]
+        self.batches = self.db.batches
+        self.topics = self.db.topics
+        self.uploaded_files = self.db.uploaded_files
+        self.msg_logs = self.db.msg_logs
+        self.authorized_users = self.db.authorized_users
+        self.app_logins = self.db.app_logins
+
+    # ==========================================
+    # 1. USER ACCESS CONTROL (AUTH SYSTEM)
+    # ==========================================
+    async def add_authorized_user(self, user_id: int, days: int = 0, added_by: int = 0):
+        uid = int(user_id)
+        now = datetime.now(timezone.utc)
+        expires_at = (
+            (now + timedelta(days=int(days))).isoformat() if int(days) > 0 else None
+        )
+
+        await self.authorized_users.update_one(
+            {"user_id": uid},
+            {
+                "$set": {
+                    "user_id": uid,
+                    "added_by": int(added_by),
+                    "added_at": now.isoformat(),
+                    "expires_at": expires_at,
+                    "days": int(days),
+                }
+            },
+            upsert=True,
+        )
+
+    async def remove_authorized_user(self, user_id: int) -> bool:
+        res = await self.authorized_users.delete_one({"user_id": int(user_id)})
+        return res.deleted_count > 0
+
+    async def is_user_authorized(self, user_id: int) -> bool:
+        uid = int(user_id)
+        admin_ids = set()
+        for attr in ("ADMIN_ID", "OWNER_ID", "SUDO_USERS"):
+            val = getattr(Config, attr, None)
+            if isinstance(val, (list, tuple, set)):
+                admin_ids.update(int(x) for x in val if str(x).isdigit())
+            elif val and str(val).isdigit():
+                admin_ids.add(int(val))
+
+        if uid in admin_ids:
+            return True
+
+        doc = await self.authorized_users.find_one({"user_id": uid})
+        if not doc:
+            return False
+
+        expires_at = doc.get("expires_at")
+        if expires_at:
+            try:
+                exp_dt = datetime.fromisoformat(expires_at)
+                if datetime.now(timezone.utc) > exp_dt:
+                    await self.authorized_users.delete_one({"user_id": uid})
+                    return False
+            except Exception:
+                pass
+        return True
+
+    async def get_all_authorized_users(self) -> list[dict]:
+        return await self.authorized_users.find({}).to_list(length=500)
+
+    # ==========================================
+    # 2. SAVED APPX / CLASSX LOGIN SESSIONS
+    # ==========================================
+    async def save_app_login(
+        self,
+        user_id: int,
+        api: str,
+        app_name: str,
+        token: str,
+        userid: str = "",
+        login_label: str = "",
+        password: str = "",
+    ):
+        clean_api = str(api).strip().rstrip("/").lower()
+        await self.app_logins.update_one(
+            {"user_id": int(user_id), "api_key": clean_api},
+            {
+                "$set": {
+                    "user_id": int(user_id),
+                    "api_key": clean_api,
+                    "api": str(api).strip(),
+                    "app_name": str(app_name).strip(),
+                    "token": str(token).replace("Bearer ", "").strip(),
+                    "userid": str(userid).strip(),
+                    "login_label": str(login_label).strip(),
+                    "password": (str(password)),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+
+    async def get_app_login(self, user_id: int, api: str) -> dict | None:
+        clean_api = str(api).strip().rstrip("/").lower()
+        return await self.app_logins.find_one(
+            {"user_id": int(user_id), "api_key": clean_api}
+        )
+
+    async def delete_app_login(self, user_id: int, api: str) -> bool:
+        clean_api = str(api).strip().rstrip("/").lower()
+        res = await self.app_logins.delete_one(
+            {"user_id": int(user_id), "api_key": clean_api}
+        )
+        return res.deleted_count > 0
+
+    # ==========================================
+    # 3. APPX / CLASSX APPS DIRECTORY
+    # ==========================================
+    async def get_all_apps(self) -> list[dict]:
+        apps = []
+        for col_name in ("apps", "appx_apps", "appx", "apis", "platforms"):
+            try:
+                docs = await self.db[col_name].find({}).to_list(length=2000)
+                if docs:
+                    for d in docs:
+                        name = (
+                            d.get("name")
+                            or d.get("app_name")
+                            or d.get("title")
+                            or d.get("select")
+                            or d.get("platform")
+                        )
+                        api = (
+                            d.get("api")
+                            or d.get("api_url")
+                            or d.get("url")
+                            or d.get("base_url")
+                        )
+                        if name and api:
+                            apps.append(
+                                {"name": str(name).strip(), "api": str(api).strip()}
+                            )
+                    if apps:
+                        break
+            except Exception:
+                continue
+
+        if not apps:
+            try:
+                batches = await self.batches.find({}).to_list(length=500)
+                seen = set()
+                for b in batches:
+                    api = str(b.get("api") or "").strip()
+                    if api and api not in seen:
+                        seen.add(api)
+                        domain = (
+                            api.replace("https://", "")
+                            .replace("http://", "")
+                            .split(".")[0]
+                            .title()
+                        )
+                        apps.append({"name": domain, "api": api})
+            except Exception:
+                pass
+
+        unique = {}
+        for a in apps:
+            unique[a["name"].lower()] = a
+        return sorted(unique.values(), key=lambda x: x["name"].lower())
+
+    # ==========================================
+    # 4. BATCH MANAGEMENT, SCHEDULER & WIPE
+    # ==========================================
+    async def add_batch(
+        self,
+        user_id,
+        course_id,
+        api,
+        token,
+        select,
+        time=None,
+        group_id="",
+        length=0,
+        credit=None,
+        filename=None,
+        thumb=None,
+        selected_subjects=None,
+    ):
+        batch_data = {
+            "user_id": user_id,
+            "course_id": course_id,
+            "api": api,
+            "token": token,
+            "select": select,
+            "time": time,
+            "group_id": group_id,
+            "length": length,
+            "credit": credit,
+            "filename": filename,
+            "thumb": thumb,
+            "selected_subjects": list(selected_subjects or []),
+            "status": "running",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await self.save_batch(batch_data)
+
+    async def save_batch(self, batch_data: dict):
+        cid = batch_data.get("course_id")
+        await self.batches.update_one(
+            {"course_id": cid},
+            {"$set": batch_data},
+            upsert=True,
+        )
+
+    async def save_batch_status(self, user_id, course_id, status: str):
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "status": status,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
+    async def get_batch(self, *args):
+        course_id = args[-1] if args else None
+        if course_id is None:
+            return None
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        return await self.batches.find_one({"course_id": {"$in": query_ids}})
+
+    async def get_all_batches(self, user_id=None) -> list[dict]:
+        query = {"user_id": user_id} if user_id else {}
+        return await self.batches.find(query).to_list(length=200)
+
+    async def get_all_batches_with_schedule(self) -> list[dict]:
+        return await self.batches.find(
+            {"time": {"$exists": True, "$ne": None, "$ne": ""}}
+        ).to_list(length=200)
+
+    async def delete_batch_completely(self, course_id, chat_id=None) -> dict:
+        """Completely delete batch config, uploaded file history, and topic cache."""
+        cid_str = str(course_id).strip()
+        query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [cid_str]
+
+        batch_doc = await self.batches.find_one({"course_id": {"$in": query_ids}})
+        target_chat = str(
+            chat_id or (batch_doc.get("group_id") if batch_doc else "")
+        ).strip()
+
+        b_res = await self.batches.delete_many({"course_id": {"$in": query_ids}})
+        f_res = await self.uploaded_files.delete_many({"course_id": {"$in": query_ids}})
+        t_deleted = 0
+        if target_chat:
+            t_res = await self.topics.delete_many({"chat_id": target_chat})
+            t_deleted = t_res.deleted_count
+
+        return {
+            "batches_deleted": b_res.deleted_count,
+            "files_cleared": f_res.deleted_count,
+            "topics_cleared": t_deleted,
+            "chat_id": target_chat,
+        }
+
+    # ==========================================
+    # 5. TELEGRAM FORUM TOPICS (NO DUPLICATES)
+    # ==========================================
+    async def get_topic(self, chat_id, subject_name: str):
+        clean_name = " ".join(str(subject_name).split())
+        norm_key = clean_name.lower()
+        doc = await self.topics.find_one(
+            {
+                "chat_id": str(chat_id),
+                "$or": [
+                    {"subject_key": norm_key},
+                    {"subject_name": clean_name},
+                ],
+            }
+        )
+        tid = doc.get("topic_id") if doc else None
+        try:
+            return int(tid) if tid else None
+        except Exception:
+            return None
+
+    async def save_topic(self, chat_id, subject_name: str, topic_id: int):
+        clean_name = " ".join(str(subject_name).split())
+        norm_key = clean_name.lower()
+        await self.topics.update_one(
+            {"chat_id": str(chat_id), "subject_key": norm_key},
+            {
+                "$set": {
+                    "chat_id": str(chat_id),
+                    "subject_key": norm_key,
+                    "subject_name": clean_name,
+                    "topic_id": int(topic_id),
+                }
+            },
+            upsert=True,
+        )
+
+    # ==========================================
+    # 6. UPLOADED FILES & LOG CACHE TRACKING
+    # ==========================================
+    async def is_file_uploaded(self, course_id, url: str) -> bool:
+        clean_u = str(url).split("?")[0].strip()
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        doc = await self.uploaded_files.find_one(
+            {"course_id": {"$in": query_ids}, "url_key": clean_u}
+        )
+        return bool(doc)
+
+    async def mark_file_uploaded(self, course_id, url: str, chat_id):
+        clean_u = str(url).split("?")[0].strip()
+        await self.uploaded_files.update_one(
+            {"course_id": course_id, "url_key": clean_u},
+            {
+                "$set": {
+                    "course_id": course_id,
+                    "url_key": clean_u,
+                    "chat_id": str(chat_id),
+                    "uploaded_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+
+    async def save_msg_id(self, url: str, msg_id: int):
+        clean_u = str(url).split("?")[0].strip()
+        await self.msg_logs.update_one(
+            {"url_key": clean_u},
+            {"$set": {"url_key": clean_u, "msg_id": int(msg_id)}},
+            upsert=True,
+        )
+
+    async def get_msg_id(self, url: str):
+        clean_u = str(url).split("?")[0].strip()
+        doc = await self.msg_logs.find_one({"url_key": clean_u})
+        return doc.get("msg_id") if doc else None
+
+
+db_uri = (
+    getattr(Config, "MONGO_URI", None)
+    or getattr(Config, "DB_URL", None)
+    or getattr(Config, "DATABASE_URL", "")
+)
+db_name = getattr(Config, "DB_NAME", "GutsMediaDownloader")
+db_instance = Database(db_uri, db_name)

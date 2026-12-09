@@ -1,0 +1,1144 @@
+"""
+modules/tasks.py - Single-File Sequential High-Speed Pipeline (Rate-Limit Safe)
+Supports:
+- Strict 1-by-1 Sequential Execution (preserves exact Video -> PDF order & avoids 429 rate limits)
+- Multi-URL Fallback ('||') Validation & Auto-Refresh Support
+- Smart Chapter/Subject Forum Routing ('STRATEGY' -> STRATEGY, Chapters -> PERCENTAGE)
+- Multi-PDF + Interactive Quiz (.html) Upload Support
+- Complete Batch Wipe Helper (/delbatch)
+"""
+import asyncio
+import html
+import inspect
+import os
+import shutil
+import ssl
+import time
+from urllib.parse import urlparse
+import aiohttp
+from pyrogram.errors import FloodWait
+from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
+from logger import LOGGER
+from config import Config
+from master.database import db_instance
+from master import helper, logdb
+from constant import msg
+from modules.manager import create_topic
+from modules.apnaex_extractor import (
+    stream_batch_apnaex_logic,
+    resolve_single_video_url,
+    RateLimitError,
+    GENERIC_CONTAINER_NAMES,
+)
+
+DEV_BRAND = "GUTS MEDIA DOWNLOADER"
+DEFAULT_MAX_RETRIES = 2
+
+ACTIVE_BATCHES: dict[str, dict] = {}
+STOP_FLAGS: dict[str, bool] = {}
+GLOBAL_STOP: bool = False
+
+TOPIC_LOCKS: dict[str, asyncio.Lock] = {}
+TOPIC_MEM_CACHE: dict[str, int] = {}
+TOPIC_THUMB_LOCKS: dict[str, asyncio.Lock] = {}
+TOPIC_THUMB_POSTED: set[str] = set()
+
+ERROR_URL_MARKERS = (
+    "error",
+    "invalid",
+    "not_found",
+    "not-found",
+    "404",
+    "403",
+    "500",
+    "null",
+    "undefined",
+    "expired",
+    "failed",
+)
+
+
+def is_batch_stopped(course_id) -> bool:
+    return GLOBAL_STOP or STOP_FLAGS.get(str(course_id), False)
+
+
+def request_stop_batch(course_id=None) -> list[str]:
+    """Stop a specific batch ID, or ALL running batches, and immediately release ACTIVE_BATCHES lock."""
+    global GLOBAL_STOP
+    stopped = []
+    if course_id:
+        key = str(course_id).strip()
+        STOP_FLAGS[key] = True
+        ACTIVE_BATCHES.pop(key, None)
+        stopped.append(key)
+        return stopped
+
+    GLOBAL_STOP = True
+    all_keys = set(list(STOP_FLAGS.keys()) + list(ACTIVE_BATCHES.keys()))
+    for key in all_keys:
+        STOP_FLAGS[key] = True
+        ACTIVE_BATCHES.pop(key, None)
+        stopped.append(key)
+    return stopped
+
+
+async def delete_batch_data(course_id, chat_id=None) -> dict:
+    """Stop batch, wipe DB records & topic cache, and remove local temp folder."""
+    cid = str(course_id).strip()
+    request_stop_batch(cid)
+    res = await db_instance.delete_batch_completely(cid, chat_id=chat_id)
+
+    target_chat = res.get("chat_id")
+    if target_chat:
+        stale_keys = [k for k in TOPIC_MEM_CACHE if k.startswith(f"{target_chat}:")]
+        for k in stale_keys:
+            TOPIC_MEM_CACHE.pop(k, None)
+        thumb_keys = [k for k in TOPIC_THUMB_POSTED if k.startswith(f"{target_chat}:")]
+        for k in thumb_keys:
+            TOPIC_THUMB_POSTED.discard(k)
+
+    save_dir = os.path.join("downloads", cid)
+    try:
+        if os.path.exists(save_dir):
+            shutil.rmtree(save_dir)
+    except Exception:
+        pass
+    return res
+
+
+def _make_overall_bar(pct: float, length: int = 12) -> str:
+    pct = max(0.0, min(100.0, float(pct)))
+    filled = int(round((pct / 100.0) * length))
+    return "▰" * filled + "▱" * (length - filled)
+
+
+def _make_file_bar(pct: float, length: int = 12) -> str:
+    pct = max(0.0, min(100.0, float(pct)))
+    filled = int(round((pct / 100.0) * length))
+    return "█" * filled + "░" * (length - filled)
+
+
+def _format_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:02d}h {m:02d}m {s:02d}s"
+    return f"{m:02d}m {s:02d}s"
+
+
+def _resolve_forum_topic_title(subject_name: str, topic_name: str, chapter_name: str = "") -> str:
+    clean_sub = " ".join(str(subject_name or "").split()).strip()
+    clean_chap = " ".join(str(chapter_name or "").split()).strip()
+    clean_topic = " ".join(str(topic_name or "").split()).split("▸")[0].strip()
+
+    if "strategy" in clean_sub.lower() and clean_sub:
+        return clean_sub[:120]
+
+    for candidate in (clean_chap, clean_topic):
+        if (
+            candidate
+            and candidate.lower() not in ("general", "none", "null", "n/a", "untitled")
+            and candidate.lower() not in GENERIC_CONTAINER_NAMES
+        ):
+            return candidate[:120]
+
+    if clean_sub and clean_sub.lower() not in ("general", "none", "null", "n/a"):
+        return clean_sub[:120]
+    return "General"
+
+
+def _is_broken_or_error_url(url: str) -> tuple[bool, str]:
+    if not url or not isinstance(url, str):
+        return True, "Empty URL"
+
+    clean = url.strip()
+    # Extract the primary candidate URL before '||' and '*'
+    first_url = clean.split("||")[0].strip()
+    if not first_url.startswith(("http://", "https://")):
+        return True, "URL does not start with http/https"
+
+    base_url = first_url.split("*")[0]
+    parsed = urlparse(base_url)
+    if not parsed.netloc or "." not in parsed.netloc:
+        return True, "Malformed domain in URL"
+
+    lower_path = parsed.path.lower()
+    if lower_path in ("", "/", "/null", "/none", "/undefined", "/error"):
+        return True, "Empty or placeholder URL path"
+
+    for marker in ERROR_URL_MARKERS:
+        if f"/{marker}" in lower_path or lower_path.endswith(marker):
+            return True, f"Error marker '{marker}' detected in URL"
+
+    return False, ""
+
+
+async def _safe_delete_message(message_obj):
+    if not message_obj:
+        return
+    try:
+        await message_obj.delete()
+    except Exception:
+        pass
+
+
+async def _cleanup_message_list(msg_list: list):
+    for m in list(msg_list):
+        await _safe_delete_message(m)
+    msg_list.clear()
+
+
+def get_caption_selector_keyboard(course_id) -> KM:
+    cid = str(course_id)
+    return KM(
+        [
+            [
+                KB("1️⃣ Type 1", callback_data=f"cap_style:1:{cid}"),
+                KB("2️⃣ Type 2", callback_data=f"cap_style:2:{cid}"),
+                KB("3️⃣ Type 3", callback_data=f"cap_style:3:{cid}"),
+            ]
+        ]
+    )
+
+
+async def send_caption_selector_prompt(bot, chat_id: int, course_id):
+    await bot.send_message(
+        int(chat_id),
+        msg.CAPTION_STYLE_PREVIEW,
+        reply_markup=get_caption_selector_keyboard(course_id),
+        disable_web_page_preview=True,
+    )
+
+
+def _inject_subject_in_caption(caption: str, subject_name: str) -> str:
+    clean_sub = " ".join(str(subject_name or "").split())
+    if not clean_sub or clean_sub.lower() == "general":
+        return caption
+    if clean_sub.lower() in caption.lower():
+        return caption
+
+    sub_line = f"📚 <b>Subject:</b> {html.escape(clean_sub)}"
+    lines = caption.splitlines()
+    for idx, line in enumerate(lines):
+        if "Course:" in line or "Batch:" in line:
+            lines.insert(idx + 1, sub_line)
+            return "\n".join(lines)
+    return f"{sub_line}\n{caption}"
+
+
+def _format_item_captions(
+    style_key: str,
+    name: str,
+    course_name: str,
+    subjectname: str,
+    topicname: str,
+    ts_str: str,
+    credit: str,
+) -> tuple[str, str]:
+    safe_credit = credit.strip() if credit and str(credit).lower() != "no" else DEV_BRAND
+    styles = getattr(msg, "CAPTION_STYLES", {})
+    chosen = styles.get(str(style_key)) or styles.get("1")
+    if chosen:
+        v_cap = chosen["video"].format(name, course_name, topicname, ts_str, safe_credit)
+        p_cap = chosen["pdf"].format(name, course_name, topicname, ts_str, safe_credit)
+    else:
+        v_cap = msg.VIDEO_CAPTION_V2.format(name, course_name, topicname, ts_str, safe_credit)
+        p_cap = msg.PDF_CAPTION_V2.format(name, course_name, topicname, ts_str, safe_credit)
+
+    v_cap = _inject_subject_in_caption(v_cap, subjectname)
+    p_cap = _inject_subject_in_caption(p_cap, subjectname)
+    return v_cap, p_cap
+
+
+async def _maybe_await(val):
+    if inspect.isawaitable(val):
+        return await val
+    return val
+
+
+async def _get_or_create_forum_topic(bot, chat_id, topic_title: str) -> int | None:
+    if not chat_id:
+        return None
+    cid = int(chat_id)
+    clean_title = " ".join(str(topic_title or "General").split())[:120]
+    cache_key = f"{cid}:{clean_title.lower()}"
+
+    if cache_key in TOPIC_MEM_CACHE:
+        return TOPIC_MEM_CACHE[cache_key]
+
+    lock = TOPIC_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        if cache_key in TOPIC_MEM_CACHE:
+            return TOPIC_MEM_CACHE[cache_key]
+
+        existing_id = await db_instance.get_topic(cid, clean_title)
+        if not existing_id:
+            existing_id = await db_instance.get_topic(str(cid), clean_title)
+
+        if existing_id and int(existing_id) > 1:
+            tid = int(existing_id)
+            TOPIC_MEM_CACHE[cache_key] = tid
+            return tid
+
+        for attempt in range(1, 4):
+            try:
+                created_id = await create_topic(bot, cid, clean_title)
+                if created_id and int(created_id) > 1:
+                    tid = int(created_id)
+                    TOPIC_MEM_CACHE[cache_key] = tid
+                    await db_instance.save_topic(cid, clean_title, tid)
+                    LOGGER.info(f"[Forum Topic Created] '{clean_title}' -> thread_id={tid}")
+                    return tid
+            except FloodWait as fw:
+                wait_s = int(getattr(fw, "value", 5)) + 1
+                LOGGER.warning(f"FloodWait creating topic '{clean_title}', sleeping {wait_s}s...")
+                await asyncio.sleep(wait_s)
+            except Exception as e:
+                LOGGER.error(f"Attempt {attempt} failed creating topic '{clean_title}': {e}")
+                await asyncio.sleep(2)
+
+    return None
+
+
+async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, course_id) -> bool:
+    """Post and pin the batch thumbnail once in every chapter topic."""
+    if not thumb or str(thumb).strip().lower() in {"", "no", "none", "null"}:
+        LOGGER.warning(
+            f"[Topic Thumbnail Skipped] Batch={course_id} | Topic={forum_id} | No thumbnail configured"
+        )
+        return False
+
+    try:
+        cid = int(chat_id)
+        tid = int(forum_id)
+    except (TypeError, ValueError):
+        LOGGER.error(f"[Topic Thumbnail Failed] Invalid chat/topic ID: {chat_id}/{forum_id}")
+        return False
+
+    cache_key = f"{cid}:{tid}"
+    if cache_key in TOPIC_THUMB_POSTED:
+        return True
+
+    lock = TOPIC_THUMB_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        if cache_key in TOPIC_THUMB_POSTED:
+            return True
+        try:
+            photo_message = await bot.send_photo(
+                chat_id=cid,
+                photo=thumb,
+                caption=(
+                    f"📚 <b>{html.escape(str(course_name or 'Batch'))}</b>\n"
+                    f"🆔 <code>{html.escape(str(course_id))}</code>"
+                ),
+                message_thread_id=tid,
+            )
+            try:
+                await photo_message.pin(disable_notification=True)
+            except Exception as pin_error:
+                LOGGER.error(
+                    f"[Topic Thumbnail Pin Failed] Batch={course_id} | Topic={tid} | {pin_error}"
+                )
+                return False
+
+            TOPIC_THUMB_POSTED.add(cache_key)
+            LOGGER.info(
+                f"[Topic Thumbnail Pinned] Batch={course_id} | Group={cid} | Topic={tid} | Message={photo_message.id}"
+            )
+            return True
+        except Exception as send_error:
+            LOGGER.error(
+                f"[Topic Thumbnail Upload Failed] Batch={course_id} | Group={cid} | Topic={tid} | {send_error}"
+            )
+            return False
+
+
+async def _notify_failed_file(
+    bot, course_id, name, reason="Invalid / Empty URL", url_preview="", silent_on_reupload: bool = False
+):
+    if silent_on_reupload:
+        LOGGER.info(f"[Reupload Filtered Broken Link] Batch={course_id} | {name} | {reason}")
+        return
+
+    safe_name = html.escape(str(name)[:60])
+    safe_reason = html.escape(str(reason)[:150])
+    primary_preview = str(url_preview).split("||")[0] if url_preview else "N/A"
+    safe_url = html.escape(primary_preview[:85])
+
+    alert_text = (
+        f"⚠️ <b>File Skipped (After Auto-Retry)</b>\n"
+        f"🆔 <b>Batch ID:</b> <code>{course_id}</code>\n"
+        f"📄 <b>File:</b> <code>{safe_name}</code>\n"
+        f"❌ <b>Reason:</b> {safe_reason}\n"
+        f"🔗 <b>URL:</b> <code>{safe_url}</code>"
+    )
+    LOGGER.warning(f"[Skipped] Batch={course_id} | {name} | {reason} | URL={primary_preview[:85]}")
+    try:
+        if Config.LOG_CHANNEL:
+            await bot.send_message(int(Config.LOG_CHANNEL), alert_text)
+    except Exception:
+        pass
+
+
+async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, progress_cb=None) -> tuple[bool, str]:
+    os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
+    api_base = url_data.get("api_base", "")
+    token = url_data.get("token", "")
+    userid = str(url_data.get("userid", ""))
+
+    headers = {
+        "User-Agent": "okhttp/4.9.1",
+        "Accept": "application/pdf,application/octet-stream,*/*",
+        "Accept-Encoding": "identity",
+        "Client-Service": "Appx",
+        "Auth-Key": "appxapi",
+        "source": "website",
+    }
+    if token:
+        headers["Authorization"] = token
+    if userid:
+        headers["User-ID"] = userid
+    if api_base:
+        headers["Referer"] = f"{api_base.rstrip('/')}/"
+        headers["Origin"] = api_base.rstrip("/")
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    timeout = aiohttp.ClientTimeout(total=120, connect=20)
+    connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with session.get(url, headers=headers, allow_redirects=True) as resp:
+                if resp.status == 429:
+                    raise RateLimitError("HTTP 429 Too Many Requests from PDF server")
+                if resp.status != 200:
+                    return False, f"HTTP {resp.status} from PDF server"
+
+                content_type = resp.headers.get("Content-Type", "").lower()
+                if "text/html" in content_type:
+                    body_snippet = (await resp.text(errors="ignore"))[:100].strip()
+                    return False, f"Server returned HTML instead of PDF ({body_snippet})"
+
+                total_bytes = int(resp.headers.get("Content-Length", 0))
+                bytes_written = 0
+                last_update = time.time()
+                start_dl = last_update
+
+                with open(pdf_path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(1048576):  # 1MB chunks
+                        if chunk:
+                            f.write(chunk)
+                            bytes_written += len(chunk)
+                            now = time.time()
+                            if progress_cb and (now - last_update >= 6.0):
+                                last_update = now
+                                speed = bytes_written / max(now - start_dl, 1.0)
+                                if total_bytes > 0:
+                                    pct = bytes_written / total_bytes * 100
+                                    bar = _make_file_bar(pct)
+                                    eta_s = max(0, int((total_bytes - bytes_written) / max(speed, 1.0)))
+                                    await progress_cb(
+                                        f"⬇️ <b>Downloading PDF:</b> [{bar}] <b>{pct:.1f}%</b>\n"
+                                        f"📦 <code>{helper._format_bytes(bytes_written)} / {helper._format_bytes(total_bytes)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
+                                    )
+                                else:
+                                    await progress_cb(
+                                        f"⬇️ <b>Downloading PDF:</b> <code>{helper._format_bytes(bytes_written)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code>"
+                                    )
+
+                if bytes_written == 0:
+                    return False, "Downloaded 0 bytes (empty file)"
+
+                return True, ""
+    except RateLimitError:
+        raise
+    except asyncio.TimeoutError:
+        return False, "PDF download timed out (120s)"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+async def _refresh_video_url(url_data: dict) -> str:
+    api_base = url_data.get("api_base", "")
+    batch_id = url_data.get("batch_id", "")
+    video_id = url_data.get("video_id", "")
+    token = url_data.get("token", "")
+    userid = url_data.get("userid", "")
+    if not (api_base and batch_id and video_id):
+        return url_data.get("url", "")
+
+    headers = {
+        "Client-Service": "Appx",
+        "source": "website",
+        "Auth-Key": "appxapi",
+        "Authorization": token,
+        "User-ID": str(userid),
+        "User-Agent": "okhttp/4.9.1"
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            return await resolve_single_video_url(
+                session, api_base, batch_id, video_id, headers, item_data=None
+            )
+    except RateLimitError:
+        raise
+    except Exception as e:
+        LOGGER.error(f"Fresh URL refresh failed for {video_id}: {e}")
+        return url_data.get("url", "")
+
+
+async def process_single_item(
+    bot,
+    course_id,
+    course_name,
+    url_data,
+    save_dir,
+    credit,
+    thumb,
+    chat_id,
+    counters: dict,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    progress_cb=None,
+    forum_id: int | None = None,
+    force_reupload: bool = False,
+):
+    raw_name = url_data.get("name", "Untitled")
+    name = await _maybe_await(helper.sanitize_name(raw_name))
+    subjectname = url_data.get("subjectName", "General")
+    topicname = url_data.get("topicName", "General")
+    chapter_name = url_data.get("chapterName", "")
+    timestamp = url_data.get("timestamp", "")
+    file_type = url_data.get("type", "video")
+    style_key = str(url_data.get("caption_style") or "1")
+
+    forum_title = _resolve_forum_topic_title(subjectname, topicname, chapter_name)
+    if not forum_id or int(forum_id) <= 1:
+        forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title)
+
+    if not forum_id or int(forum_id) <= 1:
+        LOGGER.error(f"[Strict Topic Routing] Could not resolve Forum Topic for '{forum_title}' — aborting General dump!")
+        counters["failed"] += 1
+        await _notify_failed_file(
+            bot, course_id, name, reason=f"Could not create Forum Topic '{forum_title}'", url_preview=url_data.get("url", "")
+        )
+        return False
+
+    target_thread_id = int(forum_id)
+    await _ensure_topic_thumbnail(
+        bot, chat_id, target_thread_id, thumb, course_name, course_id
+    )
+    ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
+    video_caption, pdf_caption = _format_item_captions(
+        style_key, name, course_name, subjectname, topicname, ts_str, credit
+    )
+
+    fail_reason = "Unknown error"
+    url_refreshed_once = False
+
+    for attempt in range(1, max_retries + 2):
+        if is_batch_stopped(course_id):
+            return False
+
+        url = url_data.get("url", "")
+        primary_url = url.split("||")[0].strip() if url else ""
+
+        is_bad, bad_reason = _is_broken_or_error_url(url)
+        if is_bad:
+            fail_reason = bad_reason
+            if attempt <= max_retries:
+                backoff_s = 3 * attempt
+                if progress_cb:
+                    await progress_cb(f"🔄 <b>Invalid URL, Auto-Retrying ({attempt}/{max_retries}) in {backoff_s}s...</b>")
+                await asyncio.sleep(backoff_s)
+                if file_type == "video" and not url_refreshed_once:
+                    try:
+                        url_data["url"] = await _refresh_video_url(url_data)
+                        url_refreshed_once = True
+                    except RateLimitError:
+                        fail_reason = "Rate Limit (429) during URL refresh"
+                        break
+                continue
+            counters["failed"] += 1
+            await _notify_failed_file(
+                bot,
+                course_id,
+                name,
+                reason=fail_reason,
+                url_preview=str(url),
+                silent_on_reupload=force_reupload,
+            )
+            return False
+
+        if not force_reupload and await db_instance.is_file_uploaded(course_id, primary_url):
+            return True
+
+        success = await logdb.check_and_send_from_db(
+            bot,
+            primary_url,
+            int(chat_id),
+            video_caption,
+            pdf_caption,
+            counters["pdf"],
+            counters["video"],
+            target_thread_id,
+            is_pdf=(file_type in ("pdf", "quiz_html")),
+        )
+        if success:
+            await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+            if file_type in ("pdf", "quiz_html"):
+                counters["pdf"] += 1
+            else:
+                counters["video"] += 1
+            await asyncio.sleep(0.8)
+            return True
+
+        # 1. VIDEO UPLOAD
+        if file_type == "video":
+            yt_video_id = await _maybe_await(helper.get_youtube_video_id(primary_url))
+            if yt_video_id:
+                if is_batch_stopped(course_id):
+                    return False
+                from constant.buttom import yt_keyboard
+                kb = yt_keyboard(
+                    f"https://www.youtube.com/watch?v={yt_video_id}",
+                    f"https://www.youtube.com/watch?v={yt_video_id}"
+                )
+                sent_msg = await bot.send_message(
+                    chat_id=int(chat_id),
+                    text=msg.YT_VIDEO_CAPTION + f"\n\n📚 <b>Subject:</b> {html.escape(subjectname)}\n🗂 <b>Topic:</b> {html.escape(topicname)}\n<b>{html.escape(name)}</b>",
+                    reply_markup=kb,
+                    message_thread_id=target_thread_id,
+                )
+                await db_instance.save_msg_id(primary_url, sent_msg.id)
+                await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                counters["video"] += 1
+                await asyncio.sleep(1.0)
+                return True
+
+            if progress_cb:
+                retry_tag = f" (Retry {attempt - 1}/{max_retries})" if attempt > 1 else ""
+                await progress_cb(f"⬇️ <b>Downloading Video{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
+
+            try:
+                filename = await helper.download_video(url, name, save_dir, credit, progress_cb=progress_cb)
+                if is_batch_stopped(course_id):
+                    return False
+                if filename and os.path.exists(filename) and os.path.getsize(filename) > 0:
+                    if progress_cb:
+                        await progress_cb(
+                            f"⬆️ <b>Uploading Video:</b> [{_make_file_bar(0)}] <b>0.0%</b>\n"
+                            f"📦 <code>{helper._format_bytes(os.path.getsize(filename))}</code> • Starting upload..."
+                        )
+                    sent_msg = await helper.send_vid(
+                        bot,
+                        primary_url,
+                        video_caption,
+                        filename,
+                        name,
+                        int(chat_id),
+                        target_thread_id,
+                        thumb,
+                        progress_cb=progress_cb,
+                    )
+                    if sent_msg:
+                        await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                        counters["video"] += 1
+                        return True
+                    fail_reason = "Telegram video upload returned None"
+                else:
+                    fail_reason = "download_video returned empty or missing file"
+            except Exception as ve:
+                fail_reason = f"{type(ve).__name__}: {ve}"
+                if "429" in fail_reason or "Too Many Requests" in fail_reason:
+                    break
+
+            if attempt <= max_retries and not is_batch_stopped(course_id):
+                backoff_s = 3 * attempt
+                if progress_cb:
+                    await progress_cb(f"🔄 <b>Auto-Retrying Video ({attempt}/{max_retries}) in {backoff_s}s...</b>")
+                await asyncio.sleep(backoff_s)
+                if not url_refreshed_once:
+                    try:
+                        url_data["url"] = await _refresh_video_url(url_data)
+                        url_refreshed_once = True
+                    except RateLimitError:
+                        fail_reason = "Rate Limit (429) during URL refresh"
+                        break
+                continue
+
+        # 2. PDF UPLOAD
+        elif file_type == "pdf":
+            pdf_path = os.path.join(save_dir, f"{name}.pdf")
+            if progress_cb:
+                retry_tag = f" (Retry {attempt - 1}/{max_retries})" if attempt > 1 else ""
+                await progress_cb(f"⬇️ <b>Downloading PDF{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
+            try:
+                ok, err_msg = await _download_pdf_with_headers(primary_url, pdf_path, url_data, progress_cb=progress_cb)
+                if is_batch_stopped(course_id):
+                    return False
+                if ok and os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 0:
+                    last_pdf_up = [0.0]
+
+                    async def _pdf_up_progress(cur, tot):
+                        now = time.time()
+                        if progress_cb and (now - last_pdf_up[0] >= 6.0 or cur == tot):
+                            last_pdf_up[0] = now
+                            pct = (cur / tot * 100) if tot else 0
+                            bar = _make_file_bar(pct)
+                            await progress_cb(
+                                f"⬆️ <b>Uploading PDF:</b> [{bar}] <b>{pct:.1f}%</b>\n"
+                                f"📦 <code>{helper._format_bytes(cur)} / {helper._format_bytes(tot)}</code>"
+                            )
+
+                    prog = await bot.send_document(
+                        chat_id=int(chat_id),
+                        document=pdf_path,
+                        caption=pdf_caption,
+                        file_name=f"{name}.pdf",
+                        message_thread_id=target_thread_id,
+                        progress=_pdf_up_progress,
+                    )
+                    try:
+                        if Config.LOG_CHANNEL:
+                            log_msg = await prog.copy(int(Config.LOG_CHANNEL))
+                            if log_msg:
+                                await db_instance.save_msg_id(primary_url, log_msg.id)
+                        else:
+                            await db_instance.save_msg_id(primary_url, prog.id)
+                    except Exception:
+                        pass
+
+                    await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                    counters["pdf"] += 1
+                    await asyncio.sleep(0.8)
+                    return True
+                else:
+                    fail_reason = err_msg or "PDF link invalid or empty file"
+            except RateLimitError:
+                fail_reason = "Rate Limit (429) from PDF server"
+                break
+            except Exception as e:
+                fail_reason = f"{type(e).__name__}: {e}"
+                LOGGER.error(f"PDF upload error ({name}): {e}")
+            finally:
+                try:
+                    if os.path.exists(pdf_path):
+                        os.remove(pdf_path)
+                except Exception:
+                    pass
+
+            if attempt <= max_retries and not is_batch_stopped(course_id):
+                backoff_s = 3 * attempt
+                if progress_cb:
+                    await progress_cb(f"🔄 <b>Auto-Retrying PDF ({attempt}/{max_retries}) in {backoff_s}s...</b>")
+                await asyncio.sleep(backoff_s)
+                continue
+
+        # 3. QUIZ HTML UPLOAD
+        elif file_type == "quiz_html":
+            os.makedirs(save_dir, exist_ok=True)
+            html_path = os.path.join(save_dir, f"{name}.html")
+            html_body = url_data.get("html_content", "")
+            if not html_body:
+                fail_reason = "Quiz HTML content was empty"
+                break
+
+            try:
+                with open(html_path, "w", encoding="utf-8") as hf:
+                    hf.write(html_body)
+
+                if progress_cb:
+                    await progress_cb(f"⬆️ <b>Uploading Quiz (.html):</b> [{_make_file_bar(100)}] <b>100%</b>")
+
+                q_count = url_data.get("question_count", 0)
+                quiz_caption = (
+                    f"📝 <b>Interactive Quiz (HTML)</b>\n"
+                    f"📄 <b>Title:</b> <code>{html.escape(name)}</code>\n"
+                    f"📚 <b>Course:</b> {html.escape(str(course_name))}\n"
+                    f"📚 <b>Subject:</b> {html.escape(str(subjectname))}\n"
+                    f"📂 <b>Chapter:</b> {html.escape(str(topicname))}\n"
+                    f"❓ <b>Questions:</b> {q_count}\n\n"
+                    f"💡 <i>Open this HTML file in any browser to attempt the quiz offline!</i>\n"
+                    f"🛠 <i>Powered by <b>{DEV_BRAND}</b></i>"
+                )
+
+                prog = await bot.send_document(
+                    chat_id=int(chat_id),
+                    document=html_path,
+                    caption=quiz_caption,
+                    file_name=f"{name}.html",
+                    message_thread_id=target_thread_id,
+                )
+                try:
+                    if Config.LOG_CHANNEL:
+                        log_msg = await prog.copy(int(Config.LOG_CHANNEL))
+                        if log_msg:
+                            await db_instance.save_msg_id(primary_url, log_msg.id)
+                    else:
+                        await db_instance.save_msg_id(primary_url, prog.id)
+                except Exception:
+                    pass
+
+                await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                counters["pdf"] += 1
+                await asyncio.sleep(0.8)
+                return True
+            except Exception as qe:
+                fail_reason = f"{type(qe).__name__}: {qe}"
+                LOGGER.error(f"Quiz HTML upload error ({name}): {qe}")
+            finally:
+                try:
+                    if os.path.exists(html_path):
+                        os.remove(html_path)
+                except Exception:
+                    pass
+
+            if attempt <= max_retries and not is_batch_stopped(course_id):
+                await asyncio.sleep(3 * attempt)
+                continue
+            break
+
+    if not is_batch_stopped(course_id):
+        counters["failed"] += 1
+        await _notify_failed_file(
+            bot,
+            course_id,
+            name,
+            reason=fail_reason,
+            url_preview=url_data.get("url", ""),
+            silent_on_reupload=force_reupload,
+        )
+    return False
+
+
+async def start_live_stream_batch(
+    bot, course_id, api_base, token, userid, status_msg=None, force_reupload: bool = False
+):
+    """
+    Main Sequential Live Stream Entrypoint:
+    - Processes 1 item at a time in exact app order (Rate-limit safe).
+    - Single video uses 16-thread downloader + multi-connection MTProto upload for 20 MB/s+ speed.
+    """
+    global GLOBAL_STOP
+    GLOBAL_STOP = False
+
+    cursor = db_instance.batches.find({"course_id": course_id})
+    batches = await cursor.to_list(length=1)
+    if not batches:
+        cursor = db_instance.batches.find({"course_id": str(course_id)})
+        batches = await cursor.to_list(length=1)
+    data = batches[0] if batches else {}
+
+    if not data:
+        LOGGER.error(f"Batch not found for course_id: {course_id}")
+        return
+
+    course_name = data.get("select", "Unknown")
+    save_dir = os.path.join("downloads", str(course_id))
+    credit = data.get("credit", "")
+    thumb = data.get("thumb", None)
+    chat_id = data.get("group_id", "")
+    user_id = data.get("user_id", "")
+    start_time = time.time()
+
+    ephemeral_msgs: list = []
+    if status_msg:
+        ephemeral_msgs.append(status_msg)
+
+    if not data.get("caption_style") and user_id:
+        try:
+            await send_caption_selector_prompt(bot, int(user_id), course_id)
+        except Exception as e:
+            LOGGER.warning(f"Could not send caption selector prompt: {e}")
+
+    mode_label = "FULL RE-UPLOAD / RECOVERY" if force_reupload else "LIVE STREAM"
+    if not status_msg and chat_id:
+        try:
+            status_msg = await bot.send_message(
+                int(chat_id),
+                f"⚡ <b>{DEV_BRAND} — {mode_label}</b>\n\n"
+                f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                f"🔄 <b>Status:</b> Scanning lectures & uploading live...\n\n"
+                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+            )
+            ephemeral_msgs.append(status_msg)
+        except Exception as e:
+            LOGGER.error(f"Could not send group status message: {e}")
+
+    queue = asyncio.Queue(maxsize=2)
+    stats = {"scanned": 0, "scan_done": False, "rate_limited": None, "stopped": False}
+    counters = {"video": 0, "pdf": 0, "failed": 0, "processed": 0}
+    live_state = {
+        "subject": "Scanning...",
+        "topic": "Initializing...",
+        "title": "Initializing...",
+        "action": "⏳ Waiting for queue...",
+        "active_topic_id": None,
+        "topic_status_msg": None,
+    }
+    last_render_ts = [0.0]
+
+    batch_key = str(course_id).strip()
+    STOP_FLAGS[batch_key] = False
+    ACTIVE_BATCHES[batch_key] = {
+        "name": course_name,
+        "chat_id": chat_id,
+        "user_id": user_id,
+    }
+
+    def _build_progress_text() -> str:
+        total_scanned = max(stats["scanned"], counters["processed"])
+        overall_pct = (counters["processed"] / total_scanned * 100) if total_scanned > 0 else 0.0
+        overall_bar = _make_overall_bar(overall_pct)
+        elapsed_str = _format_duration(time.time() - start_time)
+        scan_state = "Completed ✅" if stats["scan_done"] else f"Scanning ({stats['scanned']}) 🔍"
+        header_tag = "♻️ FULL RECOVERY" if force_reupload else "⚡ LIVE STREAM"
+
+        return (
+            f"{header_tag[:2]} <b>{DEV_BRAND} — {header_tag[2:].strip()}</b>\n\n"
+            f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+            f"📊 <b>Overall:</b> [{overall_bar}] <b>{overall_pct:.1f}%</b> (<code>{counters['processed']}/{total_scanned}</code>)\n"
+            f"⏱ <b>Elapsed:</b> <code>{elapsed_str}</code> • 📡 <b>Scanner:</b> {scan_state}\n\n"
+            f"<blockquote>"
+            f"📂 <b>Subject:</b> {html.escape(str(live_state['subject']))}\n"
+            f"🗂 <b>Topic:</b> {html.escape(str(live_state['topic']))}\n"
+            f"📄 <b>File:</b> <code>{html.escape(str(live_state['title']))}</code>\n"
+            f"{live_state['action']}"
+            f"</blockquote>\n\n"
+            f"🎥 <b>Videos:</b> <code>{counters['video']}</code> | "
+            f"📄 <b>PDFs/Quizzes:</b> <code>{counters['pdf']}</code> | "
+            f"❌ <b>Skipped:</b> <code>{counters['failed']}</code>\n"
+            f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+        )
+
+    async def render_status_card(force: bool = False):
+        if stats.get("rate_limited") or is_batch_stopped(batch_key):
+            return
+        now = time.time()
+        if not force and (now - last_render_ts[0] < 6.0):
+            return
+        last_render_ts[0] = now
+        card_text = _build_progress_text()
+
+        if status_msg:
+            try:
+                await status_msg.edit_text(card_text)
+            except Exception:
+                pass
+
+        t_msg = live_state.get("topic_status_msg")
+        if t_msg:
+            try:
+                await t_msg.edit_text(card_text)
+            except Exception:
+                pass
+
+    async def update_live_action(action_html: str):
+        live_state["action"] = action_html
+        await render_status_card(force=False)
+
+    async def producer():
+        try:
+            await stream_batch_apnaex_logic(
+                course_id,
+                api_base,
+                token,
+                userid,
+                queue,
+                stats,
+                stop_check=lambda: is_batch_stopped(batch_key),
+            )
+        except RateLimitError as rle:
+            err_card = (
+                f"🛑 <b>RATE LIMIT (429) DETECTED — STOPPED SAFELY</b>\n\n"
+                f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                f"⚠️ <b>Reason:</b> {html.escape(str(rle))}\n"
+                f"✅ <b>Saved Progress:</b> {counters['video']} Videos, {counters['pdf']} PDFs/Quizzes uploaded.\n"
+                f"💡 <b>Resume after 1 hr:</b> App select karke <b>▶️ Resume</b> par click karein.\n\n"
+                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+            )
+            for target_msg in (status_msg, live_state.get("topic_status_msg")):
+                if target_msg:
+                    try:
+                        await target_msg.edit_text(err_card)
+                    except Exception:
+                        pass
+        except Exception as e:
+            LOGGER.error(f"Producer stream error: {e}")
+
+    async def consumer():
+        while True:
+            item = await queue.get()
+            if item is None or is_batch_stopped(batch_key):
+                if is_batch_stopped(batch_key):
+                    stats["stopped"] = True
+                queue.task_done()
+                break
+
+            latest_doc = await db_instance.batches.find_one({"course_id": course_id}) or data
+            item["caption_style"] = str(latest_doc.get("caption_style") or "1")
+
+            subj = item.get("subjectName", "General")
+            topc = item.get("topicName", "General")
+            chap = item.get("chapterName", "")
+            forum_title = _resolve_forum_topic_title(subj, topc, chap)
+            forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title)
+            if forum_id:
+                await _ensure_topic_thumbnail(
+                    bot, chat_id, forum_id, thumb, course_name, course_id
+                )
+
+            if forum_id and forum_id != live_state.get("active_topic_id"):
+                old_t_msg = live_state.get("topic_status_msg")
+                if old_t_msg:
+                    await _safe_delete_message(old_t_msg)
+                live_state["active_topic_id"] = forum_id
+                live_state["topic_status_msg"] = None
+                try:
+                    new_t_msg = await bot.send_message(
+                        int(chat_id),
+                        _build_progress_text(),
+                        message_thread_id=int(forum_id),
+                    )
+                    live_state["topic_status_msg"] = new_t_msg
+                    ephemeral_msgs.append(new_t_msg)
+                except Exception as te:
+                    LOGGER.warning(f"Could not post progress msg in topic {forum_id}: {te}")
+
+            counters["processed"] += 1
+            live_state["subject"] = subj
+            live_state["topic"] = topc
+            live_state["title"] = item.get("name", "Untitled")[:50]
+            live_state["action"] = "⏳ Checking cache / preparing..."
+            await render_status_card(force=True)
+
+            try:
+                await process_single_item(
+                    bot=bot,
+                    course_id=course_id,
+                    course_name=course_name,
+                    url_data=item,
+                    save_dir=save_dir,
+                    credit=credit,
+                    thumb=thumb,
+                    chat_id=chat_id,
+                    counters=counters,
+                    max_retries=DEFAULT_MAX_RETRIES,
+                    progress_cb=update_live_action,
+                    forum_id=forum_id,
+                    force_reupload=force_reupload,
+                )
+            except Exception as e:
+                LOGGER.error(f"Consumer item error: {e}")
+            finally:
+                queue.task_done()
+
+            if is_batch_stopped(batch_key):
+                stats["stopped"] = True
+                break
+
+            await db_instance.save_batch_status(
+                user_id,
+                course_id,
+                f"Live: {counters['processed']}/{stats['scanned']} | PDFs: {counters['pdf']} | Videos: {counters['video']}"
+            )
+
+    try:
+        await asyncio.gather(producer(), consumer())
+    finally:
+        STOP_FLAGS.pop(batch_key, None)
+        ACTIVE_BATCHES.pop(batch_key, None)
+
+    if not stats["rate_limited"]:
+        await _safe_delete_message(live_state.get("topic_status_msg"))
+        await _cleanup_message_list(ephemeral_msgs)
+
+    if stats.get("stopped"):
+        await db_instance.save_batch_status(user_id, course_id, "stopped")
+        try:
+            stop_notice = await bot.send_message(
+                int(chat_id),
+                f"🛑 <b>Batch Stopped Manually!</b>\n\n"
+                f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                f"🎥 <b>Videos:</b> {counters['video']} | 📄 <b>PDFs/Quizzes:</b> {counters['pdf']} | ❌ <b>Skipped:</b> {counters['failed']}\n"
+                f"💡 <b>Resume anytime:</b> App select karke <b>▶️ Resume</b> par click karein.\n\n"
+                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+            )
+            asyncio.create_task(_delayed_delete(stop_notice, 30))
+        except Exception:
+            pass
+    elif not stats["rate_limited"]:
+        await db_instance.save_batch_status(user_id, course_id, "completed")
+        try:
+            summary_msg = msg.LAST_BATCH_COMPLETED.format(course_id, course_name, counters["pdf"], counters["video"])
+            if counters["failed"] > 0 and not force_reupload:
+                summary_msg += f"\n\n⚠️ <b>Skipped Files (After Auto-Retry):</b> {counters['failed']}"
+            summary_msg += f"\n\n🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+            await bot.send_message(int(chat_id), summary_msg)
+        except Exception:
+            pass
+
+    try:
+        if os.path.exists(save_dir):
+            shutil.rmtree(save_dir)
+    except Exception:
+        pass
+
+
+async def _delayed_delete(message_obj, delay_sec: int = 30):
+    await asyncio.sleep(delay_sec)
+    await _safe_delete_message(message_obj)
+
+
+async def process_batch_upload(bot, course_id, all_data, status_msg=None):
+    global GLOBAL_STOP
+    GLOBAL_STOP = False
+
+    cursor = db_instance.batches.find({"course_id": course_id})
+    batches = await cursor.to_list(length=1)
+    if not batches:
+        cursor = db_instance.batches.find({"course_id": str(course_id)})
+        batches = await cursor.to_list(length=1)
+    data = batches[0] if batches else {}
+    if not data:
+        return
+
+    course_name = data.get("select", "Unknown")
+    save_dir = os.path.join("downloads", str(course_id))
+    credit = data.get("credit", "")
+    thumb = data.get("thumb", None)
+    chat_id = data.get("group_id", "")
+    counters = {"video": 0, "pdf": 0, "failed": 0, "processed": 0}
+
+    batch_key = str(course_id).strip()
+    STOP_FLAGS[batch_key] = False
+    ACTIVE_BATCHES[batch_key] = {
+        "name": course_name,
+        "chat_id": chat_id,
+        "user_id": data.get("user_id", ""),
+    }
+
+    try:
+        for item in all_data:
+            if is_batch_stopped(batch_key):
+                break
+            item["caption_style"] = str(data.get("caption_style") or "1")
+            await process_single_item(
+                bot,
+                course_id,
+                course_name,
+                item,
+                save_dir,
+                credit,
+                thumb,
+                chat_id,
+                counters,
+                max_retries=DEFAULT_MAX_RETRIES,
+            )
+    finally:
+        STOP_FLAGS.pop(batch_key, None)
+        ACTIVE_BATCHES.pop(batch_key, None)

@@ -1,0 +1,82 @@
+#!/bin/bash
+# appxdl - Smart downloader for ClassX / AppX HLS (master-xxx, .m3u8) and MP4 streams
+
+URL=""
+OUTPUT=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -u)
+            URL="$2"
+            shift 2
+            ;;
+        -o)
+            OUTPUT="$2"
+            shift 2
+            ;;
+        *)
+            if [ -z "$URL" ]; then
+                URL="$1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [ -z "$URL" ]; then
+    echo "Usage: appxdl -u <url> [-o <output>]"
+    exit 1
+fi
+
+if [ -z "$OUTPUT" ]; then
+    OUTPUT="downloaded_$(date +%s).mkv"
+fi
+
+# Strip optional *key suffix for stream fetching (Python helper handles XOR key if present)
+CLEAN_URL="${URL%%\**}"
+
+HEADERS=$'User-Agent: okhttp/4.9.1\r\nClient-Service: Appx\r\nAuth-Key: appxapi\r\nsource: website\r\n'
+
+echo "Downloading: $CLEAN_URL"
+echo "Output: $OUTPUT"
+
+# 1. HLS / ClassX v2 master-xxxx / .m3u8 streams -> use ffmpeg directly
+if echo "$CLEAN_URL" | grep -qiE "\.m3u8|/master-|transcoded-videos"; then
+    echo "Detected HLS / ClassX stream, using ffmpeg..."
+    ffmpeg -y -headers "$HEADERS" -allowed_extensions ALL -protocol_whitelist "file,http,https,tcp,tls,crypto" -i "$CLEAN_URL" -c copy -bsf:a aac_adtstoasc "$OUTPUT"
+    if [ $? -eq 0 ] && [ -s "$OUTPUT" ]; then
+        echo "Download completed via ffmpeg: $OUTPUT"
+        exit 0
+    fi
+
+    echo "ffmpeg failed, trying yt-dlp with HLS force..."
+    yt-dlp --no-check-certificate --force-generic-extractor \
+        --add-header "User-Agent:okhttp/4.9.1" \
+        --add-header "Client-Service:Appx" \
+        --add-header "Auth-Key:appxapi" \
+        --add-header "source:website" \
+        -o "$OUTPUT" "$CLEAN_URL"
+    exit $?
+
+# 2. DASH (.mpd) streams
+elif echo "$CLEAN_URL" | grep -qi "\.mpd"; then
+    yt-dlp --no-check-certificate --allow-unplayable-formats -o "$OUTPUT" "$CLEAN_URL"
+    exit $?
+
+# 3. Direct MP4 / MKV / WebM files
+elif echo "$CLEAN_URL" | grep -qiE "\.mp4|\.mkv|\.webm"; then
+    aria2c -x 16 -j 32 --header="User-Agent: okhttp/4.9.1" -o "$(basename "$OUTPUT")" -d "$(dirname "$OUTPUT")" "$CLEAN_URL"
+    if [ $? -ne 0 ] || [ ! -s "$OUTPUT" ]; then
+        wget --header="User-Agent: okhttp/4.9.1" -O "$OUTPUT" "$CLEAN_URL"
+    fi
+    exit $?
+
+# 4. Generic fallback
+else
+    ffmpeg -y -headers "$HEADERS" -i "$CLEAN_URL" -c copy "$OUTPUT"
+    if [ $? -eq 0 ] && [ -s "$OUTPUT" ]; then
+        exit 0
+    fi
+    yt-dlp --no-check-certificate -R 10 --fragment-retries 10 -o "$OUTPUT" "$CLEAN_URL"
+    exit $?
+fi

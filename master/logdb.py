@@ -1,0 +1,61 @@
+"""
+master/logdb.py - Log database helper for checking and sending from DB
+Ensures copied messages go strictly into the target Forum Topic with updated captions.
+"""
+import asyncio
+from logger import LOGGER
+from config import Config
+from master.database import db_instance
+from pyrogram.errors import FloodWait
+
+
+async def check_and_send_from_db(
+    bot,
+    url,
+    group_id,
+    video_caption,
+    pdf_caption,
+    pdf_counter,
+    video_counter,
+    forum_id=None,
+    is_pdf: bool = False,
+):
+    """Check if a file is already uploaded in LOG_CHANNEL DB and forward it into the Subject Forum Topic."""
+    try:
+        if not Config.LOG_GROUP_ID or not forum_id or int(forum_id) <= 1:
+            return False
+
+        file_data = await db_instance.get_msg_id(url)
+        if file_data:
+            msg_id = int(file_data)
+            target_caption = pdf_caption if is_pdf else video_caption
+            try:
+                await bot.copy_message(
+                    chat_id=int(group_id),
+                    from_chat_id=int(Config.LOG_GROUP_ID),
+                    message_id=msg_id,
+                    caption=target_caption,
+                    message_thread_id=int(forum_id),
+                )
+                return True
+            except FloodWait as e:
+                LOGGER.warning(f"FloodWait: Sleeping {e.value}s")
+                await asyncio.sleep(e.value)
+                return await check_and_send_from_db(
+                    bot,
+                    url,
+                    group_id,
+                    video_caption,
+                    pdf_caption,
+                    pdf_counter,
+                    video_counter,
+                    forum_id,
+                    is_pdf=is_pdf,
+                )
+            except Exception as e:
+                LOGGER.warning(f"Log cache miss/error for msg_id={msg_id}: {e}")
+                return False
+        return False
+    except Exception as e:
+        LOGGER.error(f"check_and_send_from_db error: {e}")
+        return False

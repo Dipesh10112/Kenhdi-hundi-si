@@ -1,0 +1,1044 @@
+import asyncio
+import base64
+import html
+import json
+import os
+import re
+from base64 import b64decode
+from urllib.parse import urlparse, unquote
+import aiohttp
+from bs4 import BeautifulSoup
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
+from logger import LOGGER
+
+AES_KEY = b'638udh3829162018'
+AES_IV = b'fedcba9876543210'
+
+REQUEST_SEMAPHORE = asyncio.Semaphore(1)
+
+GENERIC_CONTAINER_NAMES = {
+    "lectures",
+    "lecture",
+    "class pdf",
+    "class pdfs",
+    "pdf",
+    "pdfs",
+    "notes",
+    "class notes",
+    "digital notes",
+    "videos",
+    "video",
+    "content",
+    "all",
+    "general",
+    "mathematics",
+    "maths",
+    "arithmetic",
+    "advance",
+    "gk",
+    "gs",
+    "english",
+    "reasoning",
+}
+
+
+class RateLimitError(Exception):
+    """Raised immediately when server returns HTTP 429."""
+    pass
+
+
+def decrypt(enc):
+    """Decrypts AES-encrypted strings from Appx API."""
+    try:
+        if not enc or not isinstance(enc, str):
+            return ""
+        enc_bytes = b64decode(enc.split(':')[0])
+        if len(enc_bytes) == 0:
+            return ""
+        cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
+        plaintext = unpad(cipher.decrypt(enc_bytes), AES.block_size)
+        return plaintext.decode('utf-8')
+    except Exception:
+        return ""
+
+
+def decode_base64(encoded_str):
+    try:
+        decoded_bytes = base64.b64decode(encoded_str)
+        return decoded_bytes.decode('utf-8')
+    except Exception as e:
+        return str(e)
+
+
+def _extract_lecture_number(title: str) -> int:
+    """Extract lecture/class sequence number from title (e.g., '01.', 'Lecture 2', 'Class-03')."""
+    if not title:
+        return 999999
+    clean = " ".join(str(title).split())
+    m_lead = re.match(r"^0*(\d{1,3})\s*[\.\-\)\:]", clean)
+    if m_lead:
+        return int(m_lead.group(1))
+    m_word = re.search(r"\b(?:lecture|lec|class|part|day|set|test)\s*[\-\:\#]?\s*0*(\d{1,3})\b", clean, re.I)
+    if m_word:
+        return int(m_word.group(1))
+    return 999999
+
+
+def _extract_sort_key(item: dict) -> tuple:
+    """Build exact app-like chronological sort key using Lecture Number -> Timestamp -> Numeric ID."""
+    if not isinstance(item, dict):
+        return (2, 999999, 0)
+
+    title = str(item.get("Title") or item.get("title") or item.get("topic_name") or item.get("name") or "")
+    lec_num = _extract_lecture_number(title)
+
+    ts = item.get("strtotime")
+    ts_val = int(str(ts).strip()) if (ts is not None and str(ts).strip().isdigit()) else 0
+
+    id_val = 0
+    for id_key in ("topicid", "conceptid", "subtopicid", "folder_id", "video_id", "id", "_id"):
+        raw_id = item.get(id_key)
+        if raw_id is not None and str(raw_id).strip().isdigit():
+            val = int(str(raw_id).strip())
+            if val > 0:
+                id_val = val
+                break
+
+    if lec_num < 999999:
+        return (0, lec_num, ts_val or id_val)
+    if ts_val > 0:
+        return (1, ts_val, id_val)
+    if id_val > 0:
+        return (1, id_val, 0)
+    return (2, 999999, 0)
+
+
+def _sort_bottom_to_top(records: list) -> list:
+    """Orders AppX API lists into exact Lecture 1 -> Lecture 2 -> ... sequence."""
+    if not isinstance(records, list) or len(records) <= 1:
+        return records or []
+
+    keyed = [_extract_sort_key(x) for x in records]
+    has_order = any(k[0] in (0, 1) for k in keyed)
+    if has_order:
+        return sorted(records, key=_extract_sort_key)
+
+    return list(reversed(records))
+
+
+async def fetch(session, url, headers):
+    """Async fetch helper: stops immediately on 429 so IP block is not extended."""
+    async with REQUEST_SEMAPHORE:
+        await asyncio.sleep(1.2)
+        try:
+            async with session.get(url, headers=headers) as response:
+                content = await response.text()
+                if response.status == 429:
+                    LOGGER.error(f"Rate limited (429) on {url}. Stopping immediately!")
+                    raise RateLimitError("Server returned 429 Too Many Requests (1-hour cooldown active).")
+                if response.status != 200:
+                    LOGGER.error(f"Error fetching {url}: {response.status} | Response: {content[:200]}")
+                    return {}
+
+                try:
+                    soup = BeautifulSoup(content, 'html.parser')
+                    return json.loads(str(soup))
+                except json.JSONDecodeError:
+                    try:
+                        return json.loads(content)
+                    except Exception:
+                        LOGGER.error(f"JSON Decode Error for {url}. Content: {content[:300]}")
+                        return {}
+                except Exception:
+                    try:
+                        return json.loads(content)
+                    except Exception:
+                        return {}
+        except RateLimitError:
+            raise
+        except Exception as e:
+            LOGGER.error(f"Fetch error {url}: {e}")
+            return {}
+
+
+def _try_decrypt_url(val: str) -> str:
+    """Decrypt if encrypted, or return directly if already an http(s) URL."""
+    if not val or not isinstance(val, str):
+        return ""
+    val = val.strip()
+    if val.lower() in ("0", "none", "null", "false", "undefined", ""):
+        return ""
+    if val.startswith("http"):
+        return val
+    dec = decrypt(val)
+    if dec and dec.startswith("http"):
+        return dec
+    return ""
+
+
+def _resolve_exact_pdf_name(item: dict, pdf_field: str, pdf_url: str, fallback_title: str, index: int) -> str:
+    """Extract the exact PDF title shown on the AppX/ClassX app (supports PDF 1, PDF 2, etc.)."""
+    field_specific_keys = {
+        "pdf_link": ("pdf_title", "pdf_name", "pdf1_title", "notes_title", "doc_title"),
+        "pdf_link2": ("pdf2_title", "pdf_title2", "pdf_name2", "notes_title2", "work_sheet_title"),
+        "file_link": ("file_title", "file_name", "doc_title", "pdf_title"),
+        "pdfUrl": ("pdfTitle", "pdf_title", "title", "Title"),
+    }
+
+    for k in field_specific_keys.get(pdf_field, ()):
+        val = item.get(k)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("null", "none", "pdf", "notes"):
+            label = val.strip()
+            if index > 1 and f"pdf {index}" not in label.lower() and f"part {index}" not in label.lower():
+                return f"{label} (PDF {index})"
+            return label
+
+    for k in ("Title", "title", "pdf_title", "pdf_name", "doc_title", "file_title", "topic_name", "name"):
+        val = item.get(k)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("null", "none", "untitled"):
+            base = val.strip()
+            return f"{base} (PDF 1)" if index == 1 else f"{base} (PDF {index})"
+
+    try:
+        parsed_path = unquote(urlparse(pdf_url).path)
+        fname = os.path.splitext(os.path.basename(parsed_path))[0].strip()
+        if fname and len(fname) > 2:
+            return f"{fname} (PDF {index})"
+    except Exception:
+        pass
+
+    return f"{fallback_title} (PDF {index})"
+
+
+def extract_best_video_url(video_data: dict) -> str:
+    """
+    Extract and decrypt all candidate video URLs in priority order:
+    1. Active encrypted_links / quality_links (.m3u8 / transcoded streams, Non-DRM first, then DRM)
+    2. Modern HLS/stream fields (hls_url, stream_url, recording_url)
+    3. Legacy static fields (download_link, video_url, file_link - e.g. uploadvideo2/*.mp4)
+    Returns top 3 distinct URLs joined by '||' for automatic 404 fallback in helper.py.
+    """
+    if isinstance(video_data, list) and video_data:
+        video_data = video_data[0]
+    if not isinstance(video_data, dict):
+        return ""
+
+    for nested_key in ("video_details", "details", "video_data", "media"):
+        if isinstance(video_data.get(nested_key), dict) and video_data[nested_key]:
+            video_data = {**video_data, **video_data[nested_key]}
+
+    active_non_drm = []
+    active_drm = []
+    legacy_links = []
+
+    for list_key in ("encrypted_links", "download_links", "links", "video_links", "quality_links", "formats"):
+        link_list = video_data.get(list_key)
+        if isinstance(link_list, list):
+            for item in link_list:
+                if not isinstance(item, dict):
+                    continue
+                raw_path = item.get("path") or item.get("url") or item.get("link") or item.get("file") or ""
+                raw_key = item.get("key") or item.get("drm_key") or item.get("xor_key") or ""
+                dec_path = _try_decrypt_url(raw_path)
+                if dec_path:
+                    dec_key = decrypt(raw_key) if raw_key else ""
+                    if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
+                        dec_key = raw_key.strip()
+                    full_u = f"{dec_path}*{dec_key}" if dec_key else dec_path
+                    if "/drm/" in dec_path.lower() or "drm-hls" in dec_path.lower():
+                        active_drm.append(full_u)
+                    else:
+                        active_non_drm.append(full_u)
+
+    for field in (
+        "hls_url",
+        "stream_url",
+        "recording_url",
+        "play_url",
+        "m3u8_url",
+        "download_link",
+        "mp4_url",
+        "videoUrl",
+        "video_url",
+        "media_url",
+        "url",
+        "link",
+        "file_link",
+    ):
+        raw_val = video_data.get(field, "")
+        if not raw_val or not isinstance(raw_val, str):
+            continue
+        if "youtu.be" in raw_val or "youtube.com" in raw_val:
+            return raw_val.strip()
+        dec = _try_decrypt_url(raw_val)
+        if dec:
+            lower_dec = dec.lower().split("?")[0]
+            if not lower_dec.endswith((".pdf", ".jpg", ".png", ".jpeg")):
+                if "/uploadvideo" in lower_dec:
+                    legacy_links.append(dec)
+                elif "/drm/" in lower_dec or "drm-hls" in lower_dec:
+                    active_drm.append(dec)
+                else:
+                    active_non_drm.append(dec)
+
+    ordered = []
+    seen = set()
+    for u in (active_non_drm + active_drm + legacy_links):
+        if u not in seen:
+            seen.add(u)
+            ordered.append(u)
+
+    return "||".join(ordered[:3]) if ordered else ""
+
+
+async def resolve_single_video_url(session, api_base, batch_id, video_id, headers, item_data=None) -> str:
+    """Fetches full video details from ClassX/AppX video endpoints and merges fallback URLs."""
+    collected_urls = []
+
+    def _add_urls(joined_str: str):
+        if not joined_str:
+            return
+        for part in joined_str.split("||"):
+            p = part.strip()
+            if p and p not in collected_urls:
+                collected_urls.append(p)
+
+    if item_data:
+        _add_urls(extract_best_video_url(item_data))
+
+    # If we already have a non-legacy active link from item_data, return immediately
+    if any("/uploadvideo" not in u.lower() for u in collected_urls):
+        res_str = "||".join(collected_urls[:3])
+        LOGGER.info(f"[VideoURL Direct] id={video_id} -> {res_str[:95]}")
+        return res_str
+
+    if video_id:
+        endpoints = [
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=0",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=1&folder_wise_course=0",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=1",
+            f"{api_base}/get/getVideoDetails?course_id={batch_id}&video_id={video_id}",
+        ]
+        for vid_api in endpoints:
+            vid_res = await fetch(session, vid_api, headers)
+            if not isinstance(vid_res, dict):
+                continue
+            vid_data = vid_res.get("data", {})
+            if isinstance(vid_data, list) and vid_data:
+                vid_data = vid_data[0]
+            if isinstance(vid_data, dict) and vid_data:
+                _add_urls(extract_best_video_url(vid_data))
+                if any("/uploadvideo" not in u.lower() for u in collected_urls):
+                    break
+
+    if collected_urls:
+        # Prioritize non-legacy URLs first while keeping legacy URLs as final fallback
+        non_legacy = [u for u in collected_urls if "/uploadvideo" not in u.lower()]
+        legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
+        final_list = (non_legacy + legacy)[:3]
+        res_str = "||".join(final_list)
+        LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:95]}")
+        return res_str
+
+    LOGGER.error(f"[VideoURL Failed] No URL found for video_id={video_id}")
+    return ""
+
+
+def _extract_quiz_id(item: dict) -> str:
+    """Detect if a lecture/folder item has an attached Quiz / Test Series ID."""
+    if not isinstance(item, dict):
+        return ""
+
+    mtype = str(item.get("material_type") or item.get("contentType") or item.get("type") or "").upper()
+    for q_key in ("quiz_id", "test_id", "test_series_id", "quizId", "testId", "test_title_id"):
+        val = item.get(q_key)
+        if val is not None and str(val).strip() not in ("", "0", "None", "null", "false", "False"):
+            return str(val).strip()
+
+    if mtype in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST"):
+        fallback_id = item.get("id") or item.get("_id")
+        if fallback_id and str(fallback_id).strip() not in ("", "0"):
+            return str(fallback_id).strip()
+
+    return ""
+
+
+async def fetch_quiz_questions(session, api_base: str, batch_id, quiz_id: str, headers: dict) -> list[dict]:
+    """Fetch quiz questions & answers from ClassX/AppX test endpoints."""
+    endpoints = [
+        f"{api_base}/get/test_question_list?test_id={quiz_id}&course_id={batch_id}",
+        f"{api_base}/get/get_test_questions?test_id={quiz_id}&course_id={batch_id}",
+        f"{api_base}/get/livecoursetestbyid?courseid={batch_id}&testid={quiz_id}",
+        f"{api_base}/get/quiz_questions?quiz_id={quiz_id}&course_id={batch_id}",
+    ]
+    for ep in endpoints:
+        res = await fetch(session, ep, headers)
+        if not isinstance(res, dict):
+            continue
+        data = res.get("data") or res.get("questions") or []
+        if isinstance(data, dict):
+            data = data.get("questions") or data.get("question_list") or []
+        if isinstance(data, list) and len(data) > 0:
+            return data
+    return []
+
+
+def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: str, questions: list[dict]) -> str:
+    """Builds a clean, self-contained, interactive HTML file for the quiz."""
+    safe_title = html.escape(quiz_title)
+    safe_sub = html.escape(subject_name)
+    safe_chap = html.escape(chapter_name)
+
+    cards_html = []
+    for idx, q in enumerate(questions, start=1):
+        if not isinstance(q, dict):
+            continue
+        q_text = (
+            q.get("question")
+            or q.get("question_title")
+            or q.get("ques")
+            or q.get("title")
+            or f"Question {idx}"
+        )
+        ans_raw = str(
+            q.get("answer")
+            or q.get("correct_option")
+            or q.get("correct_ans")
+            or q.get("ans")
+            or ""
+        ).strip().upper()
+        solution = (
+            q.get("solution")
+            or q.get("explanation")
+            or q.get("description")
+            or "No detailed explanation provided."
+        )
+
+        options = []
+        for opt_idx, opt_keys in enumerate(
+            [
+                ("option_1", "option1", "opt1", "a", "option_a"),
+                ("option_2", "option2", "opt2", "b", "option_b"),
+                ("option_3", "option3", "opt3", "c", "option_c"),
+                ("option_4", "option4", "opt4", "d", "option_d"),
+                ("option_5", "option5", "opt5", "e", "option_e"),
+            ],
+            start=1,
+        ):
+            opt_val = ""
+            for k in opt_keys:
+                if q.get(k) not in (None, ""):
+                    opt_val = str(q.get(k)).strip()
+                    break
+            if opt_val:
+                letter = chr(64 + opt_idx)
+                is_correct = (
+                    ans_raw == letter
+                    or ans_raw == str(opt_idx)
+                    or ans_raw == f"OPTION_{opt_idx}"
+                )
+                options.append((letter, opt_val, is_correct))
+
+        opts_markup = []
+        correct_label = ans_raw or "N/A"
+        for letter, opt_val, is_corr in options:
+            if is_corr:
+                correct_label = f"{letter}"
+            corr_attr = "true" if is_corr else "false"
+            opts_markup.append(
+                f'<button class="opt-btn" data-correct="{corr_attr}" onclick="selectOpt(this)">'
+                f'<span class="opt-tag">{letter}</span> <span>{opt_val}</span></button>'
+            )
+
+        cards_html.append(f"""
+        <div class="q-card">
+            <div class="q-num">Question {idx} of {len(questions)}</div>
+            <div class="q-text">{q_text}</div>
+            <div class="opts">{''.join(opts_markup)}</div>
+            <button class="ans-toggle" onclick="toggleAns(this)">👁 Show Answer & Explanation</button>
+            <div class="ans-box" style="display:none;">
+                <div><strong>✅ Correct Answer:</strong> {html.escape(correct_label)}</div>
+                <div class="sol-text"><strong>💡 Explanation:</strong> {solution}</div>
+            </div>
+        </div>
+        """)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{safe_title} - Interactive Quiz</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }}
+  .container {{ max-width: 780px; margin: 0 auto; }}
+  .header {{ background: linear-gradient(135deg, #1e293b, #334155); padding: 20px; border-radius: 14px; margin-bottom: 20px; border: 1px solid #475569; }}
+  .header h1 {{ margin: 0 0 8px 0; font-size: 1.35rem; color: #38bdf8; }}
+  .meta {{ font-size: 0.9rem; color: #cbd5e1; }}
+  .q-card {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; margin-bottom: 16px; }}
+  .q-num {{ font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; margin-bottom: 6px; }}
+  .q-text {{ font-size: 1.05rem; line-height: 1.55; margin-bottom: 14px; }}
+  .opts {{ display: flex; flex-direction: column; gap: 8px; }}
+  .opt-btn {{ display: flex; align-items: flex-start; gap: 10px; text-align: left; background: #0f172a; color: #f1f5f9; border: 1px solid #334155; padding: 11px 14px; border-radius: 8px; cursor: pointer; font-size: 0.96rem; transition: 0.15s; }}
+  .opt-btn:hover {{ border-color: #38bdf8; }}
+  .opt-tag {{ font-weight: bold; color: #38bdf8; min-width: 22px; }}
+  .opt-btn.correct {{ background: #064e3b; border-color: #10b981; color: #ecfdf5; }}
+  .opt-btn.wrong {{ background: #7f1d1d; border-color: #ef4444; color: #fef2f2; }}
+  .ans-toggle {{ margin-top: 12px; background: #334155; color: #e2e8f0; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; }}
+  .ans-box {{ margin-top: 10px; padding: 12px; background: #0f172a; border-left: 3px solid #10b981; border-radius: 6px; font-size: 0.92rem; line-height: 1.5; }}
+  .sol-text {{ margin-top: 6px; color: #cbd5e1; }}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>📝 {safe_title}</h1>
+    <div class="meta">📚 <strong>Subject:</strong> {safe_sub} &nbsp;|&nbsp; 📂 <strong>Chapter:</strong> {safe_chap} &nbsp;|&nbsp; ❓ <strong>Questions:</strong> {len(questions)}</div>
+  </div>
+  {''.join(cards_html)}
+</div>
+<script>
+function selectOpt(btn) {{
+  const parent = btn.parentElement;
+  const all = parent.querySelectorAll('.opt-btn');
+  all.forEach(b => {{
+    if (b.dataset.correct === 'true') b.classList.add('correct');
+  }});
+  if (btn.dataset.correct !== 'true') btn.classList.add('wrong');
+}}
+function toggleAns(btn) {{
+  const box = btn.nextElementSibling;
+  box.style.display = box.style.display === 'none' ? 'block' : 'none';
+}}
+</script>
+</body>
+</html>"""
+
+
+def _pick_smart_forum_chapter(subject_name: str, chapter_name: str) -> str:
+    clean_sub = " ".join(str(subject_name or "General").split()).strip()
+    clean_chap = " ".join(str(chapter_name or "").split()).strip()
+
+    if "strategy" in clean_sub.lower():
+        return clean_sub
+    if not clean_chap or clean_chap.lower() in GENERIC_CONTAINER_NAMES:
+        return clean_sub
+    return clean_chap
+
+
+def _interleave_chapter_items(items: list) -> list:
+    """
+    Pairs Videos and matching PDFs/Notes from separate folders (e.g., LECTURES & CLASS PDF)
+    into exact App/Web sequence:
+    Lecture 1 Video -> Lecture 1 PDF -> Lecture 2 Video -> Lecture 2 PDF -> ...
+    """
+    if not items:
+        return []
+
+    buckets: dict[int, list] = {}
+    unnumbered: list = []
+
+    for idx, it in enumerate(items):
+        raw_title = str(it.get("Title") or it.get("title") or it.get("topic_name") or it.get("name") or "")
+        lec_num = _extract_lecture_number(raw_title)
+        mtype = str(it.get("material_type", it.get("contentType", ""))).upper()
+        has_vid = bool(extract_best_video_url(it)) or mtype == "VIDEO" or it.get("ytFlag") == 1
+        kind_rank = 0 if has_vid else (1 if mtype in ("PDF", "NOTES", "DOCUMENT", "EBOOK") or it.get("pdf_link") or it.get("file_link") else 2)
+
+        if lec_num < 999999:
+            buckets.setdefault(lec_num, []).append((kind_rank, idx, it))
+        else:
+            unnumbered.append((kind_rank, idx, it))
+
+    ordered = []
+    for lec_num in sorted(buckets.keys()):
+        group = sorted(buckets[lec_num], key=lambda x: (x[0], x[1]))
+        ordered.extend(x[2] for x in group)
+
+    unnumbered.sort(key=lambda x: (_extract_sort_key(x[2]), x[0], x[1]))
+    ordered.extend(x[2] for x in unnumbered)
+    return ordered
+
+
+async def _fetch_subtopics_or_concepts(session, api_base, batch_id, subject_id, topic_id, headers) -> list[dict]:
+    endpoints = [
+        f"{api_base}/get/allconceptfrmlivecourseclass?courseid={batch_id}&subjectid={subject_id}&topicid={topic_id}&start=-1",
+        f"{api_base}/get/allsubtopicfrmlivecourseclass?courseid={batch_id}&subjectid={subject_id}&topicid={topic_id}&start=-1",
+    ]
+    for ep in endpoints:
+        res = await fetch(session, ep, headers)
+        data = res.get("data", []) if isinstance(res, dict) else []
+        if isinstance(data, list) and len(data) > 0:
+            return _sort_bottom_to_top(data)
+    return []
+
+
+async def _enqueue_content_items(
+    session,
+    api_base,
+    batch_id,
+    headers,
+    items: list,
+    subject_name: str,
+    chapter_trail: str,
+    token: str,
+    userid,
+    queue: asyncio.Queue,
+    stats: dict,
+    stop_check=None,
+    primary_chapter_name: str = "",
+):
+    clean_subject = " ".join(str(subject_name or "General").split())
+    clean_chapter_trail = " ".join(str(chapter_trail or clean_subject).split())
+    forum_chapter = _pick_smart_forum_chapter(
+        clean_subject,
+        primary_chapter_name or clean_chapter_trail.split("▸")[0],
+    )
+
+    ordered_items = _interleave_chapter_items(items)
+
+    for item in ordered_items:
+        if stop_check and stop_check():
+            stats["stopped"] = True
+            return
+
+        raw_title = (
+            item.get("Title")
+            or item.get("title")
+            or item.get("topic_name")
+            or item.get("name")
+            or "Untitled"
+        )
+        title = " ".join(str(raw_title).split())
+        item_trail = item.get("_custom_trail") or clean_chapter_trail
+        timestamp = item.get("strtotime") or item.get("date_and_time") or ""
+        material_type = str(item.get("material_type", item.get("contentType", ""))).upper()
+
+        valid_pdfs: list[tuple[str, str]] = []
+        seen_pdf_urls = set()
+        for pdf_field in ("pdf_link", "pdf_link2", "file_link", "pdfUrl", "work_sheet"):
+            raw_pdf = item.get(pdf_field, "")
+            if not raw_pdf or not isinstance(raw_pdf, str):
+                continue
+            raw_pdf = raw_pdf.strip()
+            if raw_pdf.lower() in ("0", "none", "null", "false", "undefined", ""):
+                continue
+
+            pdf_url = raw_pdf if raw_pdf.startswith("http") else decrypt(raw_pdf)
+            if not pdf_url or not pdf_url.startswith("http"):
+                continue
+
+            norm_url = pdf_url.strip()
+            if norm_url in seen_pdf_urls:
+                continue
+
+            lower_url = norm_url.lower().split("?")[0]
+            if (
+                lower_url.endswith((".m3u8", ".mp4", ".mpd", ".mkv"))
+                or "/videos/" in lower_url
+                or "vod.teachx.in" in lower_url
+                or "transcoded-videos" in lower_url
+            ):
+                continue
+
+            seen_pdf_urls.add(norm_url)
+            valid_pdfs.append((pdf_field, norm_url))
+
+        quiz_id = _extract_quiz_id(item)
+        video_id = item.get("id") or item.get("_id") or item.get("video_id")
+
+        # --- 1. VIDEO HANDLING (Always queued BEFORE PDFs) ---
+        has_inline_video = bool(extract_best_video_url(item))
+        is_explicit_pdf_only = material_type in ("PDF", "NOTES", "DOCUMENT", "EBOOK") and not has_inline_video
+        is_video = (
+            not is_explicit_pdf_only
+            and not quiz_id
+            and (
+                material_type == "VIDEO"
+                or item.get("ytFlag") == 1
+                or has_inline_video
+                or bool(video_id)
+            )
+        )
+
+        if is_video and (video_id or has_inline_video):
+            if stop_check and stop_check():
+                stats["stopped"] = True
+                return
+
+            final_vid_url = await resolve_single_video_url(
+                session, api_base, batch_id, video_id, headers, item_data=item
+            )
+            if final_vid_url:
+                stats["scanned"] += 1
+                await queue.put({
+                    "url": final_vid_url,
+                    "name": title,
+                    "type": "video",
+                    "video_id": video_id,
+                    "chapterName": forum_chapter,
+                    "topicName": item_trail,
+                    "subjectName": clean_subject,
+                    "timestamp": timestamp,
+                    "api_base": api_base,
+                    "batch_id": batch_id,
+                    "token": token,
+                    "userid": userid,
+                })
+
+        # --- 2. MULTI-PDF HANDLING (Queued AFTER Video) ---
+        for idx, (pdf_field, norm_url) in enumerate(valid_pdfs, start=1):
+            stats["scanned"] += 1
+            exact_pdf_label = _resolve_exact_pdf_name(
+                item, pdf_field, norm_url, title, idx
+            )
+            await queue.put({
+                "url": norm_url,
+                "name": exact_pdf_label,
+                "type": "pdf",
+                "is_pdf": True,
+                "chapterName": forum_chapter,
+                "topicName": item_trail,
+                "subjectName": clean_subject,
+                "timestamp": timestamp,
+                "api_base": api_base,
+                "batch_id": batch_id,
+                "token": token,
+                "userid": userid,
+            })
+
+        # --- 3. QUIZ / ATTEMPT QUIZ -> INTERACTIVE HTML FILE ---
+        if quiz_id:
+            if stop_check and stop_check():
+                stats["stopped"] = True
+                return
+
+            questions = await fetch_quiz_questions(session, api_base, batch_id, quiz_id, headers)
+            if questions:
+                quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
+                html_content = build_quiz_html_content(
+                    quiz_label, clean_subject, item_trail, questions
+                )
+                virtual_quiz_url = f"{api_base.rstrip('/')}/quiz/{batch_id}/{quiz_id}"
+                stats["scanned"] += 1
+                await queue.put({
+                    "url": virtual_quiz_url,
+                    "name": quiz_label,
+                    "type": "quiz_html",
+                    "html_content": html_content,
+                    "quiz_id": quiz_id,
+                    "question_count": len(questions),
+                    "chapterName": forum_chapter,
+                    "topicName": item_trail,
+                    "subjectName": clean_subject,
+                    "timestamp": timestamp,
+                    "api_base": api_base,
+                    "batch_id": batch_id,
+                    "token": token,
+                    "userid": userid,
+                })
+
+
+async def _collect_folder_items_recursive(
+    session,
+    api_base: str,
+    batch_id,
+    headers: dict,
+    parent_id: str,
+    trail_prefix: str,
+    stop_check=None,
+) -> list[dict]:
+    """Collect all items inside a chapter folder (merging LECTURES & CLASS PDF subfolders for pairing)."""
+    if stop_check and stop_check():
+        return []
+
+    url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={parent_id}&start=-1"
+    res = await fetch(session, url, headers)
+    entries = res.get("data", []) if isinstance(res, dict) else []
+    if not isinstance(entries, list) or not entries:
+        return []
+
+    ordered_entries = _sort_bottom_to_top(entries)
+    collected = []
+
+    for entry in ordered_entries:
+        if not isinstance(entry, dict):
+            continue
+        mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
+        if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
+            fid = str(entry.get("id") or entry.get("folder_id") or entry.get("_id") or "")
+            fname = " ".join(str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split())
+            if fid:
+                next_trail = f"{trail_prefix} ▸ {fname}" if (trail_prefix and fname) else (fname or trail_prefix)
+                sub_items = await _collect_folder_items_recursive(
+                    session, api_base, batch_id, headers, fid, next_trail, stop_check
+                )
+                collected.extend(sub_items)
+        else:
+            if trail_prefix:
+                entry["_custom_trail"] = trail_prefix
+            collected.append(entry)
+
+    return collected
+
+
+async def _crawl_folder_tree(
+    session,
+    api_base: str,
+    batch_id,
+    headers: dict,
+    parent_id: str,
+    root_folder_name: str,
+    folder_trail: list[str],
+    token: str,
+    userid,
+    queue: asyncio.Queue,
+    stats: dict,
+    stop_check=None,
+):
+    """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
+    if stop_check and stop_check():
+        stats["stopped"] = True
+        return
+
+    url = f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={parent_id}&start=-1"
+    res = await fetch(session, url, headers)
+    entries = res.get("data", []) if isinstance(res, dict) else []
+    if not isinstance(entries, list) or not entries:
+        return
+
+    ordered_entries = _sort_bottom_to_top(entries)
+
+    folders = []
+    files = []
+    for entry in ordered_entries:
+        if not isinstance(entry, dict):
+            continue
+        mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
+        if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
+            folders.append(entry)
+        else:
+            files.append(entry)
+
+    if files:
+        sub_trail = [f for f in folder_trail if f.lower() != root_folder_name.lower()]
+        caption_chapter = " ▸ ".join(sub_trail) if sub_trail else root_folder_name
+        primary_chap = _pick_smart_forum_chapter(
+            root_folder_name,
+            sub_trail[0] if sub_trail else root_folder_name,
+        )
+        await _enqueue_content_items(
+            session,
+            api_base,
+            batch_id,
+            headers,
+            files,
+            root_folder_name,
+            caption_chapter,
+            token,
+            userid,
+            queue,
+            stats,
+            stop_check,
+            primary_chapter_name=primary_chap,
+        )
+
+    for folder in folders:
+        if stop_check and stop_check():
+            stats["stopped"] = True
+            return
+
+        fid = str(folder.get("id") or folder.get("folder_id") or folder.get("_id") or "")
+        fname = " ".join(
+            str(folder.get("Title") or folder.get("title") or folder.get("name") or "Folder").split()
+        )
+        if not fid:
+            continue
+
+        if not root_folder_name:
+            await _crawl_folder_tree(
+                session,
+                api_base,
+                batch_id,
+                headers,
+                fid,
+                fname,
+                [],
+                token,
+                userid,
+                queue,
+                stats,
+                stop_check,
+            )
+        else:
+            primary_chap = _pick_smart_forum_chapter(root_folder_name, fname)
+            chapter_items = await _collect_folder_items_recursive(
+                session, api_base, batch_id, headers, fid, fname, stop_check
+            )
+            if chapter_items:
+                await _enqueue_content_items(
+                    session,
+                    api_base,
+                    batch_id,
+                    headers,
+                    chapter_items,
+                    root_folder_name,
+                    fname,
+                    token,
+                    userid,
+                    queue,
+                    stats,
+                    stop_check,
+                    primary_chapter_name=primary_chap,
+                )
+
+
+async def stream_batch_apnaex_logic(
+    batch_id, api_base, token, userid, queue: asyncio.Queue, stats: dict, stop_check=None, selected_subjects=None
+):
+    headers = {
+        "Client-Service": "Appx",
+        "source": "website",
+        "Auth-Key": "appxapi",
+        "Authorization": token,
+        "User-ID": str(userid),
+        "User-Agent": "okhttp/4.9.1"
+    }
+
+    if not api_base.startswith("http"):
+        api_base = f"https://{api_base}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            subjects_url = f"{api_base}/get/allsubjectfrmlivecourseclass?courseid={batch_id}&start=-1"
+            r1 = await fetch(session, subjects_url, headers)
+
+            subjects = r1.get("data", []) if isinstance(r1, dict) else []
+            if not subjects:
+                LOGGER.info(f"No standard subjects for batch {batch_id}, trying Content Folder tree...")
+                await _crawl_folder_tree(
+                    session,
+                    api_base,
+                    batch_id,
+                    headers,
+                    "-1",
+                    "",
+                    [],
+                    token,
+                    userid,
+                    queue,
+                    stats,
+                    stop_check,
+                )
+                return
+
+            for subject in subjects:
+                if stop_check and stop_check():
+                    stats["stopped"] = True
+                    return
+
+                si = subject.get("subjectid")
+                sn = " ".join(str(subject.get("subject_name") or "General").split())
+                if selected_subjects and sn.casefold() not in {str(x).casefold() for x in selected_subjects}:
+                    continue
+
+                topics_url = f"{api_base}/get/alltopicfrmlivecourseclass?courseid={batch_id}&subjectid={si}&start=-1"
+                r2 = await fetch(session, topics_url, headers)
+                raw_topics = r2.get("data", []) if isinstance(r2, dict) else []
+                topics = _sort_bottom_to_top(raw_topics)
+
+                for topic in topics:
+                    if stop_check and stop_check():
+                        stats["stopped"] = True
+                        return
+
+                    topic_id = topic.get("topicid") or topic.get("id") or topic.get("_id")
+                    topic_name = " ".join(str(topic.get("topic_name") or topic.get("name") or "").split())
+                    smart_chap = _pick_smart_forum_chapter(sn, topic_name)
+
+                    subtopics = await _fetch_subtopics_or_concepts(
+                        session, api_base, batch_id, si, topic_id, headers
+                    )
+
+                    if subtopics:
+                        LOGGER.info(f"[Subtopics Found] Subject='{sn}' | Chapter='{topic_name}' -> Forum='{smart_chap}'")
+                        merged_chapter_items = []
+                        for sub in subtopics:
+                            if stop_check and stop_check():
+                                stats["stopped"] = True
+                                return
+
+                            concept_id = (
+                                sub.get("conceptid")
+                                or sub.get("subtopicid")
+                                or sub.get("id")
+                                or sub.get("_id")
+                                or ""
+                            )
+                            sub_name = " ".join(
+                                str(
+                                    sub.get("concept_name")
+                                    or sub.get("subtopic_name")
+                                    or sub.get("topic_name")
+                                    or sub.get("name")
+                                    or ""
+                                ).split()
+                            )
+                            parts = [p for p in (topic_name, sub_name) if p and p.lower() != sn.lower()]
+                            clean_chapter_trail = " ▸ ".join(parts) if parts else sn
+
+                            url = (
+                                f"{api_base}/get/livecourseclassbycoursesubtopconceptapiv3"
+                                f"?courseid={batch_id}&subjectid={si}&topicid={topic_id}&conceptid={concept_id}&start=-1"
+                            )
+                            res = await fetch(session, url, headers)
+                            items = res.get("data", []) if isinstance(res, dict) else []
+                            for it in items:
+                                if isinstance(it, dict):
+                                    it["_custom_trail"] = clean_chapter_trail
+                                    merged_chapter_items.append(it)
+
+                        if merged_chapter_items:
+                            base_trail = topic_name if (topic_name and topic_name.lower() != sn.lower()) else sn
+                            await _enqueue_content_items(
+                                session, api_base, batch_id, headers, merged_chapter_items,
+                                sn, base_trail, token, userid, queue, stats, stop_check,
+                                primary_chapter_name=smart_chap,
+                            )
+                    else:
+                        clean_chapter_trail = (
+                            topic_name
+                            if topic_name and topic_name.lower() != sn.lower()
+                            else sn
+                        )
+                        url = (
+                            f"{api_base}/get/livecourseclassbycoursesubtopconceptapiv3"
+                            f"?courseid={batch_id}&subjectid={si}&topicid={topic_id}&conceptid=&start=-1"
+                        )
+                        res = await fetch(session, url, headers)
+                        items = res.get("data", []) if isinstance(res, dict) else []
+                        if items:
+                            await _enqueue_content_items(
+                                session, api_base, batch_id, headers, items,
+                                sn, clean_chapter_trail, token, userid, queue, stats, stop_check,
+                                primary_chapter_name=smart_chap,
+                            )
+    except RateLimitError as rle:
+        stats["rate_limited"] = str(rle)
+        raise
+    finally:
+        stats["scan_done"] = True
+        await queue.put(None)
+
+
+async def extract_batch_apnaex_logic(batch_id, api_base, token, userid):
+    queue = asyncio.Queue(maxsize=500)
+    stats = {"scanned": 0, "scan_done": False, "rate_limited": None, "stopped": False}
+    await stream_batch_apnaex_logic(batch_id, api_base, token, userid, queue, stats)
+    all_data = []
+    while not queue.empty():
+        item = await queue.get()
+        if item is not None:
+            all_data.append(item)
+    return all_data

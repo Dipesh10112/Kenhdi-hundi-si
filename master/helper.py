@@ -1,0 +1,530 @@
+"""
+master/helper.py - Multi-URL Fallback & 16-Thread Video Processing Engine
+Includes:
+- Automatic switching across '||' separated fallback URLs (active .m3u8 -> /drm/ -> legacy .mp4)
+- Smart ClassX /drm/ & master_tunak_tunak_tun Playlist Fallback Resolver (master.m3u8, index.m3u8, /videos/)
+- 16-Thread Concurrent Downloader (yt-dlp + aria2c) -> ffmpeg HLS Fallback
+- Rate-Limit Safe Progress Updates (6s interval to avoid Telegram EditMessage FloodWait)
+"""
+import asyncio
+import glob
+import os
+import re
+import shlex
+import shutil
+import ssl
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+import aiohttp
+from PIL import Image
+from logger import LOGGER
+from config import Config
+from master.database import db_instance
+
+UTC = timezone.utc
+HAS_ARIA2 = bool(shutil.which("aria2c"))
+
+
+def _format_bytes(size: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.2f} TB"
+
+
+def _make_bar(pct: float, length: int = 12) -> str:
+    filled = int(round(length * min(max(pct, 0.0), 100.0) / 100.0))
+    return "█" * filled + "░" * (length - filled)
+
+
+def convert_timestamp(ts):
+    try:
+        if isinstance(ts, (int, float)):
+            dt = datetime.fromtimestamp(ts / 1000 if ts > 1e12 else ts, tz=UTC)
+        elif isinstance(ts, str):
+            for fmt in ["%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S"]:
+                try:
+                    dt = datetime.strptime(ts, fmt)
+                    break
+                except ValueError:
+                    continue
+            else:
+                dt = datetime.now(UTC)
+        else:
+            dt = datetime.now(UTC)
+        return dt.strftime("%d-%m-%Y %H:%M:%S")
+    except Exception as e:
+        LOGGER.error(f"Timestamp conversion error: {e}")
+        return str(ts)
+
+
+def _xor_decrypt_video_file(file_path: str, key: str) -> bool:
+    """Decrypt first 28 bytes of Appx XOR-encrypted MP4/MKV files if key is provided."""
+    try:
+        if not key or not os.path.exists(file_path):
+            return False
+        key_bytes = key.encode("utf-8")
+        with open(file_path, "r+b") as f:
+            header = bytearray(f.read(28))
+            if not header:
+                return False
+            for i in range(len(header)):
+                header[i] ^= key_bytes[i % len(key_bytes)]
+            f.seek(0)
+            f.write(header)
+        return True
+    except Exception as e:
+        LOGGER.error(f"XOR video decrypt error: {e}")
+        return False
+
+
+def _find_downloaded_file(save_dir: str, video_name: str) -> str | None:
+    """Find the downloaded video file regardless of extension (.mkv, .mp4, .ts, .webm)."""
+    for ext in (".mkv", ".mp4", ".webm", ".ts"):
+        candidate = os.path.join(save_dir, f"{video_name}{ext}")
+        if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+            return candidate
+
+    pattern = os.path.join(save_dir, f"{glob.escape(video_name)}*")
+    for fpath in sorted(glob.glob(pattern)):
+        if (
+            os.path.isfile(fpath)
+            and os.path.getsize(fpath) > 0
+            and not fpath.endswith((".part", ".ytdl", ".aria2", ".tmp"))
+        ):
+            return fpath
+    return None
+
+
+def _build_classx_headers(stream_url: str) -> tuple[dict, str, str]:
+    """Build dynamic Referer & Origin headers for ClassX v2 / AppX CDN."""
+    referer = "https://web.classx.co.in/"
+    origin = "https://web.classx.co.in"
+
+    match = re.search(r"/videos/([a-zA-Z0-9_-]+)-data/", stream_url)
+    if match:
+        tenant = match.group(1)
+        origin = f"https://{tenant}.classx.co.in"
+        referer = f"{origin}/"
+
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+    headers_dict = {
+        "User-Agent": ua,
+        "Referer": referer,
+        "Origin": origin,
+        "Accept": "*/*",
+    }
+    headers_str = (
+        f"User-Agent: {ua}\r\n"
+        f"Referer: {referer}\r\n"
+        f"Origin: {origin}\r\n"
+        f"Accept: */*\r\n"
+    )
+    return headers_dict, headers_str, referer
+
+
+def _generate_candidate_urls(clean_url: str) -> list[str]:
+    """Generate working fallback playlist URLs for ClassX /drm/ and /master- streams."""
+    urls = [clean_url]
+    parsed = urlparse(clean_url)
+    path = parsed.path
+    query = f"?{parsed.query}" if parsed.query else ""
+    base_host = f"{parsed.scheme}://{parsed.netloc}"
+
+    if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
+        parent_dir = path.rsplit("/", 1)[0]
+        urls.append(f"{base_host}{parent_dir}/master.m3u8{query}")
+        urls.append(f"{base_host}{parent_dir}/index.m3u8{query}")
+
+        non_drm_dir = parent_dir.replace("/drm-hls", "/hls").replace("/drm/", "/videos/")
+        urls.append(f"{base_host}{non_drm_dir}/master.m3u8{query}")
+        urls.append(f"{base_host}{non_drm_dir}/index.m3u8{query}")
+
+        uuid_match = re.search(r"(/drm/[0-9a-fA-F-]{36})", path)
+        if uuid_match:
+            uuid_root = uuid_match.group(1)
+            urls.append(f"{base_host}{uuid_root}/master.m3u8{query}")
+            urls.append(f"{base_host}{uuid_root}/index.m3u8{query}")
+            for q in ("720p", "480p", "360p"):
+                urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/master.m3u8{query}")
+                urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/index.m3u8{query}")
+                urls.append(f"{base_host}{uuid_root}/{q}/hls/master.m3u8{query}")
+                urls.append(f"{base_host}{uuid_root}/{q}/index.m3u8{query}")
+
+    if "/master-" in path:
+        if not path.lower().endswith(".m3u8"):
+            urls.append(f"{base_host}{path}.m3u8{query}")
+        parent_dir = path.rsplit("/", 1)[0]
+        urls.append(f"{base_host}{parent_dir}/master.m3u8{query}")
+        urls.append(f"{base_host}{parent_dir}/720p/index.m3u8{query}")
+        urls.append(f"{base_host}{parent_dir}/480p/index.m3u8{query}")
+        urls.append(f"{base_host}{parent_dir}/360p/index.m3u8{query}")
+
+    seen = set()
+    unique_urls = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            unique_urls.append(u)
+    return unique_urls
+
+
+async def _verify_working_candidate_urls(candidate_urls: list[str], headers_dict: dict) -> list[str]:
+    """Sequentially probe candidate URLs and return responsive URLs (or empty list if all 404)."""
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    timeout = aiohttp.ClientTimeout(total=10, connect=5)
+    connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+    probe_headers = {**headers_dict, "Range": "bytes=0-512"}
+
+    valid_urls = []
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            for cand in candidate_urls:
+                try:
+                    async with session.get(cand, headers=probe_headers, allow_redirects=True) as resp:
+                        ctype = resp.headers.get("Content-Type", "").lower()
+                        if resp.status in (200, 206) and "text/html" not in ctype:
+                            LOGGER.info(f"[URL Probe OK] HTTP {resp.status} -> {cand[:95]}")
+                            valid_urls.append(cand)
+                            break
+                except Exception:
+                    pass
+    except Exception as e:
+        LOGGER.error(f"URL probe session error: {e}")
+
+    return valid_urls
+
+
+async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float, progress_cb, stop_event: asyncio.Event):
+    """Tracks total bytes across active fragment/temp files in save_dir (6s interval to avoid FloodWait)."""
+    pulse_step = 0
+    prefix = os.path.join(save_dir, video_name)
+    while not stop_event.is_set():
+        await asyncio.sleep(6.0)
+        if stop_event.is_set():
+            break
+        try:
+            total_size = 0
+            for fpath in glob.glob(f"{glob.escape(prefix)}*"):
+                if os.path.isfile(fpath):
+                    total_size += os.path.getsize(fpath)
+            if total_size > 0 and progress_cb:
+                elapsed = max(time.time() - start_time, 1.0)
+                speed = total_size / elapsed
+                pulse_step = (pulse_step % 11) + 1
+                pulse_bar = "█" * pulse_step + "░" * (12 - pulse_step)
+                await progress_cb(
+                    f"⬇️ <b>Downloading Video (16x):</b> [{pulse_bar}] <b>Live</b>\n"
+                    f"📦 <code>{_format_bytes(total_size)}</code> • ⚡ <code>{_format_bytes(speed)}/s</code>"
+                )
+        except Exception:
+            pass
+
+
+async def _run_fast_ytdlp(
+    stream_url: str, save_dir: str, video_name: str, output_path: str, headers_dict: dict, referer: str, progress_cb=None
+) -> tuple[str | None, str]:
+    """Single-Video 16-Thread Concurrent Downloader (yt-dlp + aria2c for direct files)."""
+    safe_url = shlex.quote(stream_url)
+    safe_out = shlex.quote(output_path)
+    is_direct_file = stream_url.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm"))
+
+    aria_flags = ""
+    if HAS_ARIA2 and is_direct_file:
+        aria_flags = '--downloader aria2c --downloader-args "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M" '
+
+    cmd_ytdlp = (
+        f'yt-dlp --no-part --no-check-certificate --no-warnings '
+        f'--concurrent-fragments 16 '
+        f'--buffer-size 16M --http-chunk-size 10M '
+        f'--retries 2 --fragment-retries 2 '
+        f'{aria_flags}'
+        f'--referer {shlex.quote(referer)} '
+        f'--add-header "User-Agent:{headers_dict["User-Agent"]}" '
+        f'--add-header "Origin:{headers_dict["Origin"]}" '
+        f'--merge-output-format mkv '
+        f'-o {safe_out} {safe_url}'
+    )
+    proc = await asyncio.create_subprocess_shell(
+        cmd_ytdlp, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+
+    stop_ev = asyncio.Event()
+    watcher = asyncio.create_task(_monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_ev))
+    try:
+        _, stderr = await proc.communicate()
+    finally:
+        stop_ev.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+
+    found = _find_downloaded_file(save_dir, video_name)
+    if proc.returncode == 0 and found:
+        return found, ""
+    return None, stderr.decode(errors="ignore").strip()[-250:]
+
+
+async def _run_ffmpeg_hls(
+    stream_url: str, save_dir: str, video_name: str, output_path: str, headers_arg: str, progress_cb=None
+) -> tuple[bool, str]:
+    """Direct ffmpeg HLS / AES-128 fallback downloader."""
+    cmd = (
+        f'ffmpeg -y -loglevel error '
+        f'-headers {shlex.quote(headers_arg)} '
+        f'-allowed_extensions ALL '
+        f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
+        f'-i {shlex.quote(stream_url)} '
+        f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
+    )
+    proc = await asyncio.create_subprocess_shell(
+        cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+
+    stop_event = asyncio.Event()
+    watcher = asyncio.create_task(_monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_event))
+    try:
+        _, stderr = await proc.communicate()
+    finally:
+        stop_event.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+
+    err = stderr.decode(errors="ignore").strip()
+    if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        return True, ""
+    return False, err
+
+
+async def download_video(url, name, save_dir, credit=None, progress_cb=None):
+    try:
+        video_name = await sanitize_name(name)
+        os.makedirs(save_dir, exist_ok=True)
+        output_path = os.path.join(save_dir, f"{video_name}.mkv")
+
+        # Support multiple fallback URLs separated by '||'
+        raw_url_list = [u.strip() for u in str(url).split("||") if u.strip()]
+        if not raw_url_list:
+            return None
+
+        last_err = ""
+
+        for raw_url in raw_url_list:
+            is_yt = ("youtube.com" in raw_url or "youtu.be" in raw_url)
+
+            clean_url = raw_url
+            dec_key = ""
+            if "*" in raw_url and not is_yt:
+                clean_url, dec_key = raw_url.split("*", 1)
+
+            headers_dict, headers_arg, referer = _build_classx_headers(clean_url)
+
+            if is_yt:
+                verified_urls = [clean_url]
+            else:
+                raw_candidates = _generate_candidate_urls(clean_url)
+                verified_urls = await _verify_working_candidate_urls(raw_candidates, headers_dict)
+                if not verified_urls:
+                    last_err = f"404 Not Found on {clean_url[:80]}"
+                    LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
+                    continue
+
+            # --- STAGE 1 (PRIMARY): 16-Thread Concurrent yt-dlp / aria2c ---
+            for cand in verified_urls[:4]:
+                found, err = await _run_fast_ytdlp(
+                    cand, save_dir, video_name, output_path, headers_dict, referer, progress_cb=progress_cb
+                )
+                if found:
+                    if dec_key:
+                        _xor_decrypt_video_file(found, dec_key)
+                    LOGGER.info(f"[yt-dlp-16x] Downloaded: {video_name} ({os.path.getsize(found)} bytes)")
+                    return found
+                last_err = err
+                LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[:150]}")
+
+            # --- STAGE 2 (FALLBACK): Direct ffmpeg HLS / AES-128 ---
+            if not is_yt:
+                for cand in verified_urls[:4]:
+                    ok, err = await _run_ffmpeg_hls(
+                        cand, save_dir, video_name, output_path, headers_arg, progress_cb=progress_cb
+                    )
+                    if ok:
+                        if dec_key:
+                            _xor_decrypt_video_file(output_path, dec_key)
+                        LOGGER.info(f"[ffmpeg-hls] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
+                        return output_path
+                    last_err = err
+
+        LOGGER.error(f"All downloaders failed for {video_name} | Last Error: {last_err}")
+        return None
+    except Exception as e:
+        LOGGER.error(f"Download error: {e}")
+        return None
+
+
+async def duration(video):
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            f'ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 {shlex.quote(video)}',
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        output, _ = await proc.communicate()
+        return int(float(output.decode().strip()))
+    except Exception:
+        return 0
+
+
+async def get_youtube_video_id(url):
+    try:
+        youtube_regex = r'(?:youtube\.com/(?:[^/]+/.+/|(?:v|e(?:mbed)?)/|.*[?&]v=)|youtu\.be/)([^"&?/\s]{11})'
+        match = re.search(youtube_regex, url)
+        if match:
+            return match.group(1)
+        return None
+    except Exception:
+        return None
+
+
+async def sanitize_name(name):
+    if not name:
+        return "untitled"
+    name = re.sub(r'[<>:"/\\|?*]', '', name)
+    name = name.strip()
+    name = name[:200]
+    return name if name else "untitled"
+
+
+async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None):
+    thumb = None
+    try:
+        if thumbs:
+            thumb = await thumbnail_gen(thumbs, filename)
+        else:
+            thumb = await thumbnail_gen(None, filename)
+
+        dur = await duration(filename)
+        ext = os.path.splitext(filename)[1] or ".mkv"
+
+        last_edit = [0.0]
+        start_up = time.time()
+
+        async def _tg_upload_progress(current, total):
+            now = time.time()
+            if progress_cb and (now - last_edit[0] >= 6.0 or current == total):
+                last_edit[0] = now
+                pct = (current / total * 100) if total else 0
+                speed = current / max(now - start_up, 1.0)
+                eta_s = max(0, int((total - current) / max(speed, 1.0))) if total else 0
+                bar = _make_bar(pct)
+                await progress_cb(
+                    f"⬆️ <b>Uploading Video:</b> [{bar}] <b>{pct:.1f}%</b>\n"
+                    f"📦 <code>{_format_bytes(current)} / {_format_bytes(total)}</code> • ⚡ <code>{_format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
+                )
+
+        # Upload the original media into the LOG GROUP first, then copy it to the main group.
+        has_log_group = bool(Config.LOG_GROUP_ID)
+        source_chat = int(Config.LOG_GROUP_ID) if has_log_group else int(chat_id)
+        send_kwargs = dict(
+            chat_id=source_chat,
+            video=filename,
+            caption=caption,
+            duration=dur,
+            thumb=thumb,
+            file_name=f"{name}{ext}",
+            supports_streaming=True,
+            progress=_tg_upload_progress,
+        )
+        source_thread = log_forum_id if has_log_group else forum_id
+        if source_thread and int(source_thread) > 1:
+            send_kwargs["message_thread_id"] = int(source_thread)
+
+        source_msg = await bot.send_video(**send_kwargs)
+        await db_instance.save_msg_id(url, source_msg.id)
+
+        if has_log_group:
+            main_kwargs = {"chat_id": int(chat_id)}
+            if forum_id and int(forum_id) > 1:
+                main_kwargs["message_thread_id"] = int(forum_id)
+            return await source_msg.copy(**main_kwargs)
+        return source_msg
+    except Exception as e:
+        LOGGER.error(f"send_vid error: {e}")
+        return None
+    finally:
+        try:
+            if thumb and os.path.exists(thumb):
+                os.remove(thumb)
+            if filename and os.path.exists(filename):
+                os.remove(filename)
+        except Exception:
+            pass
+
+
+async def temp_File_name(name):
+    name = await sanitize_name(name)
+    name = name.replace(" ", "_")
+    return os.path.join("downloads", f"{name}_{int(time.time())}")
+
+
+async def thumbnail_gen(thumb, filename):
+    ts = int(time.time() * 1000)
+    raw_thumb = f"thumb_{ts}.jpg"
+    try:
+        if thumb and thumb.startswith("http"):
+            cmd = f'wget -q -O {shlex.quote(raw_thumb)} {shlex.quote(thumb)}'
+            proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            await proc.communicate()
+            if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
+                mark = await watermark_image(raw_thumb, "@AutoUploader")
+                if mark != raw_thumb and os.path.exists(raw_thumb):
+                    os.remove(raw_thumb)
+                return mark
+        elif thumb and os.path.exists(thumb):
+            return await watermark_image(thumb, "@AutoUploader")
+
+        cmd = f'ffmpeg -i {shlex.quote(filename)} -ss 00:00:02.000 -vframes 1 {shlex.quote(raw_thumb)} -y'
+        proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        await proc.communicate()
+        if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
+            return raw_thumb
+        return None
+    except Exception as e:
+        LOGGER.error(f"Thumbnail gen error: {e}")
+        return None
+
+
+async def watermark_image(image_path, watermark):
+    try:
+        img = Image.open(image_path)
+        _, height = img.size
+        font_size = max(int(height * 0.05), 12)
+
+        output_path = f"wm_{os.path.basename(image_path)}"
+        cmd = (
+            f'ffmpeg -i {shlex.quote(image_path)} '
+            f'-vf "drawtext=text=\'{watermark}\':fontsize={font_size}:fontcolor=white:x=10:y=H-th-10" '
+            f'{shlex.quote(output_path)} -y'
+        )
+        proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        await proc.communicate()
+
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return output_path
+        return image_path
+    except Exception as e:
+        LOGGER.error(f"Watermark error: {e}")
+        return image_path
