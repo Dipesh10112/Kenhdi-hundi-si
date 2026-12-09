@@ -128,13 +128,25 @@ def _build_classx_headers(stream_url: str) -> tuple[dict, str, str]:
     return headers_dict, headers_str, referer
 
 
-def _generate_candidate_urls(clean_url: str) -> list[str]:
+def _ordered_quality_list(resolution: str = "best") -> tuple[str, ...]:
+    """Order candidate quality labels with preferred resolution first."""
+    base = ["1080p", "720p", "480p", "360p", "240p"]
+    res_digits = str(resolution or "best").lower().rstrip("p").strip()
+    if res_digits.isdigit():
+        pref = f"{res_digits}p"
+        ordered = [pref] + [q for q in base if q != pref]
+        return tuple(ordered)
+    return ("720p", "480p", "360p")
+
+
+def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[str]:
     """Generate working fallback playlist URLs for ClassX /drm/ and /master- streams."""
     urls = [clean_url]
     parsed = urlparse(clean_url)
     path = parsed.path
     query = f"?{parsed.query}" if parsed.query else ""
     base_host = f"{parsed.scheme}://{parsed.netloc}"
+    qualities = _ordered_quality_list(resolution)
 
     if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
         parent_dir = path.rsplit("/", 1)[0]
@@ -150,7 +162,7 @@ def _generate_candidate_urls(clean_url: str) -> list[str]:
             uuid_root = uuid_match.group(1)
             urls.append(f"{base_host}{uuid_root}/master.m3u8{query}")
             urls.append(f"{base_host}{uuid_root}/index.m3u8{query}")
-            for q in ("720p", "480p", "360p"):
+            for q in qualities:
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/master.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/index.m3u8{query}")
                 urls.append(f"{base_host}{uuid_root}/{q}/hls/master.m3u8{query}")
@@ -161,9 +173,8 @@ def _generate_candidate_urls(clean_url: str) -> list[str]:
             urls.append(f"{base_host}{path}.m3u8{query}")
         parent_dir = path.rsplit("/", 1)[0]
         urls.append(f"{base_host}{parent_dir}/master.m3u8{query}")
-        urls.append(f"{base_host}{parent_dir}/720p/index.m3u8{query}")
-        urls.append(f"{base_host}{parent_dir}/480p/index.m3u8{query}")
-        urls.append(f"{base_host}{parent_dir}/360p/index.m3u8{query}")
+        for q in qualities:
+            urls.append(f"{base_host}{parent_dir}/{q}/index.m3u8{query}")
 
     seen = set()
     unique_urls = []
@@ -230,7 +241,14 @@ async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float,
 
 
 async def _run_fast_ytdlp(
-    stream_url: str, save_dir: str, video_name: str, output_path: str, headers_dict: dict, referer: str, progress_cb=None
+    stream_url: str,
+    save_dir: str,
+    video_name: str,
+    output_path: str,
+    headers_dict: dict,
+    referer: str,
+    progress_cb=None,
+    resolution: str = "best",
 ) -> tuple[str | None, str]:
     """Single-Video 16-Thread Concurrent Downloader (yt-dlp + aria2c for direct files)."""
     safe_url = shlex.quote(stream_url)
@@ -241,11 +259,17 @@ async def _run_fast_ytdlp(
     if HAS_ARIA2 and is_direct_file:
         aria_flags = '--downloader aria2c --downloader-args "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M" '
 
+    res_digits = str(resolution or "best").lower().rstrip("p").strip()
+    format_flag = ""
+    if res_digits.isdigit() and not is_direct_file:
+        format_flag = f'-f "bestvideo[height<={res_digits}]+bestaudio/best[height<={res_digits}]/best" '
+
     cmd_ytdlp = (
         f'yt-dlp --no-part --no-check-certificate --no-warnings '
         f'--concurrent-fragments 16 '
         f'--buffer-size 16M --http-chunk-size 10M '
         f'--retries 2 --fragment-retries 2 '
+        f'{format_flag}'
         f'{aria_flags}'
         f'--referer {shlex.quote(referer)} '
         f'--add-header "User-Agent:{headers_dict["User-Agent"]}" '
@@ -309,7 +333,7 @@ async def _run_ffmpeg_hls(
     return False, err
 
 
-async def download_video(url, name, save_dir, credit=None, progress_cb=None):
+async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best"):
     try:
         video_name = await sanitize_name(name)
         os.makedirs(save_dir, exist_ok=True)
@@ -335,7 +359,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None):
             if is_yt:
                 verified_urls = [clean_url]
             else:
-                raw_candidates = _generate_candidate_urls(clean_url)
+                raw_candidates = _generate_candidate_urls(clean_url, resolution=resolution)
                 verified_urls = await _verify_working_candidate_urls(raw_candidates, headers_dict)
                 if not verified_urls:
                     last_err = f"404 Not Found on {clean_url[:80]}"
@@ -345,7 +369,14 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None):
             # --- STAGE 1 (PRIMARY): 16-Thread Concurrent yt-dlp / aria2c ---
             for cand in verified_urls[:4]:
                 found, err = await _run_fast_ytdlp(
-                    cand, save_dir, video_name, output_path, headers_dict, referer, progress_cb=progress_cb
+                    cand,
+                    save_dir,
+                    video_name,
+                    output_path,
+                    headers_dict,
+                    referer,
+                    progress_cb=progress_cb,
+                    resolution=resolution,
                 )
                 if found:
                     if dec_key:

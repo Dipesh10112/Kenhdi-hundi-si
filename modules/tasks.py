@@ -202,6 +202,27 @@ def get_caption_selector_keyboard(course_id) -> KM:
     )
 
 
+def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include_back: bool = True) -> KM:
+    cid = str(course_id)
+    rows = [
+        [
+            KB("🎬 Best (Auto)", callback_data=f"{prefix}:best:{cid}"),
+            KB("📺 1080p", callback_data=f"{prefix}:1080:{cid}"),
+        ],
+        [
+            KB("📺 720p", callback_data=f"{prefix}:720:{cid}"),
+            KB("📱 480p", callback_data=f"{prefix}:480:{cid}"),
+        ],
+        [
+            KB("📱 360p", callback_data=f"{prefix}:360:{cid}"),
+            KB("📱 240p", callback_data=f"{prefix}:240:{cid}"),
+        ],
+    ]
+    if include_back:
+        rows.append([KB("🔙 Back", callback_data=f"manage_batch:{cid}")])
+    return KM(rows)
+
+
 async def send_caption_selector_prompt(bot, chat_id: int, course_id):
     await bot.send_message(
         int(chat_id),
@@ -354,8 +375,52 @@ async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, co
             return False
 
 
+async def _get_or_create_log_batch_topic(bot, course_name: str, course_id) -> int | None:
+    """Create or reuse a Batch-Name-wise Forum Topic inside LOG_GROUP_ID."""
+    log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+    if not log_chat:
+        return None
+    clean_name = " ".join(str(course_name or "").split()).strip()
+    if not clean_name or clean_name.lower() == "unknown":
+        topic_title = f"Batch {course_id}"[:120]
+    elif str(course_id) in clean_name:
+        topic_title = clean_name[:120]
+    else:
+        topic_title = f"{clean_name[:100]} [{course_id}]"
+    return await _get_or_create_forum_topic(bot, log_chat, topic_title)
+
+
+async def _copy_to_log_group(bot, prog, primary_url: str, log_forum_id: int | None = None):
+    """Copy uploaded document/media to LOG_CHANNEL inside the batch's forum topic."""
+    log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+    if not log_chat:
+        await db_instance.save_msg_id(primary_url, prog.id)
+        return
+    try:
+        copy_kwargs = {}
+        if log_forum_id and int(log_forum_id) > 1:
+            copy_kwargs["message_thread_id"] = int(log_forum_id)
+        log_msg = await prog.copy(int(log_chat), **copy_kwargs)
+        if log_msg:
+            await db_instance.save_msg_id(primary_url, log_msg.id)
+    except Exception:
+        if log_forum_id:
+            try:
+                log_msg = await prog.copy(int(log_chat))
+                if log_msg:
+                    await db_instance.save_msg_id(primary_url, log_msg.id)
+            except Exception:
+                pass
+
+
 async def _notify_failed_file(
-    bot, course_id, name, reason="Invalid / Empty URL", url_preview="", silent_on_reupload: bool = False
+    bot,
+    course_id,
+    name,
+    reason="Invalid / Empty URL",
+    url_preview="",
+    silent_on_reupload: bool = False,
+    log_forum_id: int | None = None,
 ):
     if silent_on_reupload:
         LOGGER.info(f"[Reupload Filtered Broken Link] Batch={course_id} | {name} | {reason}")
@@ -375,8 +440,12 @@ async def _notify_failed_file(
     )
     LOGGER.warning(f"[Skipped] Batch={course_id} | {name} | {reason} | URL={primary_preview[:85]}")
     try:
-        if Config.LOG_CHANNEL:
-            await bot.send_message(int(Config.LOG_CHANNEL), alert_text)
+        log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+        if log_chat:
+            send_kwargs = {}
+            if log_forum_id and int(log_forum_id) > 1:
+                send_kwargs["message_thread_id"] = int(log_forum_id)
+            await bot.send_message(int(log_chat), alert_text, **send_kwargs)
     except Exception:
         pass
 
@@ -505,6 +574,7 @@ async def process_single_item(
     progress_cb=None,
     forum_id: int | None = None,
     force_reupload: bool = False,
+    log_forum_id: int | None = None,
 ):
     raw_name = url_data.get("name", "Untitled")
     name = await _maybe_await(helper.sanitize_name(raw_name))
@@ -514,6 +584,10 @@ async def process_single_item(
     timestamp = url_data.get("timestamp", "")
     file_type = url_data.get("type", "video")
     style_key = str(url_data.get("caption_style") or "1")
+    resolution = str(url_data.get("resolution") or "best")
+
+    if not log_forum_id:
+        log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
 
     forum_title = _resolve_forum_topic_title(subjectname, topicname, chapter_name)
     if not forum_id or int(forum_id) <= 1:
@@ -523,7 +597,12 @@ async def process_single_item(
         LOGGER.error(f"[Strict Topic Routing] Could not resolve Forum Topic for '{forum_title}' — aborting General dump!")
         counters["failed"] += 1
         await _notify_failed_file(
-            bot, course_id, name, reason=f"Could not create Forum Topic '{forum_title}'", url_preview=url_data.get("url", "")
+            bot,
+            course_id,
+            name,
+            reason=f"Could not create Forum Topic '{forum_title}'",
+            url_preview=url_data.get("url", ""),
+            log_forum_id=log_forum_id,
         )
         return False
 
@@ -570,6 +649,7 @@ async def process_single_item(
                 reason=fail_reason,
                 url_preview=str(url),
                 silent_on_reupload=force_reupload,
+                log_forum_id=log_forum_id,
             )
             return False
 
@@ -624,7 +704,9 @@ async def process_single_item(
                 await progress_cb(f"⬇️ <b>Downloading Video{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
 
             try:
-                filename = await helper.download_video(url, name, save_dir, credit, progress_cb=progress_cb)
+                filename = await helper.download_video(
+                    url, name, save_dir, credit, progress_cb=progress_cb, resolution=resolution
+                )
                 if is_batch_stopped(course_id):
                     return False
                 if filename and os.path.exists(filename) and os.path.getsize(filename) > 0:
@@ -643,6 +725,7 @@ async def process_single_item(
                         target_thread_id,
                         thumb,
                         progress_cb=progress_cb,
+                        log_forum_id=log_forum_id,
                     )
                     if sent_msg:
                         await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
@@ -702,15 +785,7 @@ async def process_single_item(
                         message_thread_id=target_thread_id,
                         progress=_pdf_up_progress,
                     )
-                    try:
-                        if Config.LOG_CHANNEL:
-                            log_msg = await prog.copy(int(Config.LOG_CHANNEL))
-                            if log_msg:
-                                await db_instance.save_msg_id(primary_url, log_msg.id)
-                        else:
-                            await db_instance.save_msg_id(primary_url, prog.id)
-                    except Exception:
-                        pass
+                    await _copy_to_log_group(bot, prog, primary_url, log_forum_id)
 
                     await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
                     counters["pdf"] += 1
@@ -773,15 +848,7 @@ async def process_single_item(
                     file_name=f"{name}.html",
                     message_thread_id=target_thread_id,
                 )
-                try:
-                    if Config.LOG_CHANNEL:
-                        log_msg = await prog.copy(int(Config.LOG_CHANNEL))
-                        if log_msg:
-                            await db_instance.save_msg_id(primary_url, log_msg.id)
-                    else:
-                        await db_instance.save_msg_id(primary_url, prog.id)
-                except Exception:
-                    pass
+                await _copy_to_log_group(bot, prog, primary_url, log_forum_id)
 
                 await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
                 counters["pdf"] += 1
@@ -811,6 +878,7 @@ async def process_single_item(
             reason=fail_reason,
             url_preview=url_data.get("url", ""),
             silent_on_reupload=force_reupload,
+            log_forum_id=log_forum_id,
         )
     return False
 
@@ -843,6 +911,9 @@ async def start_live_stream_batch(
     thumb = data.get("thumb", None)
     chat_id = data.get("group_id", "")
     user_id = data.get("user_id", "")
+    resolution = str(data.get("resolution") or "best")
+    selected_subjects = data.get("selected_subjects") or None
+    log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
     start_time = time.time()
 
     ephemeral_msgs: list = []
@@ -951,6 +1022,8 @@ async def start_live_stream_batch(
                 queue,
                 stats,
                 stop_check=lambda: is_batch_stopped(batch_key),
+                selected_subjects=selected_subjects,
+                resolution=resolution,
             )
         except RateLimitError as rle:
             err_card = (
@@ -981,6 +1054,7 @@ async def start_live_stream_batch(
 
             latest_doc = await db_instance.batches.find_one({"course_id": course_id}) or data
             item["caption_style"] = str(latest_doc.get("caption_style") or "1")
+            item["resolution"] = str(latest_doc.get("resolution") or resolution or "best")
 
             subj = item.get("subjectName", "General")
             topc = item.get("topicName", "General")
@@ -1031,6 +1105,7 @@ async def start_live_stream_batch(
                     progress_cb=update_live_action,
                     forum_id=forum_id,
                     force_reupload=force_reupload,
+                    log_forum_id=log_forum_id,
                 )
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")

@@ -76,12 +76,19 @@ def _extract_lecture_number(title: str) -> int:
     if not title:
         return 999999
     clean = " ".join(str(title).split())
-    m_lead = re.match(r"^0*(\d{1,3})\s*[\.\-\)\:]", clean)
+    m_lead = re.match(r"^0*(\d{1,3})(?:\s*[\.\-\)\:]|\s+(?=[A-Za-z]))", clean)
     if m_lead:
         return int(m_lead.group(1))
-    m_word = re.search(r"\b(?:lecture|lec|class|part|day|set|test)\s*[\-\:\#]?\s*0*(\d{1,3})\b", clean, re.I)
+    m_word = re.search(
+        r"\b(?:lecture|lec|class|part|day|set|test|session|ep|episode|video|vocab|sheet|notes|pdf|chapter|ch)\s*[\-\:\#]?\s*0*(\d{1,3})\b",
+        clean,
+        re.I,
+    )
     if m_word:
         return int(m_word.group(1))
+    m_hash = re.search(r"#0*(\d{1,3})\b", clean)
+    if m_hash:
+        return int(m_hash.group(1))
     return 999999
 
 
@@ -211,10 +218,25 @@ def _resolve_exact_pdf_name(item: dict, pdf_field: str, pdf_url: str, fallback_t
     return f"{fallback_title} (PDF {index})"
 
 
-def extract_best_video_url(video_data: dict) -> str:
+def _matches_resolution(item_or_url, res_digits: str) -> bool:
+    """Check if an API link entry or URL matches the requested resolution (e.g. '720')."""
+    if not res_digits:
+        return False
+    if isinstance(item_or_url, dict):
+        for k in ("quality", "resolution", "label", "name", "title", "format"):
+            v = str(item_or_url.get(k) or "").lower()
+            if re.search(rf"(?<!\d){re.escape(res_digits)}p?(?!\d)", v):
+                return True
+        raw_u = str(item_or_url.get("path") or item_or_url.get("url") or item_or_url.get("link") or "").lower()
+        return bool(re.search(rf"(?:/|_|-){re.escape(res_digits)}p?(?:/|_|\.|$)", raw_u))
+    u = str(item_or_url or "").lower()
+    return bool(re.search(rf"(?:/|_|-){re.escape(res_digits)}p?(?:/|_|\.|$)", u))
+
+
+def extract_best_video_url(video_data: dict, preferred_resolution: str = "best") -> str:
     """
     Extract and decrypt all candidate video URLs in priority order:
-    1. Active encrypted_links / quality_links (.m3u8 / transcoded streams, Non-DRM first, then DRM)
+    1. Active encrypted_links / quality_links (.m3u8 / transcoded streams, matching resolution first, Non-DRM first, then DRM)
     2. Modern HLS/stream fields (hls_url, stream_url, recording_url)
     3. Legacy static fields (download_link, video_url, file_link - e.g. uploadvideo2/*.mp4)
     Returns top 3 distinct URLs joined by '||' for automatic 404 fallback in helper.py.
@@ -228,6 +250,12 @@ def extract_best_video_url(video_data: dict) -> str:
         if isinstance(video_data.get(nested_key), dict) and video_data[nested_key]:
             video_data = {**video_data, **video_data[nested_key]}
 
+    pref_res = str(preferred_resolution or "best").lower().rstrip("p").strip()
+    if not pref_res.isdigit():
+        pref_res = ""
+
+    matched_non_drm = []
+    matched_drm = []
     active_non_drm = []
     active_drm = []
     legacy_links = []
@@ -246,10 +274,12 @@ def extract_best_video_url(video_data: dict) -> str:
                     if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
                         dec_key = raw_key.strip()
                     full_u = f"{dec_path}*{dec_key}" if dec_key else dec_path
-                    if "/drm/" in dec_path.lower() or "drm-hls" in dec_path.lower():
-                        active_drm.append(full_u)
+                    is_drm = "/drm/" in dec_path.lower() or "drm-hls" in dec_path.lower()
+                    is_res_match = bool(pref_res and (_matches_resolution(item, pref_res) or _matches_resolution(dec_path, pref_res)))
+                    if is_drm:
+                        (matched_drm if is_res_match else active_drm).append(full_u)
                     else:
-                        active_non_drm.append(full_u)
+                        (matched_non_drm if is_res_match else active_non_drm).append(full_u)
 
     for field in (
         "hls_url",
@@ -275,16 +305,17 @@ def extract_best_video_url(video_data: dict) -> str:
         if dec:
             lower_dec = dec.lower().split("?")[0]
             if not lower_dec.endswith((".pdf", ".jpg", ".png", ".jpeg")):
+                is_res_match = bool(pref_res and _matches_resolution(dec, pref_res))
                 if "/uploadvideo" in lower_dec:
                     legacy_links.append(dec)
                 elif "/drm/" in lower_dec or "drm-hls" in lower_dec:
-                    active_drm.append(dec)
+                    (matched_drm if is_res_match else active_drm).append(dec)
                 else:
-                    active_non_drm.append(dec)
+                    (matched_non_drm if is_res_match else active_non_drm).append(dec)
 
     ordered = []
     seen = set()
-    for u in (active_non_drm + active_drm + legacy_links):
+    for u in (matched_non_drm + active_non_drm + matched_drm + active_drm + legacy_links):
         if u not in seen:
             seen.add(u)
             ordered.append(u)
@@ -292,7 +323,9 @@ def extract_best_video_url(video_data: dict) -> str:
     return "||".join(ordered[:3]) if ordered else ""
 
 
-async def resolve_single_video_url(session, api_base, batch_id, video_id, headers, item_data=None) -> str:
+async def resolve_single_video_url(
+    session, api_base, batch_id, video_id, headers, item_data=None, preferred_resolution: str = "best"
+) -> str:
     """Fetches full video details from ClassX/AppX video endpoints and merges fallback URLs."""
     collected_urls = []
 
@@ -305,7 +338,7 @@ async def resolve_single_video_url(session, api_base, batch_id, video_id, header
                 collected_urls.append(p)
 
     if item_data:
-        _add_urls(extract_best_video_url(item_data))
+        _add_urls(extract_best_video_url(item_data, preferred_resolution=preferred_resolution))
 
     # If we already have a non-legacy active link from item_data, return immediately
     if any("/uploadvideo" not in u.lower() for u in collected_urls):
@@ -318,6 +351,7 @@ async def resolve_single_video_url(session, api_base, batch_id, video_id, header
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=0",
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=1&folder_wise_course=0",
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=0&folder_wise_course=1",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag=1&folder_wise_course=1",
             f"{api_base}/get/getVideoDetails?course_id={batch_id}&video_id={video_id}",
         ]
         for vid_api in endpoints:
@@ -328,7 +362,7 @@ async def resolve_single_video_url(session, api_base, batch_id, video_id, header
             if isinstance(vid_data, list) and vid_data:
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
-                _add_urls(extract_best_video_url(vid_data))
+                _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
                 if any("/uploadvideo" not in u.lower() for u in collected_urls):
                     break
 
@@ -532,6 +566,7 @@ def _interleave_chapter_items(items: list) -> list:
     Pairs Videos and matching PDFs/Notes from separate folders (e.g., LECTURES & CLASS PDF)
     into exact App/Web sequence:
     Lecture 1 Video -> Lecture 1 PDF -> Lecture 2 Video -> Lecture 2 PDF -> ...
+    And ensures standalone PDFs never download before Videos when unpaired.
     """
     if not items:
         return []
@@ -542,9 +577,24 @@ def _interleave_chapter_items(items: list) -> list:
     for idx, it in enumerate(items):
         raw_title = str(it.get("Title") or it.get("title") or it.get("topic_name") or it.get("name") or "")
         lec_num = _extract_lecture_number(raw_title)
-        mtype = str(it.get("material_type", it.get("contentType", ""))).upper()
+        mtype = str(it.get("material_type") or it.get("contentType") or it.get("type") or "").upper()
         has_vid = bool(extract_best_video_url(it)) or mtype == "VIDEO" or it.get("ytFlag") == 1
-        kind_rank = 0 if has_vid else (1 if mtype in ("PDF", "NOTES", "DOCUMENT", "EBOOK") or it.get("pdf_link") or it.get("file_link") else 2)
+        has_any_pdf = any(
+            isinstance(it.get(k), str) and it.get(k).strip().lower() not in ("", "0", "none", "null", "false")
+            for k in ("pdf_link", "pdf_link2", "file_link", "pdfUrl", "work_sheet")
+        )
+        is_explicit_pdf = (mtype in ("PDF", "NOTES", "DOCUMENT", "EBOOK") and not has_vid) or (
+            not has_vid
+            and has_any_pdf
+            and not it.get("video_id")
+            and mtype not in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
+        )
+        is_explicit_quiz = (
+            mtype in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
+            and not has_vid
+            and it.get("ytFlag") != 1
+        )
+        kind_rank = 1 if is_explicit_pdf else (2 if is_explicit_quiz else 0)
 
         if lec_num < 999999:
             buckets.setdefault(lec_num, []).append((kind_rank, idx, it))
@@ -552,12 +602,18 @@ def _interleave_chapter_items(items: list) -> list:
             unnumbered.append((kind_rank, idx, it))
 
     ordered = []
+    unpaired_tail = list(unnumbered)
     for lec_num in sorted(buckets.keys()):
         group = sorted(buckets[lec_num], key=lambda x: (x[0], x[1]))
-        ordered.extend(x[2] for x in group)
+        has_bucket_video = any(x[0] == 0 for x in group)
+        if has_bucket_video or not any(x[0] == 0 for x in unnumbered):
+            ordered.extend(x[2] for x in group)
+        else:
+            # Avoid pushing orphan numbered PDFs ahead of unnumbered videos
+            unpaired_tail.extend(group)
 
-    unnumbered.sort(key=lambda x: (_extract_sort_key(x[2]), x[0], x[1]))
-    ordered.extend(x[2] for x in unnumbered)
+    unpaired_tail.sort(key=lambda x: (x[0], _extract_sort_key(x[2]), x[1]))
+    ordered.extend(x[2] for x in unpaired_tail)
     return ordered
 
 
@@ -588,6 +644,7 @@ async def _enqueue_content_items(
     stats: dict,
     stop_check=None,
     primary_chapter_name: str = "",
+    resolution: str = "best",
 ):
     clean_subject = " ".join(str(subject_name or "General").split())
     clean_chapter_trail = " ".join(str(chapter_trail or clean_subject).split())
@@ -613,7 +670,12 @@ async def _enqueue_content_items(
         title = " ".join(str(raw_title).split())
         item_trail = item.get("_custom_trail") or clean_chapter_trail
         timestamp = item.get("strtotime") or item.get("date_and_time") or ""
-        material_type = str(item.get("material_type", item.get("contentType", ""))).upper()
+        material_type = str(
+            item.get("material_type")
+            or item.get("contentType")
+            or item.get("type")
+            or ""
+        ).upper()
 
         valid_pdfs: list[tuple[str, str]] = []
         seen_pdf_urls = set()
@@ -651,9 +713,14 @@ async def _enqueue_content_items(
         # --- 1. VIDEO HANDLING (Always queued BEFORE PDFs) ---
         has_inline_video = bool(extract_best_video_url(item))
         is_explicit_pdf_only = material_type in ("PDF", "NOTES", "DOCUMENT", "EBOOK") and not has_inline_video
+        is_explicit_quiz_only = (
+            material_type in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
+            and not has_inline_video
+            and item.get("ytFlag") != 1
+        )
         is_video = (
             not is_explicit_pdf_only
-            and not quiz_id
+            and not is_explicit_quiz_only
             and (
                 material_type == "VIDEO"
                 or item.get("ytFlag") == 1
@@ -668,7 +735,7 @@ async def _enqueue_content_items(
                 return
 
             final_vid_url = await resolve_single_video_url(
-                session, api_base, batch_id, video_id, headers, item_data=item
+                session, api_base, batch_id, video_id, headers, item_data=item, preferred_resolution=resolution
             )
             if final_vid_url:
                 stats["scanned"] += 1
@@ -677,6 +744,7 @@ async def _enqueue_content_items(
                     "name": title,
                     "type": "video",
                     "video_id": video_id,
+                    "resolution": resolution,
                     "chapterName": forum_chapter,
                     "topicName": item_trail,
                     "subjectName": clean_subject,
@@ -796,6 +864,7 @@ async def _crawl_folder_tree(
     queue: asyncio.Queue,
     stats: dict,
     stop_check=None,
+    resolution: str = "best",
 ):
     """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
     if stop_check and stop_check():
@@ -821,6 +890,22 @@ async def _crawl_folder_tree(
         else:
             files.append(entry)
 
+    # Ensure video/lecture folders are processed before PDF-only folders at the same level
+    folders.sort(
+        key=lambda f: (
+            1
+            if any(
+                w in str(f.get("Title") or f.get("title") or f.get("name") or "").lower()
+                for w in ("pdf", "notes", "ebook", "sheet", "worksheet")
+            )
+            and not any(
+                w in str(f.get("Title") or f.get("title") or f.get("name") or "").lower()
+                for w in ("video", "lecture", "class")
+            )
+            else 0
+        )
+    )
+
     if files:
         sub_trail = [f for f in folder_trail if f.lower() != root_folder_name.lower()]
         caption_chapter = " ▸ ".join(sub_trail) if sub_trail else root_folder_name
@@ -842,6 +927,7 @@ async def _crawl_folder_tree(
             stats,
             stop_check,
             primary_chapter_name=primary_chap,
+            resolution=resolution,
         )
 
     for folder in folders:
@@ -870,6 +956,7 @@ async def _crawl_folder_tree(
                 queue,
                 stats,
                 stop_check,
+                resolution=resolution,
             )
         else:
             primary_chap = _pick_smart_forum_chapter(root_folder_name, fname)
@@ -891,11 +978,12 @@ async def _crawl_folder_tree(
                     stats,
                     stop_check,
                     primary_chapter_name=primary_chap,
+                    resolution=resolution,
                 )
 
 
 async def stream_batch_apnaex_logic(
-    batch_id, api_base, token, userid, queue: asyncio.Queue, stats: dict, stop_check=None, selected_subjects=None
+    batch_id, api_base, token, userid, queue: asyncio.Queue, stats: dict, stop_check=None, selected_subjects=None, resolution: str = "best"
 ):
     headers = {
         "Client-Service": "Appx",
@@ -930,6 +1018,7 @@ async def stream_batch_apnaex_logic(
                     queue,
                     stats,
                     stop_check,
+                    resolution=resolution,
                 )
                 return
 
@@ -1005,6 +1094,7 @@ async def stream_batch_apnaex_logic(
                                 session, api_base, batch_id, headers, merged_chapter_items,
                                 sn, base_trail, token, userid, queue, stats, stop_check,
                                 primary_chapter_name=smart_chap,
+                                resolution=resolution,
                             )
                     else:
                         clean_chapter_trail = (
@@ -1023,6 +1113,7 @@ async def stream_batch_apnaex_logic(
                                 session, api_base, batch_id, headers, items,
                                 sn, clean_chapter_trail, token, userid, queue, stats, stop_check,
                                 primary_chapter_name=smart_chap,
+                                resolution=resolution,
                             )
     except RateLimitError as rle:
         stats["rate_limited"] = str(rle)

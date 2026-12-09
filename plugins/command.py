@@ -163,15 +163,20 @@ async def stop_batch_cmd(client, message):
 # ==========================================
 # 3. FULL BATCH RECOVERY (/reupload) & COMPLETE DELETE (/delbatch)
 # ==========================================
+def _is_batch_visible(user_id: int, b: dict | None) -> bool:
+    return db_instance.is_batch_visible(user_id, b)
+
+
 @Client.on_message(filters.command(["reupload", "resend", "recover"]), group=-1)
 async def reupload_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
         return
 
+    uid = message.from_user.id
     parts = message.text.split()
     if len(parts) < 2:
-        batches = await db_instance.batches.find({}).to_list(length=25)
+        batches = await db_instance.get_visible_batches(uid, limit=50)
         if not batches:
             await message.reply_text("📭 <b>No saved batches found in database.</b>")
             return
@@ -184,7 +189,8 @@ async def reupload_batch_cmd(client, message):
             cid = b.get("course_id", "N/A")
             cname = html.escape(str(b.get("select", "Unknown"))[:35])
             gid = b.get("group_id", "N/A")
-            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>)")
+            tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
+            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>){tag}")
 
         lines.append("\n💡 <b>Send to a new group:</b>\n<code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code>")
         lines.append("\n🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>")
@@ -202,8 +208,8 @@ async def reupload_batch_cmd(client, message):
 
     query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
     batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
-    if not batch_doc:
-        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in database.</b>")
+    if not _is_batch_visible(uid, batch_doc):
+        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
         return
 
     if new_group_id and new_group_id.lstrip("-").isdigit():
@@ -255,31 +261,47 @@ async def del_batch_cmd(client, message):
         await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
         return
 
+    uid = message.from_user.id
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        batches = await db_instance.batches.find({}).to_list(length=25)
+        batches = await db_instance.get_visible_batches(uid, limit=50)
         lines = [
             "⚠️ <b>Usage:</b> <code>/delbatch &lt;batch_id&gt;</code>\n",
-            "<i>Isse batch ka poora database record, upload history aur topic cache delete ho jayega taaki dobara login par 0 se fresh download ho sake.</i>\n",
+            "<i>Isse batch aapke saved batches se delete ho jayega (Admin ke liye permanent delete hoga).</i>\n",
         ]
         if batches:
             lines.append("<b>📋 Saved Batches:</b>")
             for b in batches:
                 cid = b.get("course_id", "N/A")
                 cname = html.escape(str(b.get("select", "Unknown"))[:35])
-                lines.append(f"• <code>/delbatch {cid}</code> — <b>{cname}</b>")
+                tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
+                lines.append(f"• <code>/delbatch {cid}</code> — <b>{cname}</b>{tag}")
         return await message.reply_text("\n".join(lines))
 
     batch_id = parts[1].strip()
-    res = await delete_batch_data(batch_id)
-    await message.reply_text(
-        f"🗑️ <b>Batch Deleted Completely!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
-        f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
-        f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
-        f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>\n\n"
-        f"✅ <i>Ab is batch par reupload/resume nahi chalega. Dobara login karke batch select karenge toh 0 se fresh start hoga!</i>"
-    )
+    query_ids = [batch_id, int(batch_id)] if batch_id.isdigit() else [batch_id]
+    batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _is_batch_visible(uid, batch_doc):
+        return await message.reply_text(f"❌ <b>Batch ID <code>{batch_id}</code> not found in your saved batches.</b>")
+
+    if db_instance.is_admin(uid):
+        res = await delete_batch_data(batch_id)
+        await message.reply_text(
+            f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
+            f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
+            f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
+            f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>\n\n"
+            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se hat gaya hai.</i>"
+        )
+    else:
+        request_stop_batch(batch_id)
+        await db_instance.soft_delete_batch_for_user(uid, batch_id)
+        await message.reply_text(
+            f"🗑️ <b>Batch Deleted!</b>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
+            f"✅ <i>Yeh batch aapke saved batches, reupload aur sabhi user lists se hata diya gaya hai.</i>"
+        )
 
 
 # ==========================================

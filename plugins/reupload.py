@@ -16,9 +16,10 @@ async def reupload_batch_cmd(client, message):
         await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
         return
 
+    uid = message.from_user.id
     parts = message.text.split()
     if len(parts) < 2:
-        batches = await db_instance.batches.find({}).to_list(length=25)
+        batches = await db_instance.get_visible_batches(uid, limit=50)
         if not batches:
             await message.reply_text("📭 <b>No saved batches found in database.</b>")
             return
@@ -31,7 +32,8 @@ async def reupload_batch_cmd(client, message):
             cid = b.get("course_id", "N/A")
             cname = html.escape(str(b.get("select", "Unknown"))[:35])
             gid = b.get("group_id", "N/A")
-            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>)")
+            tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
+            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>){tag}")
 
         lines.append("\n💡 <b>Send to a different group:</b>\n<code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code>")
         lines.append("\n🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>")
@@ -49,8 +51,8 @@ async def reupload_batch_cmd(client, message):
 
     query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
     batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
-    if not batch_doc:
-        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in database.</b>")
+    if not db_instance.is_batch_visible(uid, batch_doc):
+        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
         return
 
     if new_group_id and new_group_id.lstrip("-").isdigit():

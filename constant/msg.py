@@ -115,6 +115,7 @@ CONFIRM_CONFIG = """✅ <b>Batch Configuration Saved!</b>
 🆔 <b>Batch ID:</b> <code>{}</code>
 📚 <b>Batch:</b> {}
 👥 <b>Target Group:</b> <code>{}</code>
+🎞 <b>Resolution:</b> {}
 ⏰ <b>Daily Schedule:</b> {}
 🏷 <b>Credit:</b> {}
 

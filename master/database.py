@@ -49,8 +49,11 @@ class Database:
         res = await self.authorized_users.delete_one({"user_id": int(user_id)})
         return res.deleted_count > 0
 
-    async def is_user_authorized(self, user_id: int) -> bool:
-        uid = int(user_id)
+    def is_admin(self, user_id: int) -> bool:
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
         admin_ids = set()
         for attr in ("ADMIN_ID", "OWNER_ID", "SUDO_USERS"):
             val = getattr(Config, attr, None)
@@ -58,8 +61,11 @@ class Database:
                 admin_ids.update(int(x) for x in val if str(x).isdigit())
             elif val and str(val).isdigit():
                 admin_ids.add(int(val))
+        return uid in admin_ids
 
-        if uid in admin_ids:
+    async def is_user_authorized(self, user_id: int) -> bool:
+        uid = int(user_id)
+        if self.is_admin(uid):
             return True
 
         doc = await self.authorized_users.find_one({"user_id": uid})
@@ -197,6 +203,7 @@ class Database:
         filename=None,
         thumb=None,
         selected_subjects=None,
+        resolution: str = "best",
     ):
         batch_data = {
             "user_id": user_id,
@@ -211,6 +218,9 @@ class Database:
             "filename": filename,
             "thumb": thumb,
             "selected_subjects": list(selected_subjects or []),
+            "resolution": str(resolution or "best"),
+            "user_deleted": False,
+            "deleted_by_users": [],
             "status": "running",
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -223,6 +233,73 @@ class Database:
             {"$set": batch_data},
             upsert=True,
         )
+
+    async def update_batch_resolution(self, course_id, resolution: str):
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "resolution": str(resolution or "best"),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
+    async def soft_delete_batch_for_user(self, user_id: int, course_id) -> bool:
+        """Hide/remove a saved batch for a non-admin user while keeping it for admins."""
+        uid = int(user_id)
+        cid_str = str(course_id).strip()
+        query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [cid_str]
+
+        doc = await self.batches.find_one({"course_id": {"$in": query_ids}})
+        if not doc:
+            return False
+
+        owner_id = doc.get("user_id")
+        if str(owner_id) != str(uid):
+            return False
+
+        res = await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "user_deleted": True,
+                    "status": "deleted_by_user",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                "$addToSet": {"deleted_by_users": uid},
+            },
+        )
+        return res.modified_count > 0 or res.matched_count > 0
+
+    def is_batch_visible(self, viewer_user_id: int, batch_doc: dict | None, respect_admin: bool = True) -> bool:
+        """Check whether a batch is visible to the viewer (admins see all unless respect_admin=False)."""
+        if not batch_doc:
+            return False
+        if respect_admin and self.is_admin(viewer_user_id):
+            return True
+        uid = int(viewer_user_id)
+        if str(batch_doc.get("user_id")) != str(uid) or batch_doc.get("user_deleted"):
+            return False
+        deleted_list = [int(x) for x in batch_doc.get("deleted_by_users", []) if str(x).isdigit()]
+        return uid not in deleted_list
+
+    async def get_visible_batches(self, viewer_user_id: int, limit: int = 50) -> list[dict]:
+        """Admins see all batches (including user-deleted ones); users see only their active batches."""
+        if self.is_admin(viewer_user_id):
+            return await self.batches.find({}).to_list(length=limit)
+
+        uid = int(viewer_user_id)
+        return await self.batches.find(
+            {
+                "user_id": {"$in": [uid, str(uid)]},
+                "user_deleted": {"$ne": True},
+                "deleted_by_users": {"$ne": uid},
+            }
+        ).to_list(length=limit)
 
     async def save_batch_status(self, user_id, course_id, status: str):
         query_ids = (
@@ -253,7 +330,10 @@ class Database:
 
     async def get_all_batches_with_schedule(self) -> list[dict]:
         return await self.batches.find(
-            {"time": {"$exists": True, "$ne": None, "$ne": ""}}
+            {
+                "time": {"$exists": True, "$ne": None, "$ne": ""},
+                "user_deleted": {"$ne": True},
+            }
         ).to_list(length=200)
 
     async def delete_batch_completely(self, course_id, chat_id=None) -> dict:

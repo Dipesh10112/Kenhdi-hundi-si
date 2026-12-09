@@ -24,7 +24,7 @@ from master.database import db_instance
 from master.server import HttpxClient
 from constant import msg
 from modules import appxdata, apnaex_extractor
-from modules.tasks import start_live_stream_batch
+from modules.tasks import start_live_stream_batch, get_resolution_selector_keyboard
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -759,6 +759,19 @@ async def add_batch(bot, m, api, app_name):
         if thumb.lower() == "no":
             thumb = None
 
+        await editable1.edit_text(
+            "<b>🎞 Select Video Resolution</b>\n\n"
+            "<i>Choose preferred video quality for this batch:</i>",
+            reply_markup=get_resolution_selector_keyboard(bid, prefix="res_sel", include_back=False),
+        )
+        res_choice = await _wait_for_button_click(
+            bot, chat_id, editable1.id, ("res_sel:",), timeout=180
+        )
+        if not res_choice:
+            await editable1.edit_text("<b>⏰ Resolution selection timeout. Please try again.</b>")
+            return
+        resolution = res_choice.split(":")[1] if ":" in res_choice else "best"
+
         await editable1.edit_text(msg.GROUP_SETUP)
         input6 = await bot.listen(chat_id=chat_id, timeout=300)
         group_id = input6.text.strip() if (input6 and input6.text) else ""
@@ -773,7 +786,14 @@ async def add_batch(bot, m, api, app_name):
         # ==========================================
         course_id = bid
         force_reupload = False
-        existing = await db_instance.get_batch(course_id)
+        existing_raw = await db_instance.get_batch(course_id)
+        existing = (
+            existing_raw
+            if (existing_raw and db_instance.is_batch_visible(chat_id, existing_raw))
+            else None
+        )
+        if existing_raw and not existing and str(existing_raw.get("group_id") or "").strip() != str(group_id).strip():
+            force_reupload = True
 
         if existing:
             saved_group = str(existing.get("group_id") or "").strip()
@@ -858,18 +878,21 @@ async def add_batch(bot, m, api, app_name):
             filename=file_credit,
             thumb=thumb,
             selected_subjects=selected_subjects,
+            resolution=resolution,
         )
 
         # Clean up batch listing messages in PM
         for sm in sent_messages:
             await _safe_delete(sm)
 
+        res_label = "Best (Auto)" if resolution == "best" else f"{resolution}p"
         await editable1.edit_text(
             msg.CONFIRM_CONFIG.format(
                 app_name,
                 course_id,
                 batch_name,
                 group_id,
+                res_label,
                 time or "Not Set",
                 credit or "None",
             )

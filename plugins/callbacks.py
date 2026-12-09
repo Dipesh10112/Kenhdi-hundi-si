@@ -20,7 +20,9 @@ from modules.tasks import (
     start_live_stream_batch,
     ACTIVE_BATCHES,
     request_stop_batch,
+    delete_batch_data,
     get_caption_selector_keyboard,
+    get_resolution_selector_keyboard,
 )
 
 _CACHED_APPS: list[dict] = []
@@ -216,7 +218,8 @@ async def cb_main_menu(client, query):
         await query.message.edit_text(msg.LEGAL_DISCLAIMER, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)
 
     elif data == "stats":
-        total_batches = await db_instance.batches.count_documents({})
+        visible_batches = await db_instance.get_visible_batches(query.from_user.id, limit=500)
+        total_batches = len(visible_batches)
         total_uploaded = await db_instance.uploaded_files.count_documents({})
         total_users = await db_instance.authorized_users.count_documents({})
         running_count = len(ACTIVE_BATCHES)
@@ -325,16 +328,21 @@ async def cb_appx_router(client, query):
 # ==========================================
 # 3. BATCH LIST & MANAGE BATCH
 # ==========================================
-@Client.on_callback_query(filters.regex(r"^(show_batch_list|manage_batch:|batch_action:)"), group=-1)
+def _can_view_batch(user_id: int, b: dict | None) -> bool:
+    return db_instance.is_batch_visible(user_id, b)
+
+
+@Client.on_callback_query(filters.regex(r"^(show_batch_list|manage_batch:|batch_action:|confirm_del:)"), group=-1)
 async def cb_batch_manager(client, query):
     if not await _check_cb_auth(query):
         return
 
     data = query.data
+    uid = query.from_user.id
     await query.answer()
 
     if data == "show_batch_list":
-        batches = await db_instance.batches.find({}).to_list(length=30)
+        batches = await db_instance.get_visible_batches(uid, limit=50)
         if not batches:
             await query.message.edit_text(
                 "📭 <b>No saved batches found.</b>\nClick <b>Select AppX / ClassX App</b> to add one!",
@@ -342,15 +350,17 @@ async def cb_batch_manager(client, query):
             )
             return
 
+        is_adm = db_instance.is_admin(uid)
         rows = []
         for b in batches:
             cid = b.get("course_id")
-            cname = str(b.get("select", "Batch"))[:30]
-            rows.append([KB(f"📚 [{cid}] {cname}", callback_data=f"manage_batch:{cid}")])
+            cname = str(b.get("select", "Batch"))[:26]
+            tag = " [UserDel]" if (is_adm and b.get("user_deleted")) else ""
+            rows.append([KB(f"📚 [{cid}] {cname}{tag}", callback_data=f"manage_batch:{cid}")])
         rows.append([KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")])
 
         await query.message.edit_text(
-            "<b>📋 Your Saved Batches:</b>\n<i>Select a batch to resume, re-upload, stop or change caption style:</i>",
+            "<b>📋 Your Saved Batches:</b>\n<i>Select a batch to resume, re-upload, change resolution, stop or delete:</i>",
             reply_markup=KM(rows),
         )
         return
@@ -359,7 +369,7 @@ async def cb_batch_manager(client, query):
         cid = data.split(":", 1)[1]
         query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
         b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
-        if not b:
+        if not _can_view_batch(uid, b):
             await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=_back_close_keyboard())
             return
 
@@ -367,14 +377,22 @@ async def cb_batch_manager(client, query):
         gid = b.get("group_id", "N/A")
         status = b.get("status", "idle")
         cap_style = b.get("caption_style", "1")
+        res_val = str(b.get("resolution") or "best")
+        res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
+
+        extra_note = ""
+        if db_instance.is_admin(uid) and b.get("user_deleted"):
+            extra_note = f"\n👤 <b>User Owner:</b> <code>{b.get('user_id')}</code> <i>(Deleted by User)</i>"
 
         text = (
             f"<b>⚙️ Manage Batch</b>\n\n"
             f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
             f"📚 <b>Name:</b> {cname}\n"
             f"👥 <b>Group ID:</b> <code>{gid}</code>\n"
+            f"🎞 <b>Resolution:</b> {res_label}\n"
             f"🎨 <b>Caption Style:</b> Type {cap_style}\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
+            f"{extra_note}"
         )
         buttons = KM(
             [
@@ -383,8 +401,12 @@ async def cb_batch_manager(client, query):
                     KB("♻️ Full Re-Upload", callback_data=f"batch_action:reupload:{cid}"),
                 ],
                 [
-                    KB("🎨 Change Caption Style", callback_data=f"batch_action:caption:{cid}"),
+                    KB("🎞 Resolution", callback_data=f"batch_action:resolution:{cid}"),
+                    KB("🎨 Caption Style", callback_data=f"batch_action:caption:{cid}"),
+                ],
+                [
                     KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
+                    KB("🗑️ Delete Batch", callback_data=f"batch_action:delete:{cid}"),
                 ],
                 [KB("🔙 Back to Batches", callback_data="show_batch_list")],
             ]
@@ -392,16 +414,87 @@ async def cb_batch_manager(client, query):
         await query.message.edit_text(text, reply_markup=buttons)
         return
 
+    if data.startswith("confirm_del:"):
+        cid = data.split(":", 1)[1]
+        query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
+        b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+        if not _can_view_batch(uid, b):
+            await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=_back_close_keyboard())
+            return
+
+        if db_instance.is_admin(uid):
+            res = await delete_batch_data(cid)
+            await query.message.edit_text(
+                f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
+                f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
+                f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>",
+                reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list")], [KB("🏠 Home", callback_data="home")]]),
+            )
+        else:
+            request_stop_batch(cid)
+            await db_instance.soft_delete_batch_for_user(uid, cid)
+            await query.message.edit_text(
+                f"🗑️ <b>Saved Batch Deleted!</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"<i>Yeh batch ab aapke saved batches, reupload aur list se hata diya gaya hai.</i>",
+                reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list")], [KB("🏠 Home", callback_data="home")]]),
+            )
+        return
+
     if data.startswith("batch_action:"):
         _, action, cid = data.split(":", 2)
         query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
         b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+        if not _can_view_batch(uid, b):
+            await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=_back_close_keyboard())
+            return
 
         if action == "caption":
             await query.message.edit_text(
                 msg.CAPTION_STYLE_PREVIEW,
                 reply_markup=get_caption_selector_keyboard(cid),
                 disable_web_page_preview=True,
+            )
+            return
+
+        if action == "resolution":
+            cur_res = str(b.get("resolution") or "best")
+            cur_label = "Best (Auto)" if cur_res == "best" else f"{cur_res}p"
+            await query.message.edit_text(
+                f"<b>🎞 Change Video Resolution</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📌 <b>Current:</b> <code>{cur_label}</code>\n\n"
+                f"<i>Select a resolution below (applies to upcoming videos immediately):</i>",
+                reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
+            )
+            return
+
+        if action == "delete":
+            cname = html.escape(str(b.get("select", "Unknown")))
+            if db_instance.is_admin(uid):
+                warn_txt = (
+                    f"⚠️ <b>Permanent Delete Confirmation (Admin)</b>\n\n"
+                    f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                    f"📚 <b>Name:</b> {cname}\n\n"
+                    f"<i>Isse yeh batch sab jagah se (Admin, User, Upload History & Topic Cache) permanently delete ho jayega!</i>"
+                )
+            else:
+                warn_txt = (
+                    f"⚠️ <b>Delete Batch Confirmation</b>\n\n"
+                    f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                    f"📚 <b>Name:</b> {cname}\n\n"
+                    f"<i>Kya aap is batch ko apne saved batches se delete karna chahte hain?</i>"
+                )
+            await query.message.edit_text(
+                warn_txt,
+                reply_markup=KM(
+                    [
+                        [KB("🗑️ Yes, Delete Batch", callback_data=f"confirm_del:{cid}")],
+                        [KB("🔙 Cancel", callback_data=f"manage_batch:{cid}")],
+                    ]
+                ),
             )
             return
 
@@ -414,9 +507,6 @@ async def cb_batch_manager(client, query):
             return
 
         if action in ("resume", "reupload"):
-            if not b:
-                await query.message.edit_text("❌ <b>Batch not found.</b>")
-                return
             if cid in ACTIVE_BATCHES:
                 await query.message.edit_text(f"⚠️ <b>Batch <code>{cid}</code> is already running!</b>")
                 return
@@ -443,8 +533,30 @@ async def cb_batch_manager(client, query):
 
 
 # ==========================================
-# 4. CAPTION STYLE SELECTOR (TYPE 1, 2, 3)
+# 4. RESOLUTION & CAPTION STYLE SELECTORS
 # ==========================================
+@Client.on_callback_query(filters.regex(r"^set_res:"), group=-1)
+async def cb_set_resolution(client, query):
+    if not await _check_cb_auth(query):
+        return
+
+    _, res_val, cid = query.data.split(":", 2)
+    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
+    b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _can_view_batch(query.from_user.id, b):
+        await query.answer("❌ Batch not found.", show_alert=True)
+        return
+
+    await db_instance.update_batch_resolution(cid, res_val)
+    res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
+    await query.answer(f"✅ Resolution set to {res_label}!", show_alert=False)
+    await query.message.edit_text(
+        f"✅ <b>Video Resolution Updated!</b>\n\n"
+        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"🎞 <b>Selected Resolution:</b> <code>{res_label}</code>\n\n"
+        f"<i>All upcoming videos in this batch will use this resolution.</i>",
+        reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
+    )
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)
 async def cb_caption_style(client, query):
     if not await _check_cb_auth(query):
