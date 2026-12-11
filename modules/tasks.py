@@ -547,7 +547,7 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
     token = url_data.get("token", "")
     userid = str(url_data.get("userid", ""))
 
-    headers = {
+    app_headers = {
         "User-Agent": "okhttp/4.9.1",
         "Accept": "application/pdf,application/octet-stream,*/*",
         "Accept-Encoding": "identity",
@@ -556,12 +556,22 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
         "source": "website",
     }
     if token:
-        headers["Authorization"] = token
+        app_headers["Authorization"] = token
     if userid:
-        headers["User-ID"] = userid
+        app_headers["User-ID"] = userid
     if api_base:
-        headers["Referer"] = f"{api_base.rstrip('/')}/"
-        headers["Origin"] = api_base.rstrip("/")
+        app_headers["Referer"] = f"{api_base.rstrip('/')}/"
+        app_headers["Origin"] = api_base.rstrip("/")
+
+    browser_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/pdf,application/octet-stream,*/*",
+        "Accept-Encoding": "identity",
+        "Referer": "https://web.classx.co.in/",
+    }
 
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
@@ -570,50 +580,56 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
     timeout = aiohttp.ClientTimeout(total=120, connect=20)
     connector = aiohttp.TCPConnector(ssl=ssl_ctx)
 
+    last_err = "Unknown PDF error"
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            async with session.get(url, headers=headers, allow_redirects=True) as resp:
-                if resp.status == 429:
-                    raise RateLimitError("HTTP 429 Too Many Requests from PDF server")
-                if resp.status != 200:
-                    return False, f"HTTP {resp.status} from PDF server"
+            for headers in (app_headers, browser_headers):
+                async with session.get(url, headers=headers, allow_redirects=True) as resp:
+                    if resp.status == 429:
+                        raise RateLimitError("HTTP 429 Too Many Requests from PDF server")
+                    if resp.status != 200:
+                        last_err = f"HTTP {resp.status} from PDF server"
+                        continue
 
-                content_type = resp.headers.get("Content-Type", "").lower()
-                if "text/html" in content_type:
-                    body_snippet = (await resp.text(errors="ignore"))[:100].strip()
-                    return False, f"Server returned HTML instead of PDF ({body_snippet})"
+                    content_type = resp.headers.get("Content-Type", "").lower()
+                    if "text/html" in content_type:
+                        body_snippet = (await resp.text(errors="ignore"))[:100].strip()
+                        last_err = f"Server returned HTML instead of PDF ({body_snippet})"
+                        continue
 
-                total_bytes = int(resp.headers.get("Content-Length", 0))
-                bytes_written = 0
-                last_update = time.time()
-                start_dl = last_update
+                    total_bytes = int(resp.headers.get("Content-Length", 0))
+                    bytes_written = 0
+                    last_update = time.time()
+                    start_dl = last_update
 
-                with open(pdf_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(1048576):  # 1MB chunks
-                        if chunk:
-                            f.write(chunk)
-                            bytes_written += len(chunk)
-                            now = time.time()
-                            if progress_cb and (now - last_update >= 6.0):
-                                last_update = now
-                                speed = bytes_written / max(now - start_dl, 1.0)
-                                if total_bytes > 0:
-                                    pct = bytes_written / total_bytes * 100
-                                    bar = _make_file_bar(pct)
-                                    eta_s = max(0, int((total_bytes - bytes_written) / max(speed, 1.0)))
-                                    await progress_cb(
-                                        f"⬇️ <b>Downloading PDF:</b> [{bar}] <b>{pct:.1f}%</b>\n"
-                                        f"📦 <code>{helper._format_bytes(bytes_written)} / {helper._format_bytes(total_bytes)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
-                                    )
-                                else:
-                                    await progress_cb(
-                                        f"⬇️ <b>Downloading PDF:</b> <code>{helper._format_bytes(bytes_written)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code>"
-                                    )
+                    with open(pdf_path, "wb") as f:
+                        async for chunk in resp.content.iter_chunked(1048576):  # 1MB chunks
+                            if chunk:
+                                f.write(chunk)
+                                bytes_written += len(chunk)
+                                now = time.time()
+                                if progress_cb and (now - last_update >= 6.0):
+                                    last_update = now
+                                    speed = bytes_written / max(now - start_dl, 1.0)
+                                    if total_bytes > 0:
+                                        pct = bytes_written / total_bytes * 100
+                                        bar = _make_file_bar(pct)
+                                        eta_s = max(0, int((total_bytes - bytes_written) / max(speed, 1.0)))
+                                        await progress_cb(
+                                            f"⬇️ <b>Downloading PDF:</b> [{bar}] <b>{pct:.1f}%</b>\n"
+                                            f"📦 <code>{helper._format_bytes(bytes_written)} / {helper._format_bytes(total_bytes)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
+                                        )
+                                    else:
+                                        await progress_cb(
+                                            f"⬇️ <b>Downloading PDF:</b> <code>{helper._format_bytes(bytes_written)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code>"
+                                        )
 
-                if bytes_written == 0:
-                    return False, "Downloaded 0 bytes (empty file)"
+                    if bytes_written == 0:
+                        last_err = "Downloaded 0 bytes (empty file)"
+                        continue
 
-                return True, ""
+                    return True, ""
+            return False, last_err
     except RateLimitError:
         raise
     except asyncio.TimeoutError:

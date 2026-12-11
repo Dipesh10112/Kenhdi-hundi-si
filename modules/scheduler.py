@@ -65,6 +65,16 @@ async def schedule_batch_update(bot, course_id, api_url, time_str, token, length
             LOGGER.info(f"Scheduled batch {course_id} ({course_name}) - Next run in {sleep_seconds:.0f}s at {next_run}")
             await asyncio.sleep(sleep_seconds)
 
+            # Re-verify batch still exists and was not deleted/soft-deleted while sleeping
+            fresh_batch = await db_instance.get_batch(course_id)
+            if (
+                not fresh_batch
+                or fresh_batch.get("user_deleted")
+                or fresh_batch.get("status") in ("deleted_by_user", "deleted")
+            ):
+                LOGGER.info(f"Scheduler stopping for deleted/inactive batch {course_id} ({course_name})")
+                break
+
             # Collect and process data
             LOGGER.info(f"Starting daily update for batch {course_id} ({course_name})")
             all_data = await collect_data(course_id, api_url, token)

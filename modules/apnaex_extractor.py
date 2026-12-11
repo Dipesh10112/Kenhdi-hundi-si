@@ -573,6 +573,24 @@ PDF_FIELD_KEYS = (
     "ebook_link",
     "doc_link",
     "material_url",
+    "study_material_link",
+    "attach_link",
+    "pdf_summary_link",
+    "pdf2_summary_link",
+    "lecture_summary_url",
+)
+
+PDF_MATERIAL_TYPES = (
+    "PDF",
+    "NOTES",
+    "DOCUMENT",
+    "EBOOK",
+    "STUDY_MATERIAL",
+    "HANDOUT",
+    "SHEET",
+    "WORKSHEET",
+    "BOOK",
+    "DOC",
 )
 
 
@@ -860,7 +878,7 @@ def _interleave_chapter_items(items: list) -> list:
             isinstance(it.get(k), str) and it.get(k).strip().lower() not in ("", "0", "none", "null", "false", "undefined")
             for k in PDF_FIELD_KEYS
         )
-        is_explicit_pdf = (mtype in ("PDF", "NOTES", "DOCUMENT", "EBOOK") and not has_vid) or (
+        is_explicit_pdf = (mtype in PDF_MATERIAL_TYPES and not has_vid) or (
             not has_vid
             and has_any_pdf
             and not it.get("video_id")
@@ -997,7 +1015,11 @@ async def _enqueue_content_items(
 
         valid_pdfs: list[tuple[str, str]] = []
         seen_pdf_urls = set()
-        for pdf_field in PDF_FIELD_KEYS:
+        pdf_scan_keys = list(PDF_FIELD_KEYS)
+        if material_type in PDF_MATERIAL_TYPES:
+            pdf_scan_keys.extend(("download_link", "download_link2", "download_url", "url", "link", "path"))
+
+        for pdf_field in pdf_scan_keys:
             raw_pdf = item.get(pdf_field, "")
             if not raw_pdf or not isinstance(raw_pdf, str):
                 continue
@@ -1005,7 +1027,7 @@ async def _enqueue_content_items(
             if raw_pdf.lower() in ("0", "none", "null", "false", "undefined", ""):
                 continue
 
-            pdf_url = raw_pdf if raw_pdf.startswith("http") else decrypt(raw_pdf)
+            pdf_url = _try_decrypt_url(raw_pdf)
             if not pdf_url or not pdf_url.startswith("http"):
                 continue
 
@@ -1030,7 +1052,7 @@ async def _enqueue_content_items(
 
         # --- 1. VIDEO HANDLING (Always queued BEFORE PDFs) ---
         has_inline_video = bool(extract_best_video_url(item))
-        is_explicit_pdf_only = material_type in ("PDF", "NOTES", "DOCUMENT", "EBOOK") and not has_inline_video
+        is_explicit_pdf_only = material_type in PDF_MATERIAL_TYPES and not has_inline_video
         is_explicit_quiz_only = (
             material_type in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
             and not has_inline_video
