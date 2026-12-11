@@ -213,14 +213,24 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
 
     # Rewrite dead ClassX Google-Edge-Cache legacy hosts to live Akamai mcdn mirrors (without edge-cache-token)
     netloc_lower = parsed.netloc.lower()
+    _VIDEO_MIRRORS = (
+        "https://appx-transcoded-videos-mcdn.akamai.net.in",
+        "https://transcoded-videos-v2.classx.co.in",
+        "https://transcoded-videos-v3.classx.co.in",
+        "https://transcoded-videos-v1.classx.co.in",
+    )
     mirror_hosts = []
-    if "transcoded-videos-legacy.classx.co.in" in netloc_lower or "transcoded-videos.classx.co.in" in netloc_lower:
-        mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
-    elif "transcoded-recordings.classx.co.in" in netloc_lower:
-        mirror_hosts.append("https://appx-recordings-mcdn.akamai.net.in")
-        mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
-    elif "appx-recordings-mcdn.akamai.net.in" in netloc_lower:
-        mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
+    if (
+        "transcoded-videos" in netloc_lower
+        or "appx-transcoded-videos-mcdn.akamai.net.in" in netloc_lower
+    ):
+        for mh in _VIDEO_MIRRORS:
+            if mh != base_host:
+                mirror_hosts.append(mh)
+    elif "transcoded-recordings.classx.co.in" in netloc_lower or "appx-recordings-mcdn.akamai.net.in" in netloc_lower:
+        for mh in ("https://appx-recordings-mcdn.akamai.net.in",) + _VIDEO_MIRRORS:
+            if mh != base_host:
+                mirror_hosts.append(mh)
 
     mirror_queries = [""] if (not query or "edge-cache-token" in query.lower()) else [query, ""]
     if mirror_hosts:
@@ -231,8 +241,9 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
                     urls.append(f"{mh}{path[:-5]}{mq}")
                 if m_dec_m3u8:
                     urls.append(f"{mh}{m_dec_m3u8.group(1)}.m3u8{mq}")
-            if "/videos/" in path:
-                parent_vdir = path.rsplit("/", 1)[0]
+        if "/videos/" in path:
+            parent_vdir = path.rsplit("/", 1)[0]
+            for mh in mirror_hosts:
                 for mq in mirror_queries:
                     for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
                         urls.append(f"{mh}{parent_vdir}/{fname}{mq}")
@@ -289,7 +300,7 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
         if u not in seen:
             seen.add(u)
             unique_urls.append(u)
-    return unique_urls[:64]
+    return unique_urls[:32]
 
 
 async def _verify_working_candidate_urls(
@@ -300,7 +311,7 @@ async def _verify_working_candidate_urls(
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
 
-    timeout = aiohttp.ClientTimeout(total=6, connect=4)
+    timeout = aiohttp.ClientTimeout(total=4, connect=3)
     connector = aiohttp.TCPConnector(ssl=ssl_ctx)
 
     valid_hits = []

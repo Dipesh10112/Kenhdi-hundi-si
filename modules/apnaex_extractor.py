@@ -458,25 +458,8 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
 
     ordered = []
     seen = set()
-    # Prefer live Akamai/CloudFront mirrors ahead of legacy & transcoded-recordings Edge-Cache hosts
-    def _non_drm_rank(u: str) -> int:
-        lu = u.lower()
-        if "transcoded-videos-legacy" in lu:
-            return 2
-        if "transcoded-recordings.classx.co.in" in lu:
-            return 1
-        return 0
-
-    def _drm_rank(u: str) -> int:
-        lu = u.lower()
-        if "akamai.net.in" in lu or "cloudfront.net" in lu:
-            return 0
-        if "transcoded-recordings.classx.co.in" in lu:
-            return 2
-        return 1
-
-    prioritized_non_drm = sorted(matched_non_drm + active_non_drm, key=_non_drm_rank)
-    prioritized_drm = sorted(matched_drm + active_drm, key=_drm_rank)
+    prioritized_non_drm = sorted(matched_non_drm + active_non_drm, key=_cdn_host_rank)
+    prioritized_drm = sorted(matched_drm + active_drm, key=_cdn_host_rank)
     # Keep top candidates from EACH category so multiple qualities never push out file_link/legacy fallbacks
     candidate_pool = (
         prioritized_non_drm[:12]
@@ -489,6 +472,25 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
             ordered.append(u)
 
     return "||".join(ordered) if ordered else ""
+
+
+def _cdn_host_rank(u: str) -> int:
+    """Rank live Akamai/CloudFront/v2/v3 mirrors ahead of v1, transcoded Edge-Cache, and legacy hosts."""
+    lu = u.lower()
+    if (
+        "akamai.net.in" in lu
+        or "cloudfront.net" in lu
+        or "transcoded-videos-v2.classx.co.in" in lu
+        or "transcoded-videos-v3.classx.co.in" in lu
+    ):
+        return 0
+    if "transcoded-videos-v1.classx.co.in" in lu:
+        return 1
+    if "transcoded-videos-legacy" in lu:
+        return 3
+    if "transcoded-recordings.classx.co.in" in lu or "transcoded-videos.classx.co.in" in lu:
+        return 2
+    return 1
 
 
 def _has_active_non_drm(urls: list[str]) -> bool:
@@ -550,9 +552,6 @@ async def resolve_single_video_url(
         return res_str
 
     if video_id:
-        headers_noauth = {
-            k: v for k, v in headers.items() if k.lower() not in ("authorization", "user-id")
-        }
         item_ytflag = 1 if (isinstance(item_data, dict) and str(item_data.get("ytFlag", "0")).strip() == "1") else 0
         alt_ytflag = 0 if item_ytflag == 1 else 1
         endpoints = [
@@ -560,21 +559,18 @@ async def resolve_single_video_url(
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course=0",
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course=1",
             f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course=0",
-            f"{api_base}/get/getVideoDetails?course_id={batch_id}&video_id={video_id}",
         ]
         headers_android = {**headers, "source": "android"}
+        working_ep = ""
         for vid_api in endpoints:
             vid_res = await fetch(session, vid_api, headers)
-            if not isinstance(vid_res, dict) or not vid_res.get("data"):
-                vid_res = await fetch(session, vid_api, headers_noauth)
-            if not isinstance(vid_res, dict) or not vid_res.get("data"):
-                vid_res = await fetch(session, vid_api, headers_android)
             if not isinstance(vid_res, dict):
                 continue
             vid_data = vid_res.get("data", {})
             if isinstance(vid_data, list) and vid_data:
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
+                working_ep = vid_api
                 diag_fields = {
                     k: str(vid_data.get(k))[:80]
                     for k in (
@@ -614,12 +610,12 @@ async def resolve_single_video_url(
                     if c_hdr:
                         extra_meta["cookie"] = c_hdr
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
-                if _has_active_non_drm(collected_urls):
+                if collected_urls:
                     break
 
-        # If still only /drm/ links, also try Android source on primary endpoint in case it returns non-DRM MP4/HLS
-        if not _has_active_non_drm(collected_urls):
-            android_res = await fetch(session, endpoints[0], headers_android)
+        # If only /drm/ links were returned, check Android source once on the working endpoint for non-DRM links
+        if working_ep and not _has_active_non_drm(collected_urls):
+            android_res = await fetch(session, working_ep, headers_android)
             if isinstance(android_res, dict) and android_res.get("data"):
                 ad = android_res.get("data")
                 if isinstance(ad, list) and ad:
@@ -635,8 +631,6 @@ async def resolve_single_video_url(
             ]
             for drm_api in drm_endpoints:
                 drm_res = await fetch(session, drm_api, headers)
-                if not isinstance(drm_res, dict) or not drm_res.get("data"):
-                    drm_res = await fetch(session, drm_api, headers_noauth)
                 if not isinstance(drm_res, dict):
                     continue
                 drm_data = drm_res.get("data")
@@ -659,18 +653,14 @@ async def resolve_single_video_url(
                 u for u in collected_urls
                 if "/uploadvideo" not in u.lower() and "/drm/" not in u.lower() and "drm-hls" not in u.lower()
             ],
-            key=lambda u: 1 if "transcoded-videos-legacy" in u.lower() else 0,
+            key=_cdn_host_rank,
         )
         drm = sorted(
             [
                 u for u in collected_urls
                 if "/drm/" in u.lower() or "drm-hls" in u.lower()
             ],
-            key=lambda u: (
-                0
-                if ("akamai.net.in" in u.lower() or "cloudfront.net" in u.lower())
-                else (2 if "transcoded-recordings.classx.co.in" in u.lower() else 1)
-            ),
+            key=_cdn_host_rank,
         )
         legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
         final_list = (non_drm[:12] + drm[:12] + legacy[:4])
@@ -3351,20 +3341,43 @@ async def _enqueue_content_items(
 
 
 async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict, parent_id: str) -> list[dict]:
-    """Fetch folder items trying folder_contentsv3 first, then folder_contentsv2 (with parent_id=0 fallback)."""
+    """Fetch folder items trying ClassX v3, v2, and v1 endpoints (with parent_id=0 fallback)."""
     pid_candidates = [str(parent_id)]
     if str(parent_id) == "-1":
         pid_candidates.append("0")
 
     for pid in pid_candidates:
-        for ep in (
+        endpoints = [
             f"{api_base}/get/folder_contentsv3?course_id={batch_id}&parent_id={pid}&start=-1",
             f"{api_base}/get/folder_contentsv2?course_id={batch_id}&parent_id={pid}&start=-1",
-        ):
+            f"{api_base}/get/folder_contentsv2?course_id={batch_id}&start={pid}",
+            f"{api_base}/get/folder_contents?course_id={batch_id}&parent_id={pid}&start=-1",
+        ]
+        for ep in endpoints:
             res = await fetch(session, ep, headers)
             entries = res.get("data", []) if isinstance(res, dict) else []
             if isinstance(entries, list) and entries:
                 return entries
+    return []
+
+
+async def _fetch_topic_concept_classes(
+    session,
+    api_base: str,
+    batch_id,
+    subject_id,
+    topic_id,
+    concept_id,
+    headers: dict,
+) -> list[dict]:
+    """Fetch topic/concept classes trying ClassX v3 -> v2 -> v1 endpoints."""
+    qs = f"courseid={batch_id}&subjectid={subject_id}&topicid={topic_id}&conceptid={concept_id}&start=-1"
+    for suffix in ("apiv3", "apiv2", "api"):
+        url = f"{api_base}/get/livecourseclassbycoursesubtopconcept{suffix}?{qs}"
+        res = await fetch(session, url, headers)
+        items = res.get("data", []) if isinstance(res, dict) else []
+        if isinstance(items, list) and items:
+            return items
     return []
 
 
@@ -3735,12 +3748,9 @@ async def stream_batch_apnaex_logic(
                             parts = [p for p in (topic_name, sub_name) if p and p.lower() != sn.lower()]
                             clean_chapter_trail = " ▸ ".join(parts) if parts else sn
 
-                            url = (
-                                f"{api_base}/get/livecourseclassbycoursesubtopconceptapiv3"
-                                f"?courseid={batch_id}&subjectid={si}&topicid={topic_id}&conceptid={concept_id}&start=-1"
+                            items = await _fetch_topic_concept_classes(
+                                session, api_base, batch_id, si, topic_id, concept_id, headers
                             )
-                            res = await fetch(session, url, headers)
-                            items = res.get("data", []) if isinstance(res, dict) else []
                             for it in items:
                                 if isinstance(it, dict):
                                     it["_custom_trail"] = clean_chapter_trail
@@ -3763,12 +3773,9 @@ async def stream_batch_apnaex_logic(
                             if topic_name and topic_name.lower() != sn.lower()
                             else sn
                         )
-                        url = (
-                            f"{api_base}/get/livecourseclassbycoursesubtopconceptapiv3"
-                            f"?courseid={batch_id}&subjectid={si}&topicid={topic_id}&conceptid=&start=-1"
+                        items = await _fetch_topic_concept_classes(
+                            session, api_base, batch_id, si, topic_id, "", headers
                         )
-                        res = await fetch(session, url, headers)
-                        items = res.get("data", []) if isinstance(res, dict) else []
                         if items:
                             await _enqueue_content_items(
                                 session, api_base, batch_id, headers, items,
