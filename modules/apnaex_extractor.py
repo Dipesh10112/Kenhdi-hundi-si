@@ -760,10 +760,10 @@ def _extract_quiz_refs(item: dict) -> list[tuple[str, str]]:
         "quiz_master_id",
     )
     test_keys = (
+        "test_title_id",
         "test_id",
         "testId",
         "test_series_id",
-        "test_title_id",
         "testSeriesId",
         "test_series_detail_id",
     )
@@ -892,7 +892,11 @@ async def fetch_quiz_questions(
         if k.lower() not in ("authorization", "user-id")
     }
 
+    uid = str((headers or {}).get("User-ID") or (headers or {}).get("User-Id") or "").strip()
     quiz_endpoints = [
+        (f"{api_base}/get/quizquestion?start=-1&quizid={quiz_id}", False),
+        (f"{api_base}/get/quizquestion?start=0&quizid={quiz_id}", False),
+        (f"{api_base}/get/quiztitlebyid?quiz_title_id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/quiz_title_by_id?id={quiz_id}", False),
         (f"{api_base}/get/quiz_title_by_id?quiz_id={quiz_id}", False),
         (f"{api_base}/get/get_quiz_title_by_id?id={quiz_id}", False),
@@ -3629,88 +3633,116 @@ async def _scan_course_level_quizzes(
     if stop_check and stop_check():
         return
     selected_norm = {str(x).strip().casefold() for x in (selected_subjects or []) if str(x).strip()}
-    test_list_endpoints = [
-        f"{api_base}/get/get_live_test?course_id={batch_id}&start=-1",
-        f"{api_base}/get/get_live_test?courseid={batch_id}&start=-1",
-        f"{api_base}/get/livecoursetest?courseid={batch_id}&start=-1",
-        f"{api_base}/get/test_title_list?course_id={batch_id}&start=-1",
-        f"{api_base}/get/get_all_test_by_course?course_id={batch_id}&start=-1",
+    uid_q = str(userid or (headers or {}).get("User-ID") or (headers or {}).get("User-Id") or "").strip()
+    endpoint_groups = [
+        (
+            "quiz",
+            [
+                f"{api_base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid_q}&folder_wise_course=1",
+                f"{api_base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid_q}&folder_wise_course=0",
+            ],
+        ),
+        (
+            "test",
+            [
+                f"{api_base}/get/get_live_test?course_id={batch_id}&start=-1",
+                f"{api_base}/get/get_live_test?courseid={batch_id}&start=-1",
+                f"{api_base}/get/livecoursetest?courseid={batch_id}&start=-1",
+                f"{api_base}/get/test_title_list?course_id={batch_id}&start=-1",
+                f"{api_base}/get/get_all_test_by_course?course_id={batch_id}&start=-1",
+            ],
+        ),
     ]
     seen_qids = stats.setdefault("_seen_quiz_ids", set())
-    for ep in test_list_endpoints:
-        if stop_check and stop_check():
-            return
-        res = await fetch(session, ep, headers)
-        data = res.get("data", []) if isinstance(res, dict) else []
-        if not isinstance(data, list) or not data:
-            continue
-        for t in _sort_bottom_to_top(data):
+    for default_kind, group_eps in endpoint_groups:
+        for ep in group_eps:
             if stop_check and stop_check():
-                stats["stopped"] = True
                 return
-            if not isinstance(t, dict):
+            res = await fetch(session, ep, headers)
+            data = res.get("data", []) if isinstance(res, dict) else []
+            if not isinstance(data, list) or not data:
                 continue
+            for t in _sort_bottom_to_top(data):
+                if stop_check and stop_check():
+                    stats["stopped"] = True
+                    return
+                if not isinstance(t, dict):
+                    continue
 
-            t_cid = str(t.get("course_id") or t.get("courseid") or t.get("batch_id") or "").strip()
-            if t_cid and t_cid not in ("0", "-1", "none", "null") and str(batch_id) and t_cid != str(batch_id).strip():
-                continue
+                t_cid = str(t.get("course_id") or t.get("courseid") or t.get("batch_id") or "").strip()
+                if t_cid and t_cid not in ("0", "-1", "none", "null") and str(batch_id) and t_cid != str(batch_id).strip():
+                    continue
 
-            raw_title = t.get("Title") or t.get("title") or t.get("test_title") or t.get("name") or ""
-            title = " ".join(str(raw_title).split())
-            t_subj = " ".join(str(t.get("subject_name") or t.get("subject") or t.get("subjectName") or "").split())
-            t_topic = " ".join(str(t.get("topic_name") or t.get("chapter_name") or "").split())
+                raw_title = (
+                    t.get("Title")
+                    or t.get("title")
+                    or t.get("quiz_title")
+                    or t.get("test_title")
+                    or t.get("name")
+                    or ""
+                )
+                title = " ".join(str(raw_title).split())
+                t_subj = " ".join(str(t.get("subject_name") or t.get("subject") or t.get("subjectName") or "").split())
+                t_topic = " ".join(str(t.get("topic_name") or t.get("chapter_name") or "").split())
 
-            if selected_norm:
-                if t_subj:
-                    if t_subj.casefold() not in selected_norm:
-                        continue
+                if selected_norm:
+                    if t_subj:
+                        if t_subj.casefold() not in selected_norm:
+                            continue
+                    else:
+                        title_cf = title.casefold()
+                        if not any(s in title_cf for s in selected_norm):
+                            continue
+
+                if default_kind == "quiz":
+                    qid = _is_valid_quiz_ref_val(
+                        t.get("quiz_title_id") or t.get("quiz_id") or t.get("quizId") or t.get("id")
+                    )
+                    qkind = "quiz"
                 else:
-                    title_cf = title.casefold()
-                    if not any(s in title_cf for s in selected_norm):
-                        continue
-
-            qid, qkind = _extract_quiz_ref(t)
-            if not qid:
-                qid = str(t.get("id") or t.get("test_id") or t.get("testid") or "").strip()
-                qkind = "test"
-            if not qid or qid in ("0", "-1") or qid.startswith("-") or f"{qkind}:{qid}" in seen_qids:
-                continue
-            questions = await fetch_quiz_questions(
-                session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
-            )
-            if not questions:
-                continue
-            seen_qids.add(f"{qkind}:{qid}")
-            if not title:
-                title = f"Quiz {qid}"
-            quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
-            subj_label = t_subj or "Quizzes & Tests"
-            chap_label = t_topic or ("Tests & Quizzes" if not t_subj else t_subj)
-            dur_raw = t.get("time") or t.get("duration") or t.get("total_time")
-            dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
-            html_content = build_quiz_html_content(
-                quiz_label, subj_label, chap_label, questions, duration_minutes=dur_mins, quiz_id=qid
-            )
-            v_kind_path = "quiz" if qkind == "quiz" else "test"
-            virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{qid}"
-            stats["scanned"] += 1
-            await queue.put({
-                "url": virtual_quiz_url,
-                "name": quiz_label,
-                "type": "quiz_html",
-                "html_content": html_content,
-                "quiz_id": qid,
-                "question_count": len(questions),
-                "chapterName": chap_label,
-                "topicName": chap_label,
-                "subjectName": subj_label,
-                "timestamp": t.get("strtotime") or t.get("date_and_time") or "",
-                "api_base": api_base,
-                "batch_id": batch_id,
-                "token": token,
-                "userid": userid,
-            })
-        break
+                    qid, qkind = _extract_quiz_ref(t)
+                    direct_id = _is_valid_quiz_ref_val(t.get("id") or t.get("test_id") or t.get("testid"))
+                    if direct_id and (not qid or qkind != "test" or _is_valid_quiz_ref_val(t.get("test_series_id")) == qid):
+                        qid = direct_id
+                        qkind = "test"
+                if not qid or f"{qkind}:{qid}" in seen_qids:
+                    continue
+                questions = await fetch_quiz_questions(
+                    session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
+                )
+                if not questions:
+                    continue
+                seen_qids.add(f"{qkind}:{qid}")
+                if not title:
+                    title = f"Quiz {qid}"
+                quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
+                subj_label = t_subj or "Quizzes & Tests"
+                chap_label = t_topic or ("Tests & Quizzes" if not t_subj else t_subj)
+                dur_raw = t.get("time") or t.get("duration") or t.get("total_time")
+                dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
+                html_content = build_quiz_html_content(
+                    quiz_label, subj_label, chap_label, questions, duration_minutes=dur_mins, quiz_id=qid
+                )
+                v_kind_path = "quiz" if qkind == "quiz" else "test"
+                virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{qid}"
+                stats["scanned"] += 1
+                await queue.put({
+                    "url": virtual_quiz_url,
+                    "name": quiz_label,
+                    "type": "quiz_html",
+                    "html_content": html_content,
+                    "quiz_id": qid,
+                    "question_count": len(questions),
+                    "chapterName": chap_label,
+                    "topicName": chap_label,
+                    "subjectName": subj_label,
+                    "timestamp": t.get("strtotime") or t.get("date_and_time") or "",
+                    "api_base": api_base,
+                    "batch_id": batch_id,
+                    "token": token,
+                    "userid": userid,
+                })
+            break
 
 
 async def stream_batch_apnaex_logic(
