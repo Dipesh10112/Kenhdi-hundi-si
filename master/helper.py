@@ -193,16 +193,23 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
     query = f"?{parsed.query}" if parsed.query else ""
     base_host = f"{parsed.scheme}://{parsed.netloc}"
     qualities = _ordered_quality_list(resolution)
-    clean_queries = [query] if query else [""]
-    if "edge-cache-token" in query.lower():
-        clean_queries.append("")
+    clean_queries = [query, ""] if query else [""]
 
-    # Fix ClassX duplicate '.m3u8.m3u8' suffix first (keeping exact signed query)
+    # Fix ClassX duplicate '.m3u8.m3u8' suffix first (keeping exact signed query & queryless fallback)
+    cleaned_fname = ""
+    short_master_fname = ""
     if path.lower().endswith(".m3u8.m3u8"):
-        urls.append(f"{base_host}{path[:-5]}{query}")
+        for q_str in clean_queries:
+            urls.append(f"{base_host}{path[:-5]}{q_str}")
+        cleaned_fname = path[:-5].rsplit("/", 1)[-1]
+    elif path.lower().endswith(".m3u8"):
+        cleaned_fname = path.rsplit("/", 1)[-1]
+
     m_dec_m3u8 = re.match(r"^(.*/master-\d+)\.\d+\.m3u8(?:\.m3u8)?$", path, re.I)
     if m_dec_m3u8:
-        urls.append(f"{base_host}{m_dec_m3u8.group(1)}.m3u8{query}")
+        for q_str in clean_queries:
+            urls.append(f"{base_host}{m_dec_m3u8.group(1)}.m3u8{q_str}")
+        short_master_fname = m_dec_m3u8.group(1).rsplit("/", 1)[-1] + ".m3u8"
 
     # Rewrite dead ClassX Google-Edge-Cache legacy hosts to live Akamai mcdn mirrors (without edge-cache-token)
     netloc_lower = parsed.netloc.lower()
@@ -211,51 +218,62 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
         mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
     elif "transcoded-recordings.classx.co.in" in netloc_lower:
         mirror_hosts.append("https://appx-recordings-mcdn.akamai.net.in")
+        mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
+    elif "appx-recordings-mcdn.akamai.net.in" in netloc_lower:
+        mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
 
+    mirror_queries = [""] if (not query or "edge-cache-token" in query.lower()) else [query, ""]
     if mirror_hosts:
-        clean_mirror_query = "" if "edge-cache-token" in query.lower() else query
         for mh in mirror_hosts:
-            urls.append(f"{mh}{path}{clean_mirror_query}")
-            if path.lower().endswith(".m3u8.m3u8"):
-                urls.append(f"{mh}{path[:-5]}{clean_mirror_query}")
-            if m_dec_m3u8:
-                urls.append(f"{mh}{m_dec_m3u8.group(1)}.m3u8{clean_mirror_query}")
+            for mq in mirror_queries:
+                urls.append(f"{mh}{path}{mq}")
+                if path.lower().endswith(".m3u8.m3u8"):
+                    urls.append(f"{mh}{path[:-5]}{mq}")
+                if m_dec_m3u8:
+                    urls.append(f"{mh}{m_dec_m3u8.group(1)}.m3u8{mq}")
             if "/videos/" in path:
                 parent_vdir = path.rsplit("/", 1)[0]
-                for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
-                    urls.append(f"{mh}{parent_vdir}/{fname}{clean_mirror_query}")
+                for mq in mirror_queries:
+                    for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+                        urls.append(f"{mh}{parent_vdir}/{fname}{mq}")
 
     if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
         parent_dir = path.rsplit("/", 1)[0]
-        for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
-            urls.append(f"{base_host}{parent_dir}/{fname}{query}")
-
         non_drm_dir = parent_dir.replace("/drm-hls", "/hls").replace("/drm/", "/videos/")
-        for q_str in clean_queries:
-            for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
-                urls.append(f"{base_host}{non_drm_dir}/{fname}{q_str}")
+        drm_hls_dir = parent_dir.replace("/drm-hls", "/hls")
+        extra_fnames = tuple(
+            fn for fn in (cleaned_fname, short_master_fname, "master.m3u8", "index.m3u8", "playlist.m3u8") if fn
+        )
 
+        target_hosts = [(base_host, clean_queries)] + [(mh, mirror_queries) for mh in mirror_hosts]
         uuid_match = re.search(r"/drm/([0-9a-fA-F-]{36})", path)
-        if uuid_match:
-            uuid_id = uuid_match.group(1)
-            uuid_root = f"/drm/{uuid_id}"
-            vid_root = f"/videos/{uuid_id}"
-            for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
-                urls.append(f"{base_host}{uuid_root}/{fname}{query}")
-                for q_str in clean_queries:
-                    urls.append(f"{base_host}{vid_root}/{fname}{q_str}")
-            for q in qualities:
-                urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/master.m3u8{query}")
-                urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/index.m3u8{query}")
-                urls.append(f"{base_host}{uuid_root}/{q}/drm-hls/playlist.m3u8{query}")
-                urls.append(f"{base_host}{uuid_root}/{q}/hls/master.m3u8{query}")
-                urls.append(f"{base_host}{uuid_root}/{q}/hls/index.m3u8{query}")
-                urls.append(f"{base_host}{uuid_root}/{q}/index.m3u8{query}")
-                for q_str in clean_queries:
-                    urls.append(f"{base_host}{vid_root}/{q}/hls/master.m3u8{q_str}")
-                    urls.append(f"{base_host}{vid_root}/{q}/hls/index.m3u8{q_str}")
-                    urls.append(f"{base_host}{vid_root}/{q}/master.m3u8{q_str}")
-                    urls.append(f"{base_host}{vid_root}/{q}/index.m3u8{q_str}")
+
+        for thost, tqueries in target_hosts:
+            for q_str in tqueries:
+                for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+                    urls.append(f"{thost}{parent_dir}/{fname}{q_str}")
+                for fname in extra_fnames:
+                    urls.append(f"{thost}{non_drm_dir}/{fname}{q_str}")
+                    urls.append(f"{thost}{drm_hls_dir}/{fname}{q_str}")
+
+            if uuid_match:
+                uuid_id = uuid_match.group(1)
+                uuid_root = f"/drm/{uuid_id}"
+                vid_root = f"/videos/{uuid_id}"
+                for q_str in tqueries:
+                    for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+                        urls.append(f"{thost}{uuid_root}/{fname}{q_str}")
+                        urls.append(f"{thost}{vid_root}/{fname}{q_str}")
+                        urls.append(f"{thost}{uuid_root}/drm-hls/{fname}{q_str}")
+                        urls.append(f"{thost}{vid_root}/hls/{fname}{q_str}")
+                for q in qualities[:4]:
+                    for q_str in tqueries:
+                        for fname in extra_fnames:
+                            urls.append(f"{thost}{uuid_root}/{q}/drm-hls/{fname}{q_str}")
+                            urls.append(f"{thost}{vid_root}/{q}/hls/{fname}{q_str}")
+                        for fname in ("master.m3u8", "index.m3u8"):
+                            urls.append(f"{thost}{uuid_root}/{q}/hls/{fname}{q_str}")
+                            urls.append(f"{thost}{vid_root}/{q}/{fname}{q_str}")
 
     if "/master-" in path:
         if not path.lower().endswith(".m3u8"):
@@ -271,28 +289,31 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
         if u not in seen:
             seen.add(u)
             unique_urls.append(u)
-    return unique_urls
+    return unique_urls[:64]
 
 
 async def _verify_working_candidate_urls(
     candidate_urls: list[str], header_profiles: list[tuple[dict, str, str]]
 ) -> tuple[list[tuple[str, dict, str, str]], str]:
-    """Probe candidate URLs across header profiles; preserve primary URL status if all fail."""
+    """Probe candidate URLs across header profiles; preserve non-404/primary status cleanly."""
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
 
-    timeout = aiohttp.ClientTimeout(total=10, connect=5)
+    timeout = aiohttp.ClientTimeout(total=6, connect=4)
     connector = aiohttp.TCPConnector(ssl=ssl_ctx)
 
     valid_hits = []
     primary_status = ""
+    non_404_status = ""
     last_status = "No response"
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             for c_idx, cand in enumerate(candidate_urls):
                 is_direct_media = cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm", ".ts"))
-                for h_dict, h_str, ref in header_profiles:
+                profiles_to_try = header_profiles
+                tried_mobile_fallback = False
+                for p_idx, (h_dict, h_str, ref) in enumerate(profiles_to_try):
                     probe_headers = {**h_dict, "Range": "bytes=0-512"} if is_direct_media else dict(h_dict)
                     try:
                         async with session.get(cand, headers=probe_headers, allow_redirects=True) as resp:
@@ -304,18 +325,35 @@ async def _verify_working_candidate_urls(
                                 LOGGER.info(f"[URL Probe OK] HTTP {resp.status} -> {cand[:140]}")
                                 valid_hits.append((cand, h_dict, h_str, ref))
                                 return valid_hits, last_status
-                            if resp.status not in (401, 403):
-                                break
+                            if resp.status in (401, 403):
+                                non_404_status = last_status
+                                continue
+                            # For top 3 candidates, also test mobile okhttp profile once if web Referer returned 404
+                            if c_idx < 3 and not tried_mobile_fallback and len(profiles_to_try) > 1:
+                                tried_mobile_fallback = True
+                                m_dict, m_str, m_ref = profiles_to_try[-1]
+                                if m_dict is not h_dict:
+                                    m_probe = {**m_dict, "Range": "bytes=0-512"} if is_direct_media else dict(m_dict)
+                                    async with session.get(cand, headers=m_probe, allow_redirects=True) as m_resp:
+                                        m_ctype = m_resp.headers.get("Content-Type", "").lower()
+                                        if m_resp.status in (200, 206) and "text/html" not in m_ctype:
+                                            LOGGER.info(f"[URL Probe OK (Mobile)] HTTP {m_resp.status} -> {cand[:140]}")
+                                            valid_hits.append((cand, m_dict, m_str, m_ref))
+                                            return valid_hits, f"HTTP {m_resp.status}"
+                                        if m_resp.status in (401, 403):
+                                            non_404_status = f"HTTP {m_resp.status}"
+                            break
                     except Exception as e:
                         last_status = f"{type(e).__name__}"
                         if c_idx == 0 and not primary_status:
                             primary_status = last_status
+                        non_404_status = non_404_status or last_status
                         break
     except Exception as e:
         last_status = f"{type(e).__name__}: {e}"
         LOGGER.error(f"URL probe session error: {e}")
 
-    return valid_hits, (primary_status or last_status)
+    return valid_hits, (non_404_status or primary_status or last_status)
 
 
 async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float, progress_cb, stop_event: asyncio.Event):
