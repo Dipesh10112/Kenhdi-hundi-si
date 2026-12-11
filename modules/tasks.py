@@ -245,35 +245,46 @@ def _format_caption_date(raw_ts, converted_ts: str = "") -> str:
     return "N/A"
 
 
-async def _resolve_user_handle(bot, user_id) -> str:
-    """Resolve Telegram @username (or clickable link fallback) for Downloaded by line."""
+async def _resolve_user_handle(bot, user_id) -> tuple[str, str]:
+    """Resolve (display_handle, profile_url) for embedding inside GUTS UPLOADER link."""
     uid_str = str(user_id or "").strip()
     if uid_str and uid_str in USER_HANDLE_CACHE:
-        return USER_HANDLE_CACHE[uid_str]
+        cached = USER_HANDLE_CACHE[uid_str]
+        if isinstance(cached, tuple):
+            return cached
 
     handle = ""
+    profile_url = ""
     if uid_str and uid_str.lstrip("-").isdigit():
         try:
             user = await bot.get_users(int(uid_str))
             uname = getattr(user, "username", None)
             fname = getattr(user, "first_name", None)
             if uname:
-                handle = f"@{uname.lstrip('@')}"
+                clean_u = uname.lstrip("@")
+                handle = f"@{clean_u}"
+                profile_url = f"https://t.me/{clean_u}"
             elif fname:
-                handle = f'<a href="tg://user?id={int(uid_str)}">{html.escape(str(fname))}</a>'
+                handle = str(fname)
+                profile_url = f"tg://user?id={int(uid_str)}"
         except Exception:
             pass
 
-    if not handle:
+    if not profile_url:
         userlink = str(getattr(Config, "USERLINK", "") or "").strip()
         if userlink:
+            profile_url = userlink
             slug = userlink.rstrip("/").rsplit("/", 1)[-1].lstrip("@")
-            if slug and "t.me" not in slug.lower():
+            if slug and "t.me" not in slug.lower() and not handle:
                 handle = f"@{slug}"
 
-    if uid_str and handle:
-        USER_HANDLE_CACHE[uid_str] = handle
-    return handle
+    if not profile_url and uid_str and uid_str.lstrip("-").isdigit():
+        profile_url = f"tg://user?id={int(uid_str)}"
+
+    result = (handle, profile_url)
+    if uid_str and (handle or profile_url):
+        USER_HANDLE_CACHE[uid_str] = result
+    return result
 
 
 def _format_item_captions(
@@ -287,7 +298,7 @@ def _format_item_captions(
     file_seq_id: int = 1,
     question_count: int = 0,
     raw_ts: str = "",
-    user_handle: str = "",
+    user_handle: str | tuple[str, str] = "",
 ) -> tuple[str, str, str]:
     """Build the single fixed default caption format for Video, PDF, and Quiz HTML."""
     file_id_str = f"{max(1, int(file_seq_id or 1)):03d}"
@@ -302,15 +313,32 @@ def _format_item_captions(
     clean_batch = " ".join(str(course_name or "Batch").split()).strip()
     clean_date = _format_caption_date(raw_ts, ts_str)
 
+    if isinstance(user_handle, tuple):
+        handle_text, profile_url = user_handle
+    else:
+        handle_text, profile_url = str(user_handle or ""), ""
+        if not profile_url:
+            profile_url = str(getattr(Config, "USERLINK", "") or "").strip()
+
     uploader = (
         str(credit).strip()
         if credit and str(credit).strip().lower() not in ("", "no", "none", "null")
         else DEV_BRAND
     )
-    downloaded_by_html = html.escape(DEV_BRAND)
-    if user_handle:
-        safe_handle = user_handle if user_handle.startswith("<a ") else html.escape(user_handle)
-        downloaded_by_html = f"{downloaded_by_html} ({safe_handle})"
+    safe_brand = html.escape(DEV_BRAND)
+    safe_uploader = html.escape(uploader[:50])
+
+    if profile_url:
+        safe_url = html.escape(profile_url, quote=True)
+        uploader_link = f'<a href="{safe_url}">{safe_uploader}</a>'
+        brand_link = f'<a href="{safe_url}">{safe_brand}</a>'
+    else:
+        uploader_link = safe_uploader
+        brand_link = safe_brand
+
+    downloaded_by_html = (
+        f"{brand_link} ({html.escape(handle_text)})" if handle_text else brand_link
+    )
 
     fmt_ctx = {
         "file_id": html.escape(file_id_str),
@@ -319,7 +347,8 @@ def _format_item_captions(
         "subject": html.escape(clean_sub[:100]),
         "batch": html.escape(clean_batch[:100]),
         "date": html.escape(clean_date[:40]),
-        "uploader": html.escape(uploader[:50]),
+        "uploader": safe_uploader,
+        "uploader_link": uploader_link,
         "downloaded_by": downloaded_by_html,
         "quiz_details": f"Interactive HTML Quiz ({int(question_count or 0)} Questions)",
     }

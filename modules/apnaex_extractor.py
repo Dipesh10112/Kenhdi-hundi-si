@@ -679,6 +679,29 @@ PDF_MATERIAL_TYPES = (
 )
 
 
+QUIZ_MATERIAL_TYPES = (
+    "QUIZ",
+    "QUIZ_V2",
+    "TEST",
+    "TEST_SERIES",
+    "ONLINE_TEST",
+    "LIVE_QUIZ",
+    "LIVE_TEST",
+    "MOCK_TEST",
+)
+
+QUIZ_JSON_URL_KEYS = (
+    "test_questions_url",
+    "test_questions_url_2",
+    "questions_url",
+    "test_question_url",
+    "question_json",
+    "json_url",
+    "quiz_url",
+    "file_url",
+)
+
+
 def _extract_quiz_id(item: dict) -> str:
     """Detect if a lecture/folder item has an attached Quiz / Test Series ID."""
     if not isinstance(item, dict):
@@ -703,7 +726,7 @@ def _extract_quiz_id(item: dict) -> str:
         if sval and sval.lower() not in ("", "0", "-1", "none", "null", "false", "undefined") and not sval.startswith("-"):
             return sval
 
-    if mtype in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST"):
+    if mtype in QUIZ_MATERIAL_TYPES:
         fallback_id = item.get("id") or item.get("_id")
         sval = str(fallback_id).strip() if fallback_id is not None else ""
         if sval and sval not in ("0", "-1") and not sval.startswith("-"):
@@ -712,28 +735,57 @@ def _extract_quiz_id(item: dict) -> str:
     return ""
 
 
+def _extract_questions_list_from_payload(payload) -> list[dict]:
+    """Extract question dicts from either a top-level JSON array or nested dict keys."""
+    if isinstance(payload, list) and len(payload) > 0:
+        return [q for q in payload if isinstance(q, dict)]
+    if isinstance(payload, dict):
+        for k in ("data", "questions", "question_list"):
+            val = payload.get(k)
+            if isinstance(val, list) and len(val) > 0:
+                return [q for q in val if isinstance(q, dict)]
+            if isinstance(val, dict):
+                nested = _extract_questions_list_from_payload(val)
+                if nested:
+                    return nested
+    return []
+
+
+async def _fetch_questions_from_json_url(session, raw_url: str, headers: dict) -> list[dict]:
+    """Fetch ClassX external quiz JSON URL (tries with API headers then clean browser headers)."""
+    dec_url = _try_decrypt_url(str(raw_url or "").strip())
+    if not dec_url:
+        return []
+    for hdr in (headers, {"User-Agent": "Mozilla/5.0"}):
+        res = await fetch(session, dec_url, hdr)
+        qlist = _extract_questions_list_from_payload(res)
+        if qlist:
+            return qlist
+    return []
+
+
 async def fetch_quiz_questions(
     session, api_base: str, batch_id, quiz_id: str, headers: dict, item_data: dict | None = None
 ) -> list[dict]:
-    """Fetch quiz questions & answers from inline fields, JSON URLs, or ClassX/AppX test endpoints."""
+    """Fetch quiz questions & answers from inline fields, test_title_by_id JSON URLs, or ClassX endpoints."""
     if isinstance(item_data, dict):
-        inline_q = item_data.get("questions") or item_data.get("question_list")
-        if isinstance(inline_q, list) and len(inline_q) > 0:
+        inline_q = _extract_questions_list_from_payload(item_data)
+        if inline_q:
             return inline_q
 
-        for qurl_key in ("questions_url", "test_questions_url", "json_url", "question_json", "quiz_url"):
+        for qurl_key in QUIZ_JSON_URL_KEYS:
             raw_qu = item_data.get(qurl_key)
             if isinstance(raw_qu, str) and raw_qu.strip():
-                dec_qu = _try_decrypt_url(raw_qu.strip())
-                if dec_qu:
-                    res = await fetch(session, dec_qu, headers)
-                    data = res.get("data") or res.get("questions") or (res if isinstance(res, list) else [])
-                    if isinstance(data, dict):
-                        data = data.get("questions") or data.get("question_list") or []
-                    if isinstance(data, list) and len(data) > 0:
-                        return data
+                qlist = await _fetch_questions_from_json_url(session, raw_qu, headers)
+                if qlist:
+                    return qlist
 
+    headers_noauth = {
+        k: v for k, v in (headers or {}).items()
+        if k.lower() not in ("authorization", "user-id")
+    }
     endpoints = [
+        f"{api_base}/get/test_title_by_id?id={quiz_id}",
         f"{api_base}/get/test_question_list?test_id={quiz_id}&course_id={batch_id}",
         f"{api_base}/get/get_test_questions?test_id={quiz_id}&course_id={batch_id}",
         f"{api_base}/get/get_test_question_list?test_id={quiz_id}&course_id={batch_id}",
@@ -744,14 +796,30 @@ async def fetch_quiz_questions(
     ]
     for ep in endpoints:
         res = await fetch(session, ep, headers)
-        if not isinstance(res, dict):
-            continue
-        data = res.get("data") or res.get("questions") or []
-        if isinstance(data, dict):
-            data = data.get("questions") or data.get("question_list") or []
-        if isinstance(data, list) and len(data) > 0:
-            return data
+        if not res and headers_noauth:
+            res = await fetch(session, ep, headers_noauth)
+        qlist = _extract_questions_list_from_payload(res)
+        if qlist:
+            return qlist
+
+        if isinstance(res, dict):
+            data_obj = res.get("data") if isinstance(res.get("data"), dict) else res
+            if isinstance(data_obj, dict):
+                for qurl_key in QUIZ_JSON_URL_KEYS:
+                    raw_qu = data_obj.get(qurl_key)
+                    if isinstance(raw_qu, str) and raw_qu.strip():
+                        qlist = await _fetch_questions_from_json_url(session, raw_qu, headers)
+                        if qlist:
+                            return qlist
     return []
+
+
+def _clean_quiz_html_fragment(raw_val) -> str:
+    """Strip inline <style> blocks embedded by ClassX inside question/option/solution HTML."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return ""
+    return re.sub(r"<style\b[^>]*>.*?</style>", "", s, flags=re.I | re.S).strip()
 
 
 def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: str, questions: list[dict]) -> str:
@@ -764,7 +832,7 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
     for idx, q in enumerate(questions, start=1):
         if not isinstance(q, dict):
             continue
-        q_text = (
+        q_text = _clean_quiz_html_fragment(
             q.get("question")
             or q.get("question_title")
             or q.get("ques")
@@ -773,6 +841,11 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
             or q.get("title")
             or f"Question {idx}"
         )
+        for img_k in ("question_image", "image_link_1", "image_link_2", "image_link_3"):
+            img_u = str(q.get(img_k) or "").strip()
+            if img_u.startswith(("http://", "https://")):
+                q_text += f'<div><img src="{html.escape(img_u, quote=True)}" style="max-width:100%;margin-top:8px;border-radius:8px;" /></div>'
+
         ans_raw = str(
             q.get("answer")
             or q.get("correct_option")
@@ -782,8 +855,9 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
             or q.get("ans")
             or ""
         ).strip().upper()
-        solution = (
+        solution = _clean_quiz_html_fragment(
             q.get("solution")
+            or q.get("solution_text")
             or q.get("explanation")
             or q.get("description")
             or "No detailed explanation provided."
@@ -794,16 +868,16 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
         if isinstance(raw_opts_list, list) and raw_opts_list:
             for opt_idx, opt_entry in enumerate(raw_opts_list[:6], start=1):
                 if isinstance(opt_entry, dict):
-                    opt_val = str(
+                    opt_val = _clean_quiz_html_fragment(
                         opt_entry.get("text")
                         or opt_entry.get("option")
                         or opt_entry.get("title")
                         or opt_entry.get("value")
                         or ""
-                    ).strip()
+                    )
                     opt_is_corr = bool(opt_entry.get("is_correct") or opt_entry.get("correct"))
                 else:
-                    opt_val = str(opt_entry).strip()
+                    opt_val = _clean_quiz_html_fragment(opt_entry)
                     opt_is_corr = False
                 if opt_val:
                     letter = chr(64 + opt_idx)
@@ -827,8 +901,11 @@ def build_quiz_html_content(quiz_title: str, subject_name: str, chapter_name: st
                 opt_val = ""
                 for k in opt_keys:
                     if q.get(k) not in (None, ""):
-                        opt_val = str(q.get(k)).strip()
+                        opt_val = _clean_quiz_html_fragment(q.get(k))
                         break
+                opt_img = str(q.get(f"option_image_{opt_idx}") or "").strip()
+                if opt_img.startswith(("http://", "https://")):
+                    opt_val += f' <img src="{html.escape(opt_img, quote=True)}" style="max-width:220px;vertical-align:middle;" />'
                 if opt_val:
                     letter = chr(64 + opt_idx)
                     is_correct = (
@@ -980,10 +1057,10 @@ def _interleave_chapter_items(items: list, chapter_name: str = "", subject_name:
             not has_vid
             and has_any_pdf
             and not it.get("video_id")
-            and mtype not in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
+            and mtype not in QUIZ_MATERIAL_TYPES
         )
         is_explicit_quiz = (
-            mtype in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
+            mtype in QUIZ_MATERIAL_TYPES
             and not has_vid
             and it.get("ytFlag") != 1
         )
@@ -1175,7 +1252,7 @@ async def _enqueue_content_items(
         has_inline_video = bool(extract_best_video_url(item))
         is_explicit_pdf_only = material_type in PDF_MATERIAL_TYPES and not has_inline_video
         is_explicit_quiz_only = (
-            material_type in ("QUIZ", "TEST", "TEST_SERIES", "ONLINE_TEST")
+            material_type in QUIZ_MATERIAL_TYPES
             and not has_inline_video
             and item.get("ytFlag") != 1
         )
@@ -1491,6 +1568,8 @@ async def _scan_course_level_quizzes(
     if stop_check and stop_check():
         return
     test_list_endpoints = [
+        f"{api_base}/get/get_live_test?course_id={batch_id}&start=-1",
+        f"{api_base}/get/get_live_test?courseid={batch_id}&start=-1",
         f"{api_base}/get/livecoursetest?courseid={batch_id}&start=-1",
         f"{api_base}/get/test_title_list?course_id={batch_id}&start=-1",
         f"{api_base}/get/get_all_test_by_course?course_id={batch_id}&start=-1",
