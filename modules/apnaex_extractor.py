@@ -72,33 +72,52 @@ def decode_base64(encoded_str):
 
 
 def _extract_lecture_number(title: str) -> int:
-    """Extract lecture/class sequence number from title (e.g., '01.', 'Lecture 2', 'Class-03')."""
+    """Extract primary lecture/class sequence number (e.g., 'Lecture 3 Part-1' -> 3, '01.' -> 1)."""
     if not title:
         return 999999
     clean = " ".join(str(title).split())
-    m_lead = re.match(r"^0*(\d{1,3})(?:\s*[\.\-\)\:]|\s+(?=[A-Za-z]))", clean)
-    if m_lead:
-        return int(m_lead.group(1))
-    m_word = re.search(
-        r"\b(?:lecture|lec|class|part|day|set|test|session|ep|episode|video|vocab|sheet|notes|pdf|chapter|ch)\s*[\-\:\#]?\s*0*(\d{1,3})\b",
+    m_primary = re.search(
+        r"\b(?:lecture|lec|class|day|session|ep|episode|video|chapter|ch)\s*[\-\:\#]?\s*0*(\d{1,3})\b",
         clean,
         re.I,
     )
-    if m_word:
-        return int(m_word.group(1))
+    if m_primary:
+        return int(m_primary.group(1))
+    m_lead = re.match(r"^0*(\d{1,3})(?:\s*[\.\-\)\:\|]|\s+(?=[A-Za-z]))", clean)
+    if m_lead:
+        return int(m_lead.group(1))
     m_hash = re.search(r"#0*(\d{1,3})\b", clean)
     if m_hash:
         return int(m_hash.group(1))
+    m_secondary = re.search(
+        r"\b(?:part|set|test|vocab|sheet|notes|pdf)\s*[\-\:\#]?\s*0*(\d{1,3})\b",
+        clean,
+        re.I,
+    )
+    if m_secondary:
+        return int(m_secondary.group(1))
     return 999999
 
 
+def _extract_part_number(title: str) -> int:
+    """Extract sub-part number (e.g., 'Lecture 3 Part-1' -> 1, 'Part 2' -> 2, else 0)."""
+    if not title:
+        return 0
+    clean = " ".join(str(title).split())
+    m_part = re.search(r"\bpart\s*[\-\:\#]?\s*0*(\d{1,3})\b", clean, re.I)
+    if m_part:
+        return int(m_part.group(1))
+    return 0
+
+
 def _extract_sort_key(item: dict) -> tuple:
-    """Build exact app-like chronological sort key using Lecture Number -> Timestamp -> Numeric ID."""
+    """Build exact app-like chronological sort key using Lecture + Part -> Timestamp -> Numeric ID."""
     if not isinstance(item, dict):
-        return (2, 999999, 0)
+        return (2, 999999, 0, 0)
 
     title = str(item.get("Title") or item.get("title") or item.get("topic_name") or item.get("name") or "")
     lec_num = _extract_lecture_number(title)
+    part_num = _extract_part_number(title)
 
     ts = item.get("strtotime")
     ts_val = int(str(ts).strip()) if (ts is not None and str(ts).strip().isdigit()) else 0
@@ -113,18 +132,57 @@ def _extract_sort_key(item: dict) -> tuple:
                 break
 
     if lec_num < 999999:
-        return (0, lec_num, ts_val or id_val)
+        return (0, lec_num, part_num, ts_val or id_val)
     if ts_val > 0:
-        return (1, ts_val, id_val)
+        return (1, ts_val, id_val, 0)
     if id_val > 0:
-        return (1, id_val, 0)
-    return (2, 999999, 0)
+        return (1, id_val, 0, 0)
+    return (2, 999999, 0, 0)
+
+
+def _parse_sorting_param(item: dict) -> float | None:
+    if not isinstance(item, dict):
+        return None
+    for k in (
+        "sortingparam",
+        "sorting_param",
+        "sort_order",
+        "display_order",
+        "order",
+        "priority",
+        "position",
+        "sequence",
+        "serial_no",
+    ):
+        raw = item.get(k)
+        if raw is None:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        try:
+            return float(s)
+        except ValueError:
+            continue
+    return None
 
 
 def _sort_bottom_to_top(records: list) -> list:
-    """Orders AppX API lists into exact Lecture 1 -> Lecture 2 -> ... sequence."""
+    """Orders AppX API lists into exact app sequence (explicit sortingparam -> Lecture -> Timestamp -> ID)."""
     if not isinstance(records, list) or len(records) <= 1:
         return records or []
+
+    sort_params = [_parse_sorting_param(x) for x in records]
+    distinct_params = {sp for sp in sort_params if sp is not None}
+    if len(distinct_params) > 1:
+        return sorted(
+            records,
+            key=lambda x: (
+                0 if _parse_sorting_param(x) is not None else 1,
+                _parse_sorting_param(x) if _parse_sorting_param(x) is not None else 999999.0,
+                _extract_sort_key(x),
+            ),
+        )
 
     keyed = [_extract_sort_key(x) for x in records]
     has_order = any(k[0] in (0, 1) for k in keyed)
@@ -135,49 +193,57 @@ def _sort_bottom_to_top(records: list) -> list:
 
 
 async def fetch(session, url, headers):
-    """Async fetch helper: stops immediately on 429 so IP block is not extended."""
-    async with REQUEST_SEMAPHORE:
-        await asyncio.sleep(1.2)
-        try:
-            async with session.get(url, headers=headers) as response:
-                content = await response.text()
-                if response.status == 429:
-                    LOGGER.error(f"Rate limited (429) on {url}. Stopping immediately!")
-                    raise RateLimitError("Server returned 429 Too Many Requests (1-hour cooldown active).")
-                if response.status != 200:
-                    LOGGER.error(f"Error fetching {url}: {response.status} | Response: {content[:200]}")
-                    return {}
-
-                try:
-                    return json.loads(content)
-                except json.JSONDecodeError:
-                    try:
-                        soup = BeautifulSoup(content, 'html.parser')
-                        return json.loads(str(soup))
-                    except Exception:
-                        match = re.search(r'\{"status":', content, re.DOTALL)
-                        if match:
-                            json_str = content[match.start():]
-                            depth = 0
-                            for idx_c, ch in enumerate(json_str):
-                                if ch == '{':
-                                    depth += 1
-                                elif ch == '}':
-                                    depth -= 1
-                                if depth == 0:
-                                    try:
-                                        return json.loads(json_str[: idx_c + 1])
-                                    except Exception:
-                                        break
-                        LOGGER.error(f"JSON Decode Error for {url}. Content: {content[:300]}")
+    """Async fetch helper: stops immediately on 429; retries once on transient network/5xx errors."""
+    for attempt in range(2):
+        async with REQUEST_SEMAPHORE:
+            await asyncio.sleep(1.2)
+            try:
+                async with session.get(url, headers=headers) as response:
+                    content = await response.text()
+                    if response.status == 429:
+                        LOGGER.error(f"Rate limited (429) on {url}. Stopping immediately!")
+                        raise RateLimitError("Server returned 429 Too Many Requests (1-hour cooldown active).")
+                    if response.status >= 500 and attempt == 0:
+                        LOGGER.warning(f"Server {response.status} on {url}, retrying once...")
+                    elif response.status != 200:
+                        LOGGER.error(f"Error fetching {url}: {response.status} | Response: {content[:200]}")
                         return {}
-                except Exception:
+                    else:
+                        try:
+                            return json.loads(content)
+                        except json.JSONDecodeError:
+                            try:
+                                soup = BeautifulSoup(content, 'html.parser')
+                                return json.loads(str(soup))
+                            except Exception:
+                                match = re.search(r'\{"status":', content, re.DOTALL)
+                                if match:
+                                    json_str = content[match.start():]
+                                    depth = 0
+                                    for idx_c, ch in enumerate(json_str):
+                                        if ch == '{':
+                                            depth += 1
+                                        elif ch == '}':
+                                            depth -= 1
+                                        if depth == 0:
+                                            try:
+                                                return json.loads(json_str[: idx_c + 1])
+                                            except Exception:
+                                                break
+                                LOGGER.error(f"JSON Decode Error for {url}. Content: {content[:300]}")
+                                return {}
+                        except Exception:
+                            return {}
+            except RateLimitError:
+                raise
+            except Exception as e:
+                if attempt == 0:
+                    LOGGER.warning(f"Transient fetch error on {url}, retrying once: {e}")
+                else:
+                    LOGGER.error(f"Fetch error {url}: {e}")
                     return {}
-        except RateLimitError:
-            raise
-        except Exception as e:
-            LOGGER.error(f"Fetch error {url}: {e}")
-            return {}
+        await asyncio.sleep(1.5)
+    return {}
 
 
 def _try_decrypt_url(val: str) -> str:
@@ -201,38 +267,54 @@ def _try_decrypt_url(val: str) -> str:
     return ""
 
 
-def _resolve_exact_pdf_name(item: dict, pdf_field: str, pdf_url: str, fallback_title: str, index: int) -> str:
-    """Extract the exact PDF title shown on the AppX/ClassX app (supports PDF 1, PDF 2, etc.)."""
+def _resolve_exact_pdf_name(
+    item: dict,
+    pdf_field: str,
+    pdf_url: str,
+    fallback_title: str,
+    index: int,
+    total_pdfs: int = 1,
+    is_pdf_only: bool = False,
+) -> str:
+    """Extract the exact PDF title shown on the AppX/ClassX app without mangling single PDF names."""
     field_specific_keys = {
         "pdf_link": ("pdf_title", "pdf_name", "pdf1_title", "notes_title", "doc_title"),
         "pdf_link2": ("pdf2_title", "pdf_title2", "pdf_name2", "notes_title2", "work_sheet_title"),
         "file_link": ("file_title", "file_name", "doc_title", "pdf_title"),
         "pdfUrl": ("pdfTitle", "pdf_title", "title", "Title"),
+        "study_material_link": ("study_material_title", "material_title", "pdf_title", "doc_title"),
+        "attach_link": ("attach_title", "attachment_title", "pdf_title", "doc_title"),
+        "work_sheet": ("work_sheet_title", "worksheet_title", "pdf_title"),
+        "notes_link": ("notes_title", "pdf_title"),
+        "class_notes": ("notes_title", "pdf_title"),
     }
 
     for k in field_specific_keys.get(pdf_field, ()):
         val = item.get(k)
-        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("null", "none", "pdf", "notes"):
-            label = val.strip()
-            if index > 1 and f"pdf {index}" not in label.lower() and f"part {index}" not in label.lower():
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("null", "none", "pdf", "notes", "untitled"):
+            label = " ".join(val.strip().split())
+            if total_pdfs > 1 and index > 1 and f"pdf {index}" not in label.lower() and f"part {index}" not in label.lower():
                 return f"{label} (PDF {index})"
             return label
 
     for k in ("Title", "title", "pdf_title", "pdf_name", "doc_title", "file_title", "topic_name", "name"):
         val = item.get(k)
         if isinstance(val, str) and val.strip() and val.strip().lower() not in ("null", "none", "untitled"):
-            base = val.strip()
-            return f"{base} (PDF 1)" if index == 1 else f"{base} (PDF {index})"
+            base = " ".join(val.strip().split())
+            if total_pdfs == 1:
+                return base if is_pdf_only else f"{base} (Notes)" if "pdf" not in base.lower() and "notes" not in base.lower() else base
+            return f"{base} (PDF {index})"
 
     try:
         parsed_path = unquote(urlparse(pdf_url).path)
         fname = os.path.splitext(os.path.basename(parsed_path))[0].strip()
         if fname and len(fname) > 2:
-            return f"{fname} (PDF {index})"
+            return fname if total_pdfs == 1 else f"{fname} (PDF {index})"
     except Exception:
         pass
 
-    return f"{fallback_title} (PDF {index})"
+    clean_fb = " ".join(str(fallback_title or "Notes").split())
+    return clean_fb if total_pdfs == 1 else f"{clean_fb} (PDF {index})"
 
 
 def _matches_resolution(item_or_url, res_digits: str) -> bool:
@@ -578,6 +660,9 @@ PDF_FIELD_KEYS = (
     "pdf_summary_link",
     "pdf2_summary_link",
     "lecture_summary_url",
+    "pdf_url_2",
+    "notes",
+    "handout_link",
 )
 
 PDF_MATERIAL_TYPES = (
@@ -607,6 +692,8 @@ def _extract_quiz_id(item: dict) -> str:
         "quizId",
         "testId",
         "test_title_id",
+        "quiz_title_id",
+        "live_quiz_id",
         "testSeriesId",
         "quiz_master_id",
         "test_series_detail_id",
@@ -838,7 +925,7 @@ def _pick_smart_forum_chapter(subject_name: str, chapter_name: str) -> str:
     return clean_chap
 
 
-def _normalize_pair_title(title: str) -> str:
+def _normalize_pair_title(title: str, extra_stop_words: set[str] | None = None) -> str:
     """Normalize a lecture/PDF title so matching Video & PDF pair together cleanly."""
     if not title:
         return ""
@@ -851,18 +938,27 @@ def _normalize_pair_title(title: str) -> str:
         "sheet", "solution", "solutions", "sol", "quiz", "test", "part", "hd",
         "live", "recorded", "practice", "ebook",
     }
+    if extra_stop_words:
+        noise_words = noise_words | extra_stop_words
     tokens = [t for t in s.split() if t and t not in noise_words]
     return " ".join(tokens).strip()
 
 
-def _interleave_chapter_items(items: list) -> list:
+def _interleave_chapter_items(items: list, chapter_name: str = "", subject_name: str = "") -> list:
     """
-    Pairs Videos and matching PDFs/Notes/Quizzes (by lecture number OR matching lecture title):
+    Pairs Videos and matching PDFs/Notes/Quizzes (by lecture number + part number OR unique title):
     Lecture 1 Video -> Lecture 1 PDF -> Lecture 2 Video -> Lecture 2 PDF -> ...
-    And ensures unpaired PDFs never download before Videos.
+    And ensures unpaired PDFs stay in app sequence after Videos without mis-attaching by chapter name.
     """
     if not items:
         return []
+
+    ctx_tokens = {
+        tok
+        for txt in (chapter_name, subject_name)
+        for tok in re.split(r"[^a-z0-9]+", str(txt or "").lower())
+        if len(tok) >= 3
+    }
 
     videos = []
     attachments = []
@@ -870,8 +966,10 @@ def _interleave_chapter_items(items: list) -> list:
     for idx, it in enumerate(items):
         raw_title = str(it.get("Title") or it.get("title") or it.get("topic_name") or it.get("name") or "")
         lec_num = _extract_lecture_number(raw_title)
-        norm_title = _normalize_pair_title(raw_title)
+        part_num = _extract_part_number(raw_title)
+        norm_title = _normalize_pair_title(raw_title, extra_stop_words=ctx_tokens)
         sort_key = _extract_sort_key(it)
+        sort_param = _parse_sorting_param(it)
         mtype = str(it.get("material_type") or it.get("contentType") or it.get("type") or "").upper()
         has_vid = bool(extract_best_video_url(it)) or mtype == "VIDEO" or it.get("ytFlag") == 1
         has_any_pdf = any(
@@ -890,47 +988,63 @@ def _interleave_chapter_items(items: list) -> list:
             and it.get("ytFlag") != 1
         )
         kind_rank = 1 if is_explicit_pdf else (2 if is_explicit_quiz else 0)
-        entry = (kind_rank, lec_num, norm_title, sort_key, idx, it)
+        entry = (kind_rank, lec_num, part_num, norm_title, sort_key, idx, sort_param, it)
 
         if kind_rank == 0:
             videos.append(entry)
         else:
             attachments.append(entry)
 
-    if not videos:
-        attachments.sort(key=lambda x: (x[3], x[0], x[4]))
-        return [x[5] for x in attachments]
+    vid_distinct_sp = {v[6] for v in videos if v[6] is not None}
+    use_sp_videos = len(vid_distinct_sp) > 1
+    att_distinct_sp = {a[6] for a in attachments if a[6] is not None}
+    use_sp_atts = len(att_distinct_sp) > 1
 
-    videos.sort(key=lambda x: (0 if x[1] < 999999 else 1, x[1], x[3], x[4]))
+    if not videos:
+        if use_sp_atts:
+            attachments.sort(key=lambda x: (0 if x[6] is not None else 1, x[6] if x[6] is not None else 999999.0, x[4], x[0], x[5]))
+        else:
+            attachments.sort(key=lambda x: (x[4], x[0], x[5]))
+        return [x[7] for x in attachments]
+
+    if use_sp_videos:
+        videos.sort(key=lambda x: (0 if x[6] is not None else 1, x[6] if x[6] is not None else 999999.0, 0 if x[1] < 999999 else 1, x[1], x[2], x[4], x[5]))
+    else:
+        videos.sort(key=lambda x: (0 if x[1] < 999999 else 1, x[1], x[2], x[4], x[5]))
+
     attached_by_vid: list[list] = [[] for _ in range(len(videos))]
     orphan_attachments = []
 
     for att in attachments:
-        _, att_num, att_title, _, _, _ = att
+        _, att_num, att_part, att_title, _, _, _, _ = att
         matched_v_idx = None
 
-        # 1. Exact lecture number match (tie-break with title similarity)
+        # 1. Exact lecture number + part number match (tie-break with unique title similarity)
         if att_num < 999999:
             num_candidates = [vi for vi, v in enumerate(videos) if v[1] == att_num]
             if num_candidates:
+                if att_part > 0:
+                    part_candidates = [vi for vi in num_candidates if videos[vi][2] == att_part]
+                    if part_candidates:
+                        num_candidates = part_candidates
                 matched_v_idx = num_candidates[0]
                 if att_title:
                     for vi in num_candidates:
-                        vt = videos[vi][2]
+                        vt = videos[vi][3]
                         if vt and (vt == att_title or vt in att_title or att_title in vt):
                             matched_v_idx = vi
                             break
 
-        # 2. Exact or strong normalized title match
-        if matched_v_idx is None and att_title:
+        # 2. Exact unique title match (only when non-generic title tokens remain after stripping chapter/subject)
+        if matched_v_idx is None and att_title and len(att_title) >= 5:
             for vi, v in enumerate(videos):
-                if v[2] and v[2] == att_title:
+                if v[3] and v[3] == att_title:
                     matched_v_idx = vi
                     break
-            if matched_v_idx is None and len(att_title) >= 5:
+            if matched_v_idx is None:
                 best_len = 0
                 for vi, v in enumerate(videos):
-                    vt = v[2]
+                    vt = v[3]
                     if vt and len(vt) >= 5 and (vt in att_title or att_title in vt):
                         score = min(len(vt), len(att_title))
                         if score > best_len:
@@ -944,12 +1058,15 @@ def _interleave_chapter_items(items: list) -> list:
 
     ordered = []
     for vi, v in enumerate(videos):
-        ordered.append(v[5])
-        paired = sorted(attached_by_vid[vi], key=lambda x: (x[0], x[3], x[4]))
-        ordered.extend(x[5] for x in paired)
+        ordered.append(v[7])
+        paired = sorted(attached_by_vid[vi], key=lambda x: (x[0], x[4], x[5]))
+        ordered.extend(x[7] for x in paired)
 
-    orphan_attachments.sort(key=lambda x: (x[0], x[3], x[4]))
-    ordered.extend(x[5] for x in orphan_attachments)
+    if use_sp_atts:
+        orphan_attachments.sort(key=lambda x: (0 if x[6] is not None else 1, x[6] if x[6] is not None else 999999.0, x[0], x[4], x[5]))
+    else:
+        orphan_attachments.sort(key=lambda x: (x[0], x[4], x[5]))
+    ordered.extend(x[7] for x in orphan_attachments)
     return ordered
 
 
@@ -989,7 +1106,11 @@ async def _enqueue_content_items(
         primary_chapter_name or clean_chapter_trail.split("▸")[0],
     )
 
-    ordered_items = _interleave_chapter_items(items)
+    ordered_items = _interleave_chapter_items(
+        items,
+        chapter_name=forum_chapter,
+        subject_name=clean_subject,
+    )
 
     for item in ordered_items:
         if stop_check and stop_check():
@@ -1105,10 +1226,17 @@ async def _enqueue_content_items(
                 })
 
         # --- 2. MULTI-PDF HANDLING (Queued AFTER Video) ---
+        total_item_pdfs = len(valid_pdfs)
         for idx, (pdf_field, norm_url) in enumerate(valid_pdfs, start=1):
             stats["scanned"] += 1
             exact_pdf_label = _resolve_exact_pdf_name(
-                item, pdf_field, norm_url, title, idx
+                item,
+                pdf_field,
+                norm_url,
+                title,
+                idx,
+                total_pdfs=total_item_pdfs,
+                is_pdf_only=is_explicit_pdf_only,
             )
             await queue.put({
                 "url": norm_url,
@@ -1125,8 +1253,8 @@ async def _enqueue_content_items(
                 "userid": userid,
             })
 
-        # --- 3. QUIZ / ATTEMPT QUIZ -> INTERACTIVE HTML FILE (skip VIDEO items) ---
-        if quiz_id and material_type != "VIDEO":
+        # --- 3. QUIZ / ATTEMPT QUIZ -> INTERACTIVE HTML FILE (Supports standalone & lecture-attached quizzes) ---
+        if quiz_id:
             if stop_check and stop_check():
                 stats["stopped"] = True
                 return
@@ -1530,7 +1658,10 @@ async def stream_batch_apnaex_logic(
                                 primary_chapter_name=smart_chap,
                                 resolution=resolution,
                             )
-                    else:
+                        else:
+                            subtopics = []
+
+                    if not subtopics:
                         clean_chapter_trail = (
                             topic_name
                             if topic_name and topic_name.lower() != sn.lower()

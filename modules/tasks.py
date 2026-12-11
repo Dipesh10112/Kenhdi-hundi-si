@@ -31,8 +31,10 @@ from modules.apnaex_extractor import (
     GENERIC_CONTAINER_NAMES,
 )
 
-DEV_BRAND = "GUTS MEDIA DOWNLOADER"
+DEV_BRAND = "GUTS UPLOADER"
 DEFAULT_MAX_RETRIES = 2
+
+USER_HANDLE_CACHE: dict[str, str] = {}
 
 ACTIVE_BATCHES: dict[str, dict] = {}
 STOP_FLAGS: dict[str, bool] = {}
@@ -197,19 +199,6 @@ async def _cleanup_message_list(msg_list: list):
     msg_list.clear()
 
 
-def get_caption_selector_keyboard(course_id) -> KM:
-    cid = str(course_id)
-    return KM(
-        [
-            [
-                KB("1️⃣ Type 1", callback_data=f"cap_style:1:{cid}"),
-                KB("2️⃣ Type 2", callback_data=f"cap_style:2:{cid}"),
-                KB("3️⃣ Type 3", callback_data=f"cap_style:3:{cid}"),
-            ]
-        ]
-    )
-
-
 def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include_back: bool = True) -> KM:
     cid = str(course_id)
     rows = [
@@ -231,29 +220,60 @@ def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include
     return KM(rows)
 
 
-async def send_caption_selector_prompt(bot, chat_id: int, course_id):
-    await bot.send_message(
-        int(chat_id),
-        msg.CAPTION_STYLE_PREVIEW,
-        reply_markup=get_caption_selector_keyboard(course_id),
-        disable_web_page_preview=True,
-    )
+def _format_caption_date(raw_ts, converted_ts: str = "") -> str:
+    """Format lecture/file timestamp cleanly as YYYY-MM-DD (or N/A)."""
+    from datetime import datetime, timezone
+
+    val = str(raw_ts or "").strip()
+    if val.isdigit():
+        try:
+            num = int(val)
+            dt = datetime.fromtimestamp(num / 1000 if num > 10**12 else num, tz=timezone.utc)
+            return dt.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+
+    for candidate in (val, str(converted_ts or "").strip()):
+        if not candidate or candidate.upper() == "N/A":
+            continue
+        date_part = candidate.split(" ", 1)[0]
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d", "%d/%m/%Y"):
+            try:
+                return datetime.strptime(date_part, fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+    return "N/A"
 
 
-def _inject_subject_in_caption(caption: str, subject_name: str) -> str:
-    clean_sub = " ".join(str(subject_name or "").split())
-    if not clean_sub or clean_sub.lower() == "general":
-        return caption
-    if clean_sub.lower() in caption.lower():
-        return caption
+async def _resolve_user_handle(bot, user_id) -> str:
+    """Resolve Telegram @username (or clickable link fallback) for Downloaded by line."""
+    uid_str = str(user_id or "").strip()
+    if uid_str and uid_str in USER_HANDLE_CACHE:
+        return USER_HANDLE_CACHE[uid_str]
 
-    sub_line = f"📚 <b>Subject:</b> {html.escape(clean_sub)}"
-    lines = caption.splitlines()
-    for idx, line in enumerate(lines):
-        if "Course:" in line or "Batch:" in line:
-            lines.insert(idx + 1, sub_line)
-            return "\n".join(lines)
-    return f"{sub_line}\n{caption}"
+    handle = ""
+    if uid_str and uid_str.lstrip("-").isdigit():
+        try:
+            user = await bot.get_users(int(uid_str))
+            uname = getattr(user, "username", None)
+            fname = getattr(user, "first_name", None)
+            if uname:
+                handle = f"@{uname.lstrip('@')}"
+            elif fname:
+                handle = f'<a href="tg://user?id={int(uid_str)}">{html.escape(str(fname))}</a>'
+        except Exception:
+            pass
+
+    if not handle:
+        userlink = str(getattr(Config, "USERLINK", "") or "").strip()
+        if userlink:
+            slug = userlink.rstrip("/").rsplit("/", 1)[-1].lstrip("@")
+            if slug and "t.me" not in slug.lower():
+                handle = f"@{slug}"
+
+    if uid_str and handle:
+        USER_HANDLE_CACHE[uid_str] = handle
+    return handle
 
 
 def _format_item_captions(
@@ -264,20 +284,50 @@ def _format_item_captions(
     topicname: str,
     ts_str: str,
     credit: str,
-) -> tuple[str, str]:
-    safe_credit = credit.strip() if credit and str(credit).lower() != "no" else DEV_BRAND
-    styles = getattr(msg, "CAPTION_STYLES", {})
-    chosen = styles.get(str(style_key)) or styles.get("1")
-    if chosen:
-        v_cap = chosen["video"].format(name, course_name, topicname, ts_str, safe_credit)
-        p_cap = chosen["pdf"].format(name, course_name, topicname, ts_str, safe_credit)
-    else:
-        v_cap = msg.VIDEO_CAPTION_V2.format(name, course_name, topicname, ts_str, safe_credit)
-        p_cap = msg.PDF_CAPTION_V2.format(name, course_name, topicname, ts_str, safe_credit)
+    file_seq_id: int = 1,
+    question_count: int = 0,
+    raw_ts: str = "",
+    user_handle: str = "",
+) -> tuple[str, str, str]:
+    """Build the single fixed default caption format for Video, PDF, and Quiz HTML."""
+    file_id_str = f"{max(1, int(file_seq_id or 1)):03d}"
+    clean_title = " ".join(str(name or "Untitled").split()).strip()
+    for ext_suffix in (".pdf", ".mp4", ".mkv", ".html"):
+        if clean_title.lower().endswith(ext_suffix):
+            clean_title = clean_title[: -len(ext_suffix)].rstrip()
+            break
 
-    v_cap = _inject_subject_in_caption(v_cap, subjectname)
-    p_cap = _inject_subject_in_caption(p_cap, subjectname)
-    return v_cap, p_cap
+    clean_topic = " ".join(str(topicname or "General").split()).strip()
+    clean_sub = " ".join(str(subjectname or "General").split()).strip()
+    clean_batch = " ".join(str(course_name or "Batch").split()).strip()
+    clean_date = _format_caption_date(raw_ts, ts_str)
+
+    uploader = (
+        str(credit).strip()
+        if credit and str(credit).strip().lower() not in ("", "no", "none", "null")
+        else DEV_BRAND
+    )
+    downloaded_by_html = html.escape(DEV_BRAND)
+    if user_handle:
+        safe_handle = user_handle if user_handle.startswith("<a ") else html.escape(user_handle)
+        downloaded_by_html = f"{downloaded_by_html} ({safe_handle})"
+
+    fmt_ctx = {
+        "file_id": html.escape(file_id_str),
+        "title": html.escape(clean_title[:160]),
+        "topic": html.escape(clean_topic[:100]),
+        "subject": html.escape(clean_sub[:100]),
+        "batch": html.escape(clean_batch[:100]),
+        "date": html.escape(clean_date[:40]),
+        "uploader": html.escape(uploader[:50]),
+        "downloaded_by": downloaded_by_html,
+        "quiz_details": f"Interactive HTML Quiz ({int(question_count or 0)} Questions)",
+    }
+
+    v_cap = msg.FIXED_VIDEO_CAPTION.format(**fmt_ctx)
+    p_cap = msg.FIXED_PDF_CAPTION.format(**fmt_ctx)
+    q_cap = msg.FIXED_QUIZ_CAPTION.format(**fmt_ctx)
+    return v_cap, p_cap, q_cap
 
 
 async def _maybe_await(val):
@@ -752,8 +802,26 @@ async def process_single_item(
             course_id=course_id,
         )
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
-    video_caption, pdf_caption = _format_item_captions(
-        style_key, name, course_name, subjectname, topicname, ts_str, credit
+    display_topic = forum_title if forum_title and forum_title != "General" else topicname
+    seq_num = counters.get("processed", 0) or (counters.get("video", 0) + counters.get("pdf", 0) + 1)
+    owner_uid = (
+        url_data.get("user_id")
+        or ACTIVE_BATCHES.get(str(course_id).strip(), {}).get("user_id")
+        or getattr(Config, "ADMIN_ID", "")
+    )
+    user_handle = await _resolve_user_handle(bot, owner_uid)
+    video_caption, pdf_caption, quiz_caption = _format_item_captions(
+        style_key,
+        raw_name,
+        course_name,
+        subjectname,
+        display_topic,
+        ts_str,
+        credit,
+        file_seq_id=seq_num,
+        question_count=url_data.get("question_count", 0),
+        raw_ts=timestamp,
+        user_handle=user_handle,
     )
 
     fail_reason = "Unknown error"
@@ -981,18 +1049,6 @@ async def process_single_item(
                 if progress_cb:
                     await progress_cb(f"⬆️ <b>Uploading Quiz (.html):</b> [{_make_file_bar(100)}] <b>100%</b>")
 
-                q_count = url_data.get("question_count", 0)
-                quiz_caption = (
-                    f"📝 <b>Interactive Quiz (HTML)</b>\n"
-                    f"📄 <b>Title:</b> <code>{html.escape(name)}</code>\n"
-                    f"📚 <b>Course:</b> {html.escape(str(course_name))}\n"
-                    f"📚 <b>Subject:</b> {html.escape(str(subjectname))}\n"
-                    f"📂 <b>Chapter:</b> {html.escape(str(topicname))}\n"
-                    f"❓ <b>Questions:</b> {q_count}\n\n"
-                    f"💡 <i>Open this HTML file in any browser to attempt the quiz offline!</i>\n"
-                    f"🛠 <i>Powered by <b>{DEV_BRAND}</b></i>"
-                )
-
                 quiz_send_kwargs = dict(
                     chat_id=int(chat_id),
                     document=html_path,
@@ -1073,12 +1129,6 @@ async def start_live_stream_batch(
     ephemeral_msgs: list = []
     if status_msg:
         ephemeral_msgs.append(status_msg)
-
-    if not data.get("caption_style") and user_id:
-        try:
-            await send_caption_selector_prompt(bot, int(user_id), course_id)
-        except Exception as e:
-            LOGGER.warning(f"Could not send caption selector prompt: {e}")
 
     mode_label = "FULL RE-UPLOAD / RECOVERY" if force_reupload else "LIVE STREAM"
     if not status_msg and chat_id:
@@ -1369,7 +1419,8 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
         for item in all_data:
             if is_batch_stopped(batch_key):
                 break
-            item["caption_style"] = str(data.get("caption_style") or "1")
+            counters["processed"] += 1
+            item["caption_style"] = "1"
             await process_single_item(
                 bot,
                 course_id,

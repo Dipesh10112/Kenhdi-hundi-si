@@ -21,7 +21,6 @@ from modules.tasks import (
     ACTIVE_BATCHES,
     request_stop_batch,
     delete_batch_data,
-    get_caption_selector_keyboard,
     get_resolution_selector_keyboard,
 )
 
@@ -376,7 +375,6 @@ async def cb_batch_manager(client, query):
         cname = html.escape(str(b.get("select", "Unknown")))
         gid = b.get("group_id", "N/A")
         status = b.get("status", "idle")
-        cap_style = b.get("caption_style", "1")
         res_val = str(b.get("resolution") or "best")
         res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
 
@@ -390,7 +388,6 @@ async def cb_batch_manager(client, query):
             f"📚 <b>Name:</b> {cname}\n"
             f"👥 <b>Group ID:</b> <code>{gid}</code>\n"
             f"🎞 <b>Resolution:</b> {res_label}\n"
-            f"🎨 <b>Caption Style:</b> Type {cap_style}\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
             f"{extra_note}"
         )
@@ -402,12 +399,9 @@ async def cb_batch_manager(client, query):
                 ],
                 [
                     KB("🎞 Resolution", callback_data=f"batch_action:resolution:{cid}"),
-                    KB("🎨 Caption Style", callback_data=f"batch_action:caption:{cid}"),
-                ],
-                [
                     KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
-                    KB("🗑️ Delete Batch", callback_data=f"batch_action:delete:{cid}"),
                 ],
+                [KB("🗑️ Delete Batch", callback_data=f"batch_action:delete:{cid}")],
                 [KB("🔙 Back to Batches", callback_data="show_batch_list")],
             ]
         )
@@ -449,14 +443,6 @@ async def cb_batch_manager(client, query):
         b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
         if not _can_view_batch(uid, b):
             await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=_back_close_keyboard())
-            return
-
-        if action == "caption":
-            await query.message.edit_text(
-                msg.CAPTION_STYLE_PREVIEW,
-                reply_markup=get_caption_selector_keyboard(cid),
-                disable_web_page_preview=True,
-            )
             return
 
         if action == "resolution":
@@ -559,26 +545,4 @@ async def cb_set_resolution(client, query):
     )
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)
 async def cb_caption_style(client, query):
-    if not await _check_cb_auth(query):
-        return
-
-    _, style_num, cid = query.data.split(":", 2)
-    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
-
-    await db_instance.batches.update_many(
-        {"course_id": {"$in": query_ids}},
-        {"$set": {"caption_style": str(style_num)}},
-    )
-
-    styles = getattr(msg, "CAPTION_STYLES", {})
-    style_name = styles.get(str(style_num), {}).get("name", f"Type {style_num}")
-
-    await query.answer(f"✅ Caption Style set to Type {style_num}!", show_alert=False)
-    await query.message.edit_text(
-        f"✅ <b>Caption Style Updated!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-        f"🎨 <b>Selected Style:</b> Type {style_num} ({html.escape(style_name)})\n\n"
-        f"<i>All upcoming uploads in this batch will automatically use this caption format.</i>\n\n"
-        f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>",
-        reply_markup=get_caption_selector_keyboard(cid),
-    )
+    await query.answer("✅ Fixed default caption format is active.", show_alert=False)

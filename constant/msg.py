@@ -123,89 +123,60 @@ CONFIRM_CONFIG = """✅ <b>Batch Configuration Saved!</b>
 
 
 # ==========================================
-# CAPTION STYLES (TYPE 1, 2, 3) & MEDIA CAPTIONS
+# FIXED DEFAULT MEDIA CAPTIONS
 # ==========================================
-CAPTION_STYLE_PREVIEW = """<b>🎨 Choose Live Caption Style</b>
+FIXED_VIDEO_CAPTION = (
+    "╭━━━━━━━━━━━╮\n"
+    "<b>VIDEO ID: {file_id}</b>\n"
+    "╰━━━━━━━━━━━╯\n"
+    "<b>Title:</b> ({topic}) {title} [{date}] [{uploader}].mp4\n"
+    "<blockquote>"
+    "<b>Topic Name :</b> {topic}\n"
+    "<b>Subject Name :</b> {subject}\n"
+    "<b>Batch Name :</b> {batch}"
+    "</blockquote>\n"
+    "<b>Downloaded by:</b> {downloaded_by}"
+)
 
-Select how you want your uploaded Videos & PDFs to be formatted:
+FIXED_PDF_CAPTION = (
+    "╭━━━━━━━━━━━╮\n"
+    "<b>FILE ID: {file_id}</b>\n"
+    "╰━━━━━━━━━━━╯\n"
+    "<b>Title:</b> ({topic}) {title} [{date}] [{uploader}].pdf\n"
+    "<blockquote>"
+    "<b>Topic Name :</b> {topic}\n"
+    "<b>Subject Name :</b> {subject}\n"
+    "<b>Batch Name :</b> {batch}"
+    "</blockquote>\n"
+    "<b>Downloaded by:</b> {downloaded_by}"
+)
 
-<b>1️⃣ Type 1 (Clean Classic):</b>
-<blockquote>🎬 <b>Title:</b> Lecture 01 - Introduction
-📚 <b>Course:</b> Target Batch
-📂 <b>Chapter:</b> Basics
-📅 <b>Date:</b> 08-12-2026
-⚡ <b>Uploaded By:</b> GUTS MEDIA DOWNLOADER</blockquote>
-
-<b>2️⃣ Type 2 (Modern Box):</b>
-<blockquote>🎥 <b>Lecture 01 - Introduction</b>
-━━━━━━━━━━━━━━━━━━
-📘 <b>Batch:</b> Target Batch
-🗂 <b>Topic:</b> Basics
-🕒 <b>Added:</b> 08-12-2026
-🛡 <b>Credit:</b> GUTS MEDIA DOWNLOADER</blockquote>
-
-<b>3️⃣ Type 3 (Minimal Compact):</b>
-<blockquote><b>Lecture 01 - Introduction</b>
-📚 Target Batch • 📂 Basics
-📅 08-12-2026 | ⚡ GUTS MEDIA DOWNLOADER</blockquote>
-
-👇 <i>Tap a button below to apply immediately:</i>"""
-
+FIXED_QUIZ_CAPTION = (
+    "╭━━━━━━━━━━━╮\n"
+    "<b>HTML ID: {file_id}</b>\n"
+    "╰━━━━━━━━━━━╯\n"
+    "<b>Title:</b> ({topic}) {title} [{date}] [{uploader}].html\n"
+    "<blockquote>"
+    "<b>Topic Name :</b> {topic}\n"
+    "<b>Subject Name :</b> {subject}\n"
+    "<b>Batch Name :</b> {batch}\n"
+    "<b>Quiz Details :</b> {quiz_details}"
+    "</blockquote>\n"
+    "<b>Downloaded by:</b> {downloaded_by}"
+)
 
 CAPTION_STYLES = {
     "1": {
-        "name": "Clean Classic",
-        "video": (
-            "🎬 <b>Title:</b> {}\n"
-            "📚 <b>Course:</b> {}\n"
-            "📂 <b>Chapter:</b> {}\n"
-            "📅 <b>Date:</b> {}\n"
-            "⚡ <b>Uploaded By:</b> {}"
-        ),
-        "pdf": (
-            "📄 <b>Title:</b> {}\n"
-            "📚 <b>Course:</b> {}\n"
-            "📂 <b>Chapter:</b> {}\n"
-            "📅 <b>Date:</b> {}\n"
-            "⚡ <b>Uploaded By:</b> {}"
-        ),
-    },
-    "2": {
-        "name": "Modern Box",
-        "video": (
-            "🎥 <b>{}</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "📘 <b>Batch:</b> {}\n"
-            "🗂 <b>Topic:</b> {}\n"
-            "🕒 <b>Added:</b> {}\n"
-            "🛡 <b>Credit:</b> {}"
-        ),
-        "pdf": (
-            "📑 <b>{}</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "📘 <b>Batch:</b> {}\n"
-            "🗂 <b>Topic:</b> {}\n"
-            "🕒 <b>Added:</b> {}\n"
-            "🛡 <b>Credit:</b> {}"
-        ),
-    },
-    "3": {
-        "name": "Minimal Compact",
-        "video": (
-            "🎬 <b>{}</b>\n"
-            "📚 {} • 📂 {}\n"
-            "📅 {} | ⚡ {}"
-        ),
-        "pdf": (
-            "📄 <b>{}</b>\n"
-            "📚 {} • 📂 {}\n"
-            "📅 {} | ⚡ {}"
-        ),
-    },
+        "name": "Fixed Default",
+        "video": FIXED_VIDEO_CAPTION,
+        "pdf": FIXED_PDF_CAPTION,
+        "quiz": FIXED_QUIZ_CAPTION,
+    }
 }
 
-VIDEO_CAPTION_V2 = CAPTION_STYLES["1"]["video"]
-PDF_CAPTION_V2 = CAPTION_STYLES["1"]["pdf"]
+VIDEO_CAPTION_V2 = FIXED_VIDEO_CAPTION
+PDF_CAPTION_V2 = FIXED_PDF_CAPTION
+QUIZ_CAPTION_V2 = FIXED_QUIZ_CAPTION
 
 YT_VIDEO_CAPTION = """▶️ <b>YouTube Lecture Link</b>
 
