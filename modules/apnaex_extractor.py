@@ -471,13 +471,31 @@ async def resolve_single_video_url(
             if isinstance(vid_data, list) and vid_data:
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
-                LOGGER.info(f"[VideoDetails Keys] id={video_id} keys={list(vid_data.keys())[:25]}")
+                diag_fields = {
+                    k: str(vid_data.get(k))[:80]
+                    for k in (
+                        "enc_type",
+                        "hls_stream_type",
+                        "uhs_version",
+                        "cookie_key",
+                        "drm_license_url",
+                        "file_link",
+                        "video_player_url",
+                        "download_url_higher_version",
+                        "embed_url",
+                    )
+                    if vid_data.get(k) not in (None, "", "0", 0, False)
+                }
+                enc_count = len(vid_data.get("encrypted_links") or []) if isinstance(vid_data.get("encrypted_links"), list) else 0
+                LOGGER.info(
+                    f"[VideoFieldDiag] id={video_id} enc_links={enc_count} non_empty={diag_fields}"
+                )
                 if extra_meta is not None and not extra_meta.get("cookie"):
                     c_hdr = _extract_cookie_header(vid_data)
                     if c_hdr:
                         extra_meta["cookie"] = c_hdr
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
-                if _has_active_non_drm(collected_urls):
+                if collected_urls:
                     break
 
         # Try get_mpd_drm_links endpoint if no active non-DRM URL was found yet
