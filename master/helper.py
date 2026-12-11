@@ -204,6 +204,27 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
     if m_dec_m3u8:
         urls.append(f"{base_host}{m_dec_m3u8.group(1)}.m3u8{query}")
 
+    # Rewrite dead ClassX Google-Edge-Cache legacy hosts to live Akamai mcdn mirrors (without edge-cache-token)
+    netloc_lower = parsed.netloc.lower()
+    mirror_hosts = []
+    if "transcoded-videos-legacy.classx.co.in" in netloc_lower or "transcoded-videos.classx.co.in" in netloc_lower:
+        mirror_hosts.append("https://appx-transcoded-videos-mcdn.akamai.net.in")
+    elif "transcoded-recordings.classx.co.in" in netloc_lower:
+        mirror_hosts.append("https://appx-recordings-mcdn.akamai.net.in")
+
+    if mirror_hosts:
+        clean_mirror_query = "" if "edge-cache-token" in query.lower() else query
+        for mh in mirror_hosts:
+            urls.append(f"{mh}{path}{clean_mirror_query}")
+            if path.lower().endswith(".m3u8.m3u8"):
+                urls.append(f"{mh}{path[:-5]}{clean_mirror_query}")
+            if m_dec_m3u8:
+                urls.append(f"{mh}{m_dec_m3u8.group(1)}.m3u8{clean_mirror_query}")
+            if "/videos/" in path:
+                parent_vdir = path.rsplit("/", 1)[0]
+                for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
+                    urls.append(f"{mh}{parent_vdir}/{fname}{clean_mirror_query}")
+
     if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
         parent_dir = path.rsplit("/", 1)[0]
         for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):

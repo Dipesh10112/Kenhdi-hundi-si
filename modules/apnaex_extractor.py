@@ -376,9 +376,14 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
 
     ordered = []
     seen = set()
-    # Keep top candidates from EACH category so multiple DRM qualities never push out legacy/download_link fallbacks
+    # Prefer live Akamai mcdn mirrors ahead of transcoded-videos-legacy (often 404 on Edge Cache)
+    prioritized_non_drm = sorted(
+        matched_non_drm + active_non_drm,
+        key=lambda u: 1 if "transcoded-videos-legacy" in u.lower() else 0,
+    )
+    # Keep top candidates from EACH category so multiple qualities never push out file_link/legacy fallbacks
     candidate_pool = (
-        (matched_non_drm + active_non_drm)[:6]
+        prioritized_non_drm[:12]
         + (matched_drm + active_drm)[:12]
         + legacy_links[:4]
     )
@@ -535,16 +540,19 @@ async def resolve_single_video_url(
                         break
 
     if collected_urls:
-        non_drm = [
-            u for u in collected_urls
-            if "/uploadvideo" not in u.lower() and "/drm/" not in u.lower() and "drm-hls" not in u.lower()
-        ]
+        non_drm = sorted(
+            [
+                u for u in collected_urls
+                if "/uploadvideo" not in u.lower() and "/drm/" not in u.lower() and "drm-hls" not in u.lower()
+            ],
+            key=lambda u: 1 if "transcoded-videos-legacy" in u.lower() else 0,
+        )
         drm = [
             u for u in collected_urls
             if "/drm/" in u.lower() or "drm-hls" in u.lower()
         ]
         legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
-        final_list = (non_drm[:6] + drm[:12] + legacy[:4])
+        final_list = (non_drm[:12] + drm[:12] + legacy[:4])
         res_str = "||".join(final_list)
         LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:160]}")
         return res_str
