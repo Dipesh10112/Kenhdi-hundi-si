@@ -378,9 +378,9 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
     seen = set()
     # Keep top candidates from EACH category so multiple DRM qualities never push out legacy/download_link fallbacks
     candidate_pool = (
-        (matched_non_drm + active_non_drm)[:4]
-        + (matched_drm + active_drm)[:3]
-        + legacy_links[:3]
+        (matched_non_drm + active_non_drm)[:6]
+        + (matched_drm + active_drm)[:12]
+        + legacy_links[:4]
     )
     for u in candidate_pool:
         if u not in seen:
@@ -486,9 +486,19 @@ async def resolve_single_video_url(
                     )
                     if vid_data.get(k) not in (None, "", "0", 0, False)
                 }
-                enc_count = len(vid_data.get("encrypted_links") or []) if isinstance(vid_data.get("encrypted_links"), list) else 0
+                enc_list = vid_data.get("encrypted_links") if isinstance(vid_data.get("encrypted_links"), list) else []
+                enc_summary = []
+                for el in enc_list[:6]:
+                    if isinstance(el, dict):
+                        q_lbl = el.get("quality") or el.get("resolution") or "?"
+                        p_dec = _try_decrypt_url(el.get("path") or el.get("url") or "")
+                        b1_dec = _try_decrypt_url(el.get("backup_url1") or el.get("backupUrl1") or "")
+                        b2_dec = _try_decrypt_url(el.get("backup_url2") or el.get("backupUrl2") or "")
+                        enc_summary.append(
+                            f"{q_lbl}:{p_dec.split('?')[0][:75]}|b1={b1_dec.split('?')[0][:45]}|b2={b2_dec.split('?')[0][:45]}"
+                        )
                 LOGGER.info(
-                    f"[VideoFieldDiag] id={video_id} enc_links={enc_count} non_empty={diag_fields}"
+                    f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} non_empty={diag_fields} items={enc_summary}"
                 )
                 if extra_meta is not None and not extra_meta.get("cookie"):
                     c_hdr = _extract_cookie_header(vid_data)
@@ -534,7 +544,7 @@ async def resolve_single_video_url(
             if "/drm/" in u.lower() or "drm-hls" in u.lower()
         ]
         legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
-        final_list = (non_drm[:4] + drm[:3] + legacy[:3])
+        final_list = (non_drm[:6] + drm[:12] + legacy[:4])
         res_str = "||".join(final_list)
         LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:160]}")
         return res_str
