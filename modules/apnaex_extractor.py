@@ -605,10 +605,13 @@ async def resolve_single_video_url(
                 LOGGER.info(
                     f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} non_empty={diag_fields} items={enc_summary}"
                 )
-                if extra_meta is not None and not extra_meta.get("cookie"):
-                    c_hdr = _extract_cookie_header(vid_data)
-                    if c_hdr:
-                        extra_meta["cookie"] = c_hdr
+                if extra_meta is not None:
+                    if not extra_meta.get("cookie"):
+                        c_hdr = _extract_cookie_header(vid_data)
+                        if c_hdr:
+                            extra_meta["cookie"] = c_hdr
+                    if _extract_quiz_refs(vid_data) or any(vid_data.get(k) for k in QUIZ_JSON_URL_KEYS):
+                        extra_meta.setdefault("quiz_items", []).append(vid_data)
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
                 if collected_urls:
                     break
@@ -722,19 +725,31 @@ QUIZ_MATERIAL_TYPES = (
 QUIZ_JSON_URL_KEYS = (
     "test_questions_url",
     "test_questions_url_2",
+    "quiz_questions_url",
+    "quiz_question_url",
     "questions_url",
     "test_question_url",
+    "question_url",
     "question_json",
+    "questions_json",
+    "quiz_json",
     "json_url",
     "quiz_url",
     "file_url",
 )
 
 
-def _extract_quiz_ref(item: dict) -> tuple[str, str]:
-    """Detect if a lecture/folder item has an attached Quiz or Test ID and return (id, kind)."""
+def _is_valid_quiz_ref_val(val) -> str:
+    sval = str(val).strip() if val is not None else ""
+    if sval and sval.lower() not in ("", "0", "-1", "none", "null", "false", "undefined") and not sval.startswith("-"):
+        return sval
+    return ""
+
+
+def _extract_quiz_refs(item: dict) -> list[tuple[str, str]]:
+    """Extract all attached Quiz / Test IDs as ordered, deduplicated (id, kind) tuples."""
     if not isinstance(item, dict):
-        return "", ""
+        return []
 
     mtype = str(item.get("material_type") or item.get("contentType") or item.get("type") or "").upper()
     quiz_keys = (
@@ -753,25 +768,29 @@ def _extract_quiz_ref(item: dict) -> tuple[str, str]:
         "test_series_detail_id",
     )
 
-    for q_key in quiz_keys:
-        val = item.get(q_key)
-        sval = str(val).strip() if val is not None else ""
-        if sval and sval.lower() not in ("", "0", "-1", "none", "null", "false", "undefined") and not sval.startswith("-"):
-            return sval, "quiz"
+    refs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
 
-    for t_key in test_keys:
-        val = item.get(t_key)
-        sval = str(val).strip() if val is not None else ""
-        if sval and sval.lower() not in ("", "0", "-1", "none", "null", "false", "undefined") and not sval.startswith("-"):
-            return sval, "test"
+    for kind, keys in (("quiz", quiz_keys), ("test", test_keys)):
+        for k in keys:
+            sval = _is_valid_quiz_ref_val(item.get(k))
+            if sval and (sval, kind) not in seen:
+                seen.add((sval, kind))
+                refs.append((sval, kind))
 
-    if mtype in QUIZ_MATERIAL_TYPES:
-        fallback_id = item.get("id") or item.get("_id")
-        sval = str(fallback_id).strip() if fallback_id is not None else ""
-        if sval and sval not in ("0", "-1") and not sval.startswith("-"):
-            return sval, ("test" if "TEST" in mtype else "quiz")
+    if not refs and mtype in QUIZ_MATERIAL_TYPES:
+        sval = _is_valid_quiz_ref_val(item.get("id") or item.get("_id"))
+        if sval:
+            kind = "test" if "TEST" in mtype else "quiz"
+            refs.append((sval, kind))
 
-    return "", ""
+    return refs
+
+
+def _extract_quiz_ref(item: dict) -> tuple[str, str]:
+    """Detect if a lecture/folder item has an attached Quiz or Test ID and return first (id, kind)."""
+    refs = _extract_quiz_refs(item)
+    return refs[0] if refs else ("", "")
 
 
 def _extract_quiz_id(item: dict) -> str:
@@ -784,7 +803,7 @@ def _extract_questions_list_from_payload(payload) -> list[dict]:
     if isinstance(payload, list) and len(payload) > 0:
         return [q for q in payload if isinstance(q, dict)]
     if isinstance(payload, dict):
-        for k in ("data", "questions", "question_list"):
+        for k in ("data", "questions", "question_list", "questions_list", "quiz_questions", "test_questions", "items"):
             val = payload.get(k)
             if isinstance(val, list) and len(val) > 0:
                 return [q for q in val if isinstance(q, dict)]
@@ -874,8 +893,15 @@ async def fetch_quiz_questions(
     }
 
     quiz_endpoints = [
-        (f"{api_base}/get/quiz_title_by_id?id={quiz_id}", True),
-        (f"{api_base}/get/get_quiz_title_by_id?id={quiz_id}", True),
+        (f"{api_base}/get/quiz_title_by_id?id={quiz_id}", False),
+        (f"{api_base}/get/quiz_title_by_id?quiz_id={quiz_id}", False),
+        (f"{api_base}/get/get_quiz_title_by_id?id={quiz_id}", False),
+        (f"{api_base}/get/get_quiz_by_id?id={quiz_id}", False),
+        (f"{api_base}/get/quiz_by_id?id={quiz_id}", False),
+        (f"{api_base}/get/quiz_titlev2?quiz_id={quiz_id}&course_id={batch_id}", False),
+        (f"{api_base}/get/quizquestionbyquizid?quizid={quiz_id}&courseid={batch_id}", False),
+        (f"{api_base}/get/quizquestionbyquizid?quiz_id={quiz_id}&course_id={batch_id}", False),
+        (f"{api_base}/get/get_quiz_questions_by_quiz_id?quiz_id={quiz_id}", False),
         (f"{api_base}/get/quiz_questions?quiz_id={quiz_id}&course_id={batch_id}", False),
         (f"{api_base}/get/quiz_questions?quiz_id={quiz_id}", False),
         (f"{api_base}/get/get_quiz_questions?quiz_id={quiz_id}&course_id={batch_id}", False),
@@ -888,13 +914,13 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/livequizbyid?course_id={batch_id}&quiz_id={quiz_id}", False),
     ]
     test_endpoints = [
+        (f"{api_base}/get/test_title_by_id?id={quiz_id}", quiz_kind == "quiz"),
         (f"{api_base}/get/test_question_list?test_id={quiz_id}&course_id={batch_id}", False),
         (f"{api_base}/get/get_test_questions?test_id={quiz_id}&course_id={batch_id}", False),
         (f"{api_base}/get/get_test_question_list?test_id={quiz_id}&course_id={batch_id}", False),
         (f"{api_base}/get/livecoursetestbyid?courseid={batch_id}&testid={quiz_id}", False),
         (f"{api_base}/get/testquestionbytestid?testid={quiz_id}&courseid={batch_id}", False),
         (f"{api_base}/get/test_titlev2?test_id={quiz_id}&course_id={batch_id}", False),
-        (f"{api_base}/get/test_title_by_id?id={quiz_id}", quiz_kind == "quiz"),
     ]
 
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
@@ -903,7 +929,9 @@ async def fetch_quiz_questions(
         res = await fetch(session, ep, headers)
         if not res and headers_noauth:
             res = await fetch(session, ep, headers_noauth)
-        if not _quiz_response_matches_context(res, batch_id, expected_title=expected_title, strict_title_check=strict_ctx):
+        if strict_ctx and not _quiz_response_matches_context(
+            res, batch_id, expected_title=expected_title, strict_title_check=True
+        ):
             LOGGER.warning(f"[Quiz Context Mismatch Skipped] id={quiz_id} ep={ep} expected={expected_title!r}")
             continue
 
@@ -3216,8 +3244,9 @@ async def _enqueue_content_items(
             seen_pdf_urls.add(norm_url)
             valid_pdfs.append((pdf_field, norm_url))
 
-        quiz_id, quiz_kind = _extract_quiz_ref(item)
+        quiz_refs = _extract_quiz_refs(item)
         video_id = item.get("id") or item.get("_id") or item.get("video_id")
+        vid_meta: dict = {}
 
         # --- 1. VIDEO HANDLING (Always queued BEFORE PDFs) ---
         has_inline_video = bool(extract_best_video_url(item))
@@ -3243,7 +3272,6 @@ async def _enqueue_content_items(
                 stats["stopped"] = True
                 return
 
-            vid_meta: dict = {}
             final_vid_url = await resolve_single_video_url(
                 session,
                 api_base,
@@ -3301,26 +3329,60 @@ async def _enqueue_content_items(
                 "userid": userid,
             })
 
+        # If item wasn't queued as a video (e.g. PDF/other) yet has quiz_count/tests_count > 0 without inline quiz_id, probe details
+        if (
+            not quiz_refs
+            and "quiz_items" not in vid_meta
+            and video_id
+            and (
+                _is_valid_quiz_ref_val(item.get("quiz_count"))
+                or _is_valid_quiz_ref_val(item.get("tests_count"))
+            )
+        ):
+            await resolve_single_video_url(
+                session,
+                api_base,
+                batch_id,
+                video_id,
+                headers,
+                item_data=item,
+                preferred_resolution=resolution,
+                extra_meta=vid_meta,
+            )
+
         # --- 3. QUIZ / ATTEMPT QUIZ -> INTERACTIVE HTML FILE (Supports standalone & lecture-attached quizzes) ---
-        if quiz_id:
+        # Merge any quiz/test refs discovered inside fetchVideoDetailsById as well as folder/topic item
+        merged_quiz_candidates: list[tuple[str, str, dict]] = [
+            (qid, qkind, item) for qid, qkind in quiz_refs
+        ]
+        seen_pair_keys = {(qid, qkind) for qid, qkind, _ in merged_quiz_candidates}
+        for q_vid_item in vid_meta.get("quiz_items", []) or []:
+            for qid, qkind in _extract_quiz_refs(q_vid_item):
+                if (qid, qkind) not in seen_pair_keys:
+                    seen_pair_keys.add((qid, qkind))
+                    merged_quiz_candidates.append((qid, qkind, q_vid_item))
+
+        for quiz_id, quiz_kind, quiz_source_item in merged_quiz_candidates:
             if stop_check and stop_check():
                 stats["stopped"] = True
                 return
 
             seen_qids = stats.setdefault("_seen_quiz_ids", set())
-            if quiz_id not in seen_qids:
+            seen_key = f"{quiz_kind}:{quiz_id}"
+            if seen_key not in seen_qids:
                 questions = await fetch_quiz_questions(
-                    session, api_base, batch_id, quiz_id, headers, item_data=item, quiz_kind=quiz_kind
+                    session, api_base, batch_id, quiz_id, headers, item_data=quiz_source_item, quiz_kind=quiz_kind
                 )
                 if questions:
-                    seen_qids.add(quiz_id)
+                    seen_qids.add(seen_key)
                     quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
-                    dur_raw = item.get("time") or item.get("duration") or item.get("total_time")
+                    dur_raw = quiz_source_item.get("time") or quiz_source_item.get("duration") or quiz_source_item.get("total_time") or item.get("time")
                     dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
                     html_content = build_quiz_html_content(
                         quiz_label, clean_subject, item_trail, questions, duration_minutes=dur_mins, quiz_id=quiz_id
                     )
-                    virtual_quiz_url = f"{api_base.rstrip('/')}/quiz/{batch_id}/{quiz_id}"
+                    v_kind_path = "quiz" if quiz_kind == "quiz" else "test"
+                    virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{quiz_id}"
                     stats["scanned"] += 1
                     await queue.put({
                         "url": virtual_quiz_url,
@@ -3611,14 +3673,14 @@ async def _scan_course_level_quizzes(
             if not qid:
                 qid = str(t.get("id") or t.get("test_id") or t.get("testid") or "").strip()
                 qkind = "test"
-            if not qid or qid in ("0", "-1") or qid.startswith("-") or qid in seen_qids:
+            if not qid or qid in ("0", "-1") or qid.startswith("-") or f"{qkind}:{qid}" in seen_qids:
                 continue
             questions = await fetch_quiz_questions(
                 session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
             )
             if not questions:
                 continue
-            seen_qids.add(qid)
+            seen_qids.add(f"{qkind}:{qid}")
             if not title:
                 title = f"Quiz {qid}"
             quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
@@ -3629,7 +3691,8 @@ async def _scan_course_level_quizzes(
             html_content = build_quiz_html_content(
                 quiz_label, subj_label, chap_label, questions, duration_minutes=dur_mins, quiz_id=qid
             )
-            virtual_quiz_url = f"{api_base.rstrip('/')}/quiz/{batch_id}/{qid}"
+            v_kind_path = "quiz" if qkind == "quiz" else "test"
+            virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{qid}"
             stats["scanned"] += 1
             await queue.put({
                 "url": virtual_quiz_url,
