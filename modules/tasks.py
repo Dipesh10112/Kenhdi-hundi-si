@@ -640,8 +640,9 @@ async def _refresh_video_url(url_data: dict) -> str:
         "User-Agent": "okhttp/4.9.1"
     }
     try:
+        vid_meta: dict = {}
         async with aiohttp.ClientSession() as session:
-            return await resolve_single_video_url(
+            refreshed = await resolve_single_video_url(
                 session,
                 api_base,
                 batch_id,
@@ -649,7 +650,11 @@ async def _refresh_video_url(url_data: dict) -> str:
                 headers,
                 item_data=None,
                 preferred_resolution=str(url_data.get("resolution") or "best"),
+                extra_meta=vid_meta,
             )
+            if vid_meta.get("cookie") and not url_data.get("cookie"):
+                url_data["cookie"] = vid_meta["cookie"]
+            return refreshed
     except RateLimitError:
         raise
     except Exception as e:
@@ -834,6 +839,7 @@ async def process_single_item(
                     progress_cb=progress_cb,
                     resolution=resolution,
                     api_base=url_data.get("api_base", ""),
+                    cookie=url_data.get("cookie", ""),
                 )
                 if is_batch_stopped(course_id):
                     return False

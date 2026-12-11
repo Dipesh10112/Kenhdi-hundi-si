@@ -319,6 +319,10 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                         (matched_non_drm if is_res_match else active_non_drm).append(full_u)
 
     video_fields = [
+        "download_url_higher_version",
+        "download_url_lower_version",
+        "video_player_url",
+        "video_player_lower_url",
         "hls_url",
         "hlsUrl",
         "stream_url",
@@ -342,6 +346,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
         "fileUrl",
         "source_url",
         "sourceUrl",
+        "embed_url",
         "url",
         "link",
         "file_link",
@@ -394,8 +399,30 @@ def _has_active_non_drm(urls: list[str]) -> bool:
     )
 
 
+def _extract_cookie_header(video_data: dict) -> str:
+    """Extract optional signed CDN cookie (cookie_key=cookie_value) from ClassX video details."""
+    if not isinstance(video_data, dict):
+        return ""
+    ck = str(video_data.get("cookie_key") or "").strip()
+    cv = str(video_data.get("cookie_value") or "").strip()
+    if not ck or not cv or ck.lower() in ("none", "null", "0") or cv.lower() in ("none", "null", "0"):
+        return ""
+    if ":" in cv:
+        dec_cv = decrypt(cv)
+        if dec_cv:
+            cv = dec_cv.strip()
+    return f"{ck}={cv}"
+
+
 async def resolve_single_video_url(
-    session, api_base, batch_id, video_id, headers, item_data=None, preferred_resolution: str = "best"
+    session,
+    api_base,
+    batch_id,
+    video_id,
+    headers,
+    item_data=None,
+    preferred_resolution: str = "best",
+    extra_meta: dict | None = None,
 ) -> str:
     """Fetches full video details from ClassX/AppX video endpoints and merges fallback URLs."""
     collected_urls = []
@@ -409,6 +436,10 @@ async def resolve_single_video_url(
                 collected_urls.append(p)
 
     if item_data:
+        if extra_meta is not None and not extra_meta.get("cookie"):
+            c_hdr = _extract_cookie_header(item_data)
+            if c_hdr:
+                extra_meta["cookie"] = c_hdr
         _add_urls(extract_best_video_url(item_data, preferred_resolution=preferred_resolution))
 
     # Only short-circuit from item_data if we already have an active non-DRM stream
@@ -441,6 +472,10 @@ async def resolve_single_video_url(
                 vid_data = vid_data[0]
             if isinstance(vid_data, dict) and vid_data:
                 LOGGER.info(f"[VideoDetails Keys] id={video_id} keys={list(vid_data.keys())[:25]}")
+                if extra_meta is not None and not extra_meta.get("cookie"):
+                    c_hdr = _extract_cookie_header(vid_data)
+                    if c_hdr:
+                        extra_meta["cookie"] = c_hdr
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
                 if _has_active_non_drm(collected_urls):
                     break
@@ -981,8 +1016,16 @@ async def _enqueue_content_items(
                 stats["stopped"] = True
                 return
 
+            vid_meta: dict = {}
             final_vid_url = await resolve_single_video_url(
-                session, api_base, batch_id, video_id, headers, item_data=item, preferred_resolution=resolution
+                session,
+                api_base,
+                batch_id,
+                video_id,
+                headers,
+                item_data=item,
+                preferred_resolution=resolution,
+                extra_meta=vid_meta,
             )
             if final_vid_url:
                 stats["scanned"] += 1
@@ -992,6 +1035,7 @@ async def _enqueue_content_items(
                     "type": "video",
                     "video_id": video_id,
                     "resolution": resolution,
+                    "cookie": vid_meta.get("cookie", ""),
                     "chapterName": forum_chapter,
                     "topicName": item_trail,
                     "subjectName": clean_subject,

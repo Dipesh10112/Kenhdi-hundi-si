@@ -98,7 +98,9 @@ def _find_downloaded_file(save_dir: str, video_name: str) -> str | None:
     return None
 
 
-def _build_classx_header_profiles(stream_url: str, api_base: str = "") -> list[tuple[dict, str, str]]:
+def _build_classx_header_profiles(
+    stream_url: str, api_base: str = "", cookie: str = ""
+) -> list[tuple[dict, str, str]]:
     """Build ordered header profiles (App Web Referer -> web.classx.co.in -> okhttp mobile) for ClassX CDNs."""
     ua = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -106,6 +108,7 @@ def _build_classx_header_profiles(stream_url: str, api_base: str = "") -> list[t
     )
     profiles = []
     seen_refs = set()
+    clean_cookie = str(cookie or "").strip()
 
     def _add_web_profile(origin_url: str):
         origin_clean = origin_url.rstrip("/")
@@ -125,6 +128,9 @@ def _build_classx_header_profiles(stream_url: str, api_base: str = "") -> list[t
             f"Origin: {origin_clean}\r\n"
             f"Accept: */*\r\n"
         )
+        if clean_cookie:
+            h_dict["Cookie"] = clean_cookie
+            h_str += f"Cookie: {clean_cookie}\r\n"
         profiles.append((h_dict, h_str, ref))
 
     match = re.search(r"/videos/([a-zA-Z0-9_-]+)-data/", stream_url)
@@ -156,13 +162,16 @@ def _build_classx_header_profiles(stream_url: str, api_base: str = "") -> list[t
         "source: website\r\n"
         "Accept: */*\r\n"
     )
+    if clean_cookie:
+        mobile_dict["Cookie"] = clean_cookie
+        mobile_str += f"Cookie: {clean_cookie}\r\n"
     profiles.append((mobile_dict, mobile_str, ""))
     return profiles
 
 
-def _build_classx_headers(stream_url: str, api_base: str = "") -> tuple[dict, str, str]:
+def _build_classx_headers(stream_url: str, api_base: str = "", cookie: str = "") -> tuple[dict, str, str]:
     """Return primary header profile for ClassX v2 / AppX CDN."""
-    return _build_classx_header_profiles(stream_url, api_base=api_base)[0]
+    return _build_classx_header_profiles(stream_url, api_base=api_base, cookie=cookie)[0]
 
 
 def _ordered_quality_list(resolution: str = "best") -> tuple[str, ...]:
@@ -342,7 +351,7 @@ async def _run_fast_ytdlp(
     origin_val = headers_dict.get("Origin", "")
     origin_flag = f'--add-header "Origin:{origin_val}" ' if origin_val else ''
     extra_hdrs = ""
-    for hk in ("Client-Service", "Auth-Key", "source"):
+    for hk in ("Client-Service", "Auth-Key", "source", "Cookie"):
         if headers_dict.get(hk):
             extra_hdrs += f'--add-header "{hk}:{headers_dict[hk]}" '
 
@@ -415,7 +424,7 @@ async def _run_ffmpeg_hls(
     return False, err
 
 
-async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best", api_base=""):
+async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best", api_base="", cookie=""):
     try:
         video_name = await sanitize_name(name)
         os.makedirs(save_dir, exist_ok=True)
@@ -436,7 +445,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if "*" in raw_url and not is_yt:
                 clean_url, dec_key = raw_url.split("*", 1)
 
-            header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base)
+            header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base, cookie=cookie)
 
             if is_yt:
                 h_dict, h_str, ref = header_profiles[0]
