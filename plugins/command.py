@@ -285,14 +285,15 @@ async def del_batch_cmd(client, message):
         return await message.reply_text(f"❌ <b>Batch ID <code>{batch_id}</code> not found in your saved batches.</b>")
 
     if db_instance.is_admin(uid):
-        res = await delete_batch_data(batch_id)
+        res = await delete_batch_data(batch_id, bot=client)
         await message.reply_text(
             f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
             f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
             f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
             f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
+            f"🪵 <b>Log Cache Cleared:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
             f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>\n\n"
-            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se hat gaya hai.</i>"
+            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se (Log Group cache samet) hat gaya hai.</i>"
         )
     else:
         request_stop_batch(batch_id)

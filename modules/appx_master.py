@@ -801,7 +801,7 @@ async def add_batch(bot, m, api, app_name):
             if (existing_raw and db_instance.is_batch_visible(chat_id, existing_raw))
             else None
         )
-        if existing_raw and not existing and str(existing_raw.get("group_id") or "").strip() != str(group_id).strip():
+        if existing_raw and not existing:
             force_reupload = True
 
         if existing:
@@ -930,6 +930,7 @@ async def add_batch(bot, m, api, app_name):
             userid=userid,
             status_msg=group_status_msg,
             force_reupload=force_reupload,
+            use_log_cache=bool(existing),
         )
 
     except apnaex_extractor.RateLimitError:

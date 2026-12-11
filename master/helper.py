@@ -557,7 +557,7 @@ async def sanitize_name(name):
     return name if name else "untitled"
 
 
-async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None):
+async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None):
     thumb = None
     try:
         if thumbs:
@@ -602,7 +602,7 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
             send_kwargs["message_thread_id"] = int(source_thread)
 
         source_msg = await bot.send_video(**send_kwargs)
-        await db_instance.save_msg_id(url, source_msg.id)
+        await db_instance.save_msg_id(url, source_msg.id, course_id=course_id)
 
         if has_log_group:
             main_kwargs = {"chat_id": int(chat_id)}

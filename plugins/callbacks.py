@@ -417,12 +417,13 @@ async def cb_batch_manager(client, query):
             return
 
         if db_instance.is_admin(uid):
-            res = await delete_batch_data(cid)
+            res = await delete_batch_data(cid, bot=client)
             await query.message.edit_text(
                 f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
                 f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
                 f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
+                f"🪵 <b>Log Cache Cleared:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
                 f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>",
                 reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list")], [KB("🏠 Home", callback_data="home")]]),
             )

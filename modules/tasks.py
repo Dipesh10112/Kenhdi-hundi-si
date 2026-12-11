@@ -88,24 +88,36 @@ def request_stop_batch(course_id=None) -> list[str]:
     return stopped
 
 
-async def delete_batch_data(course_id, chat_id=None) -> dict:
-    """Stop batch, wipe DB records & topic cache, and remove local temp folder."""
+async def delete_batch_data(course_id, chat_id=None, bot=None) -> dict:
+    """Stop batch, wipe DB records, log cache (msg_logs), Telegram log topics/messages, & temp folder."""
     cid = str(course_id).strip()
     request_stop_batch(cid)
     res = await db_instance.delete_batch_completely(cid, chat_id=chat_id)
 
-    target_chat = res.get("chat_id")
-    if target_chat:
-        stale_keys = [k for k in TOPIC_MEM_CACHE if k.startswith(f"{target_chat}:")]
-        for k in stale_keys:
+    chats_to_clear = [c for c in (res.get("chat_id"), res.get("log_chat")) if c]
+    for target_chat in chats_to_clear:
+        for k in [k for k in TOPIC_MEM_CACHE if k.startswith(f"{target_chat}:")]:
             TOPIC_MEM_CACHE.pop(k, None)
-        thumb_keys = [k for k in TOPIC_THUMB_POSTED if k.startswith(f"{target_chat}:")]
-        for k in thumb_keys:
+        for k in [k for k in TOPIC_THUMB_POSTED if k.startswith(f"{target_chat}:")]:
             TOPIC_THUMB_POSTED.discard(k)
-        header_keys = [k for k in TOPIC_HEADER_POSTED if k.startswith(f"{target_chat}:")]
-        for k in header_keys:
+        for k in [k for k in TOPIC_HEADER_POSTED if k.startswith(f"{target_chat}:")]:
             TOPIC_HEADER_POSTED.discard(k)
         CHANNEL_LAST_TOPIC.pop(str(target_chat), None)
+
+    log_chat = res.get("log_chat")
+    if bot and log_chat:
+        for ltid in res.get("log_topic_ids") or []:
+            try:
+                await bot.delete_forum_topic(int(log_chat), int(ltid))
+            except Exception:
+                pass
+        log_msg_ids = res.get("log_msg_ids") or []
+        for idx in range(0, len(log_msg_ids), 100):
+            chunk = log_msg_ids[idx : idx + 100]
+            try:
+                await bot.delete_messages(int(log_chat), chunk)
+            except Exception:
+                pass
 
     save_dir = os.path.join("downloads", cid)
     try:
@@ -560,11 +572,11 @@ async def _get_or_create_log_batch_topic(bot, course_name: str, course_id) -> in
     return await _get_or_create_forum_topic(bot, log_chat, topic_title)
 
 
-async def _copy_to_log_group(bot, prog, primary_url: str, log_forum_id: int | None = None):
+async def _copy_to_log_group(bot, prog, primary_url: str, log_forum_id: int | None = None, course_id=None):
     """Copy uploaded document/media to LOG_CHANNEL inside the batch's forum topic."""
     log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
     if not log_chat:
-        await db_instance.save_msg_id(primary_url, prog.id)
+        await db_instance.save_msg_id(primary_url, prog.id, course_id=course_id)
         return
     try:
         copy_kwargs = {}
@@ -572,13 +584,13 @@ async def _copy_to_log_group(bot, prog, primary_url: str, log_forum_id: int | No
             copy_kwargs["message_thread_id"] = int(log_forum_id)
         log_msg = await prog.copy(int(log_chat), **copy_kwargs)
         if log_msg:
-            await db_instance.save_msg_id(primary_url, log_msg.id)
+            await db_instance.save_msg_id(primary_url, log_msg.id, course_id=course_id)
     except Exception:
         if log_forum_id:
             try:
                 log_msg = await prog.copy(int(log_chat))
                 if log_msg:
-                    await db_instance.save_msg_id(primary_url, log_msg.id)
+                    await db_instance.save_msg_id(primary_url, log_msg.id, course_id=course_id)
             except Exception:
                 pass
 
@@ -772,6 +784,7 @@ async def process_single_item(
     forum_id: int | None = None,
     force_reupload: bool = False,
     log_forum_id: int | None = None,
+    use_log_cache: bool = True,
 ):
     raw_name = url_data.get("name", "Untitled")
     name = await _maybe_await(helper.sanitize_name(raw_name))
@@ -894,17 +907,19 @@ async def process_single_item(
         if not force_reupload and await db_instance.is_file_uploaded(course_id, primary_url):
             return True
 
-        success = await logdb.check_and_send_from_db(
-            bot,
-            primary_url,
-            int(chat_id),
-            video_caption,
-            pdf_caption,
-            counters["pdf"],
-            counters["video"],
-            target_thread_id,
-            is_pdf=(file_type in ("pdf", "quiz_html")),
-        )
+        success = False
+        if use_log_cache:
+            success = await logdb.check_and_send_from_db(
+                bot,
+                primary_url,
+                int(chat_id),
+                video_caption,
+                pdf_caption,
+                counters["pdf"],
+                counters["video"],
+                target_thread_id,
+                is_pdf=(file_type in ("pdf", "quiz_html")),
+            )
         if success:
             await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
             if file_type in ("pdf", "quiz_html"):
@@ -933,7 +948,7 @@ async def process_single_item(
                 if target_thread_id and int(target_thread_id) > 1:
                     yt_kwargs["message_thread_id"] = int(target_thread_id)
                 sent_msg = await bot.send_message(**yt_kwargs)
-                await db_instance.save_msg_id(primary_url, sent_msg.id)
+                await db_instance.save_msg_id(primary_url, sent_msg.id, course_id=course_id)
                 await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
                 counters["video"] += 1
                 await asyncio.sleep(1.0)
@@ -973,6 +988,7 @@ async def process_single_item(
                         thumb,
                         progress_cb=progress_cb,
                         log_forum_id=log_forum_id,
+                        course_id=course_id,
                     )
                     if sent_msg:
                         await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
@@ -1034,7 +1050,7 @@ async def process_single_item(
                     if target_thread_id and int(target_thread_id) > 1:
                         pdf_send_kwargs["message_thread_id"] = int(target_thread_id)
                     prog = await bot.send_document(**pdf_send_kwargs)
-                    await _copy_to_log_group(bot, prog, primary_url, log_forum_id)
+                    await _copy_to_log_group(bot, prog, primary_url, log_forum_id, course_id=course_id)
 
                     await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
                     counters["pdf"] += 1
@@ -1087,7 +1103,7 @@ async def process_single_item(
                 if target_thread_id and int(target_thread_id) > 1:
                     quiz_send_kwargs["message_thread_id"] = int(target_thread_id)
                 prog = await bot.send_document(**quiz_send_kwargs)
-                await _copy_to_log_group(bot, prog, primary_url, log_forum_id)
+                await _copy_to_log_group(bot, prog, primary_url, log_forum_id, course_id=course_id)
 
                 await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
                 counters["pdf"] += 1
@@ -1123,7 +1139,14 @@ async def process_single_item(
 
 
 async def start_live_stream_batch(
-    bot, course_id, api_base, token, userid, status_msg=None, force_reupload: bool = False
+    bot,
+    course_id,
+    api_base,
+    token,
+    userid,
+    status_msg=None,
+    force_reupload: bool = False,
+    use_log_cache: bool = True,
 ):
     """
     Main Sequential Live Stream Entrypoint:
@@ -1351,6 +1374,7 @@ async def start_live_stream_batch(
                     forum_id=forum_id,
                     force_reupload=force_reupload,
                     log_forum_id=log_forum_id,
+                    use_log_cache=use_log_cache,
                 )
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")
