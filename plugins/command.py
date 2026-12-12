@@ -13,6 +13,7 @@ from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
 from constant import msg
+from constant.buttom import get_contact_button
 from master.database import db_instance
 from modules.tasks import (
     start_live_stream_batch,
@@ -48,15 +49,7 @@ def _extract_userid_from_jwt(token: str) -> str:
 
 
 def _get_contact_button() -> KB:
-    admin_username = getattr(Config, "ADMIN_USERNAME", "").strip().lstrip("@")
-    if admin_username:
-        return KB("💬 Contact Admin", url=f"https://t.me/{admin_username}")
-
-    admin_id = getattr(Config, "ADMIN_ID", None) or getattr(Config, "OWNER_ID", None)
-    if admin_id and str(admin_id).isdigit():
-        return KB("💬 Contact Admin", url=f"tg://user?id={admin_id}")
-
-    return KB("💬 Contact Admin", url="https://t.me/Telegram")
+    return get_contact_button()
 
 
 # ==========================================
@@ -130,7 +123,10 @@ async def help_msg(client, message):
 @Client.on_message(filters.command(["stop", "cancel"]), group=-1)
 async def stop_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
+        await message.reply_text(
+            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            reply_markup=KM([[get_contact_button()]]),
+        )
         return
 
     parts = message.text.split()
@@ -170,7 +166,10 @@ def _is_batch_visible(user_id: int, b: dict | None) -> bool:
 @Client.on_message(filters.command(["reupload", "resend", "recover"]), group=-1)
 async def reupload_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
+        await message.reply_text(
+            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            reply_markup=KM([[get_contact_button()]]),
+        )
         return
 
     uid = message.from_user.id
@@ -258,7 +257,10 @@ async def reupload_batch_cmd(client, message):
 @Client.on_message(filters.command(["delbatch", "deletebatch"]) & filters.private, group=-1)
 async def del_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
+        await message.reply_text(
+            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            reply_markup=KM([[get_contact_button()]]),
+        )
         return
 
     uid = message.from_user.id
@@ -310,7 +312,10 @@ async def del_batch_cmd(client, message):
 @Client.on_message(filters.command(["autoupload", "schedule", "setschedule"]), group=-1)
 async def auto_upload_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
+        await message.reply_text(
+            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            reply_markup=KM([[get_contact_button()]]),
+        )
         return
 
     from plugins.callbacks import apply_schedule_and_format, get_schedule_selector_keyboard

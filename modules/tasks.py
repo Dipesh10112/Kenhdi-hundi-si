@@ -975,7 +975,7 @@ async def process_single_item(
                 )
                 yt_kwargs = dict(
                     chat_id=int(chat_id),
-                    text=msg.YT_VIDEO_CAPTION + f"\n\n📚 <b>Subject:</b> {html.escape(subjectname)}\n🗂 <b>Topic:</b> {html.escape(topicname)}\n<b>{html.escape(name)}</b>",
+                    text=msg.YT_VIDEO_CAPTION + f"\n\n📖 <b>Subject:</b> {html.escape(subjectname)}\n📂 <b>Topic:</b> {html.escape(topicname)}\n📌 <b>{html.escape(name)}</b>",
                     reply_markup=kb,
                 )
                 if target_thread_id and int(target_thread_id) > 1:
@@ -1008,7 +1008,7 @@ async def process_single_item(
                     if progress_cb:
                         await progress_cb(
                             f"⬆️ <b>Uploading Video:</b> [{_make_file_bar(0)}] <b>0.0%</b>\n"
-                            f"📦 <code>{helper._format_bytes(os.path.getsize(filename))}</code> • Starting upload..."
+                            f"📦 <code>{helper._format_bytes(os.path.getsize(filename))}</code> • 🚀 Starting upload..."
                         )
                     sent_msg = await helper.send_vid(
                         bot,
@@ -1216,14 +1216,15 @@ async def start_live_stream_batch(
     if status_msg:
         ephemeral_msgs.append(status_msg)
 
+    mode_icon = "♻️" if force_reupload else "⚡"
     mode_label = "FULL RE-UPLOAD / RECOVERY" if force_reupload else "LIVE STREAM"
     if not status_msg and chat_id:
         try:
             status_msg = await bot.send_message(
                 int(chat_id),
-                f"⚡ <b>{DEV_BRAND} — {mode_label}</b>\n\n"
+                f"{mode_icon} <b>{DEV_BRAND} — {mode_label}</b>\n\n"
                 f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
-                f"🔄 <b>Status:</b> Scanning lectures & uploading live...\n\n"
+                f"🔍 <b>Status:</b> Scanning lectures & uploading live...\n\n"
                 f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
             )
             ephemeral_msgs.append(status_msg)
@@ -1234,9 +1235,9 @@ async def start_live_stream_batch(
     stats = {"scanned": 0, "scan_done": False, "rate_limited": None, "stopped": False}
     counters = {"video": 0, "pdf": 0, "failed": 0, "processed": 0}
     live_state = {
-        "subject": "Scanning...",
-        "topic": "Initializing...",
-        "title": "Initializing...",
+        "subject": "🔍 Scanning...",
+        "topic": "⚙️ Initializing...",
+        "title": "⏳ Initializing...",
         "action": "⏳ Waiting for queue...",
         "active_topic_id": None,
         "topic_status_msg": None,
@@ -1259,24 +1260,25 @@ async def start_live_stream_batch(
         overall_pct = (counters["processed"] / total_scanned * 100) if total_scanned > 0 else 0.0
         overall_bar = _make_overall_bar(overall_pct)
         elapsed_str = _format_duration(time.time() - start_time)
-        scan_state = "Completed ✅" if stats["scan_done"] else f"Scanning ({stats['scanned']}) 🔍"
-        header_tag = "♻️ FULL RECOVERY" if force_reupload else "⚡ LIVE STREAM"
+        scan_state = "✅ Completed" if stats["scan_done"] else f"🔍 Scanning ({stats['scanned']})"
+        header_icon = "♻️" if force_reupload else "⚡"
+        header_label = "FULL RECOVERY" if force_reupload else "LIVE STREAM"
 
         return (
-            f"{header_tag[:2]} <b>{DEV_BRAND} — {header_tag[2:].strip()}</b>\n\n"
+            f"{header_icon} <b>{DEV_BRAND} — {header_label}</b>\n\n"
             f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
             f"📊 <b>Overall:</b> [{overall_bar}] <b>{overall_pct:.1f}%</b> (<code>{counters['processed']}/{total_scanned}</code>)\n"
-            f"⏱ <b>Elapsed:</b> <code>{elapsed_str}</code> • 📡 <b>Scanner:</b> {scan_state}\n\n"
+            f"⏱️ <b>Elapsed:</b> <code>{elapsed_str}</code> • 📡 <b>Scanner:</b> {scan_state}\n\n"
             f"<blockquote>"
-            f"📂 <b>Subject:</b> {html.escape(str(live_state['subject']))}\n"
-            f"🗂 <b>Topic:</b> {html.escape(str(live_state['topic']))}\n"
-            f"📄 <b>File:</b> <code>{html.escape(str(live_state['title']))}</code>\n"
+            f"📖 <b>Subject:</b> {html.escape(str(live_state['subject']))}\n"
+            f"📂 <b>Topic:</b> {html.escape(str(live_state['topic']))}\n"
+            f"📌 <b>File:</b> <code>{html.escape(str(live_state['title']))}</code>\n"
             f"{live_state['action']}"
             f"</blockquote>\n\n"
             f"🎥 <b>Videos:</b> <code>{counters['video']}</code> | "
             f"📄 <b>PDFs/Quizzes:</b> <code>{counters['pdf']}</code> | "
             f"❌ <b>Skipped:</b> <code>{counters['failed']}</code>\n"
-            f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+            f"🛠️ <i>Developer: <b>{DEV_BRAND}</b></i>"
         )
 
     async def render_status_card(force: bool = False):
@@ -1381,7 +1383,7 @@ async def start_live_stream_batch(
             live_state["subject"] = subj
             live_state["topic"] = topc
             live_state["title"] = item.get("name", "Untitled")[:50]
-            live_state["action"] = "⏳ Checking cache / preparing..."
+            live_state["action"] = "🔍 Checking cache / preparing..."
             await render_status_card(force=True)
 
             try:

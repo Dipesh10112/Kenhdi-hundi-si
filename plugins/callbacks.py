@@ -14,6 +14,7 @@ from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
 from constant import msg
+from constant.buttom import get_contact_button
 from master.database import db_instance
 from modules.appx_master import add_batch
 from modules.tasks import (
@@ -29,15 +30,7 @@ _CACHED_APPS: list[dict] = []
 
 
 def _get_contact_button() -> KB:
-    admin_username = getattr(Config, "ADMIN_USERNAME", "").strip().lstrip("@")
-    if admin_username:
-        return KB("💬 Contact Admin", url=f"https://t.me/{admin_username}")
-
-    admin_id = getattr(Config, "ADMIN_ID", None) or getattr(Config, "OWNER_ID", None)
-    if admin_id and str(admin_id).isdigit():
-        return KB("💬 Contact Admin", url=f"tg://user?id={admin_id}")
-
-    return KB("💬 Contact Admin", url="https://t.me/Telegram")
+    return get_contact_button()
 
 
 async def _check_cb_auth(query) -> bool:
@@ -516,7 +509,7 @@ async def cb_batch_manager(client, query):
                     KB("♻️ Full Re-Upload", callback_data=f"batch_action:reupload:{cid}"),
                 ],
                 [
-                    KB("🎞 Resolution", callback_data=f"batch_action:resolution:{cid}"),
+                    KB("🎞️ Resolution", callback_data=f"batch_action:resolution:{cid}"),
                     KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
                 ],
                 [

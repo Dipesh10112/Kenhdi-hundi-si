@@ -128,42 +128,42 @@ CONFIRM_CONFIG = """✅ <b>Batch Configuration Saved!</b>
 # ==========================================
 FIXED_VIDEO_CAPTION = (
     "╭━━━━━━━━━━━╮\n"
-    "<b>VIDEO ID: {file_id}</b>\n"
+    "<b>🎥 VIDEO ID: {file_id}</b>\n"
     "╰━━━━━━━━━━━╯\n\n"
-    "<b>Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
     "<blockquote>"
-    "<b>Topic Name :</b> {topic}\n\n"
-    "<b>Subject Name :</b> {subject}\n\n"
-    "<b>Batch Name :</b> {batch}"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
     "</blockquote>\n\n"
-    "<b>Downloaded by:</b> {downloaded_by}"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
 )
 
 FIXED_PDF_CAPTION = (
     "╭━━━━━━━━━━━╮\n"
-    "<b>FILE ID: {file_id}</b>\n"
+    "<b>📄 FILE ID: {file_id}</b>\n"
     "╰━━━━━━━━━━━╯\n\n"
-    "<b>Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
     "<blockquote>"
-    "<b>Topic Name :</b> {topic}\n\n"
-    "<b>Subject Name :</b> {subject}\n\n"
-    "<b>Batch Name :</b> {batch}"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
     "</blockquote>\n\n"
-    "<b>Downloaded by:</b> {downloaded_by}"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
 )
 
 FIXED_QUIZ_CAPTION = (
     "╭━━━━━━━━━━━╮\n"
-    "<b>HTML ID: {file_id}</b>\n"
+    "<b>📝 HTML ID: {file_id}</b>\n"
     "╰━━━━━━━━━━━╯\n\n"
-    "<b>Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
     "<blockquote>"
-    "<b>Topic Name :</b> {topic}\n\n"
-    "<b>Subject Name :</b> {subject}\n\n"
-    "<b>Batch Name :</b> {batch}\n\n"
-    "<b>Quiz Details :</b> {quiz_details}"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}\n\n"
+    "<b>🧠 Quiz Details :</b> {quiz_details}"
     "</blockquote>\n\n"
-    "<b>Downloaded by:</b> {downloaded_by}"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
 )
 
 CAPTION_STYLES = {

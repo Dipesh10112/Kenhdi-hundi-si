@@ -5,6 +5,8 @@ Supports instant copy from Log Channel cache or fresh download, plus optional ne
 import asyncio
 import html
 from pyrogram import Client, filters
+from pyrogram.types import InlineKeyboardMarkup as KM
+from constant.buttom import get_contact_button
 from master.database import db_instance
 from modules.tasks import start_live_stream_batch, ACTIVE_BATCHES
 from modules.appx_master import get_user_id
@@ -13,7 +15,10 @@ from modules.appx_master import get_user_id
 @Client.on_message(filters.command(["reupload", "resend", "recover"]))
 async def reupload_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
+        await message.reply_text(
+            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            reply_markup=KM([[get_contact_button()]]),
+        )
         return
 
     uid = message.from_user.id

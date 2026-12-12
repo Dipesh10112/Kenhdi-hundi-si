@@ -6,10 +6,36 @@ from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as K
 from config import Config
 
 
+def get_contact_url() -> str:
+    """Resolve Contact Admin URL from env Config.USERLINK with sensible fallbacks."""
+    userlink = str(getattr(Config, "USERLINK", "") or "").strip()
+    if userlink:
+        if userlink.startswith(("http://", "https://", "tg://")):
+            return userlink
+        if userlink.lower().startswith("t.me/"):
+            return f"https://{userlink}"
+        return f"https://t.me/{userlink.lstrip('@')}"
+
+    admin_username = str(getattr(Config, "ADMIN_USERNAME", "") or "").strip().lstrip("@")
+    if admin_username:
+        return f"https://t.me/{admin_username}"
+
+    admin_id = getattr(Config, "ADMIN_ID", None) or getattr(Config, "OWNER_ID", None)
+    if admin_id and str(admin_id).isdigit():
+        return f"tg://user?id={admin_id}"
+
+    return "https://t.me/Telegram"
+
+
+def get_contact_button(label: str = "💬 Contact Admin") -> KB:
+    """Inline button pointing to the configured USERLINK/Contact Admin URL."""
+    return KB(label, url=get_contact_url())
+
+
 def contact():
     """Contact/support keyboard."""
     keyboard = KM([
-        [KB("📞 Contact Admin", url=Config.USERLINK)],
+        [get_contact_button("📞 Contact Admin")],
         [KB("📺 Tutorial", url=Config.TUTORIAL_VIDEO)],
         [KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]
     ])
@@ -23,7 +49,7 @@ def help_keyboard():
         [KB("📊 My Batches", callback_data="show_batch")],
         [KB("⚙️ Manage Batch", callback_data="manage_batch")],
         [KB("🗑️ Delete Batch", callback_data="delete_batch")],
-        [KB("📞 Contact", url=Config.USERLINK)],
+        [get_contact_button("📞 Contact")],
         [KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]
     ])
     return keyboard
