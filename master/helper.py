@@ -133,6 +133,10 @@ def _build_classx_header_profiles(
             h_str += f"Cookie: {clean_cookie}\r\n"
         profiles.append((h_dict, h_str, ref))
 
+    is_drm_stream = ("/drm/" in stream_url.lower() or "drm-hls" in stream_url.lower())
+    if is_drm_stream:
+        _add_web_profile("https://appx-play.akamai.net.in")
+
     match = re.search(r"/videos/([a-zA-Z0-9_-]+)-data/", stream_url)
     if match:
         _add_web_profile(f"https://{match.group(1)}.classx.co.in")
@@ -147,6 +151,8 @@ def _build_classx_header_profiles(
             _add_web_profile(f"https://{host}")
 
     _add_web_profile("https://web.classx.co.in")
+    if not is_drm_stream:
+        _add_web_profile("https://appx-play.akamai.net.in")
 
     mobile_dict = {
         "User-Agent": "okhttp/4.9.1",
@@ -228,7 +234,11 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
             if mh != base_host:
                 mirror_hosts.append(mh)
     elif "transcoded-recordings.classx.co.in" in netloc_lower or "appx-recordings-mcdn.akamai.net.in" in netloc_lower:
-        for mh in ("https://appx-recordings-mcdn.akamai.net.in",) + _VIDEO_MIRRORS:
+        if "appx-recordings-mcdn.akamai.net.in" in netloc_lower and query:
+            urls.append(f"https://transcoded-recordings.classx.co.in{path}{query}")
+            if path.lower().endswith(".m3u8.m3u8"):
+                urls.append(f"https://transcoded-recordings.classx.co.in{path[:-5]}{query}")
+        for mh in ("https://appx-recordings-mcdn.akamai.net.in", "https://transcoded-recordings.classx.co.in") + _VIDEO_MIRRORS:
             if mh != base_host:
                 mirror_hosts.append(mh)
 
@@ -322,8 +332,7 @@ async def _verify_working_candidate_urls(
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             for c_idx, cand in enumerate(candidate_urls):
                 is_direct_media = cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm", ".ts"))
-                profiles_to_try = header_profiles
-                tried_mobile_fallback = False
+                profiles_to_try = header_profiles if c_idx < 2 else [header_profiles[0], header_profiles[-1]] if len(header_profiles) > 1 else header_profiles
                 for p_idx, (h_dict, h_str, ref) in enumerate(profiles_to_try):
                     probe_headers = {**h_dict, "Range": "bytes=0-512"} if is_direct_media else dict(h_dict)
                     try:
@@ -339,20 +348,9 @@ async def _verify_working_candidate_urls(
                             if resp.status in (401, 403):
                                 non_404_status = last_status
                                 continue
-                            # For top 3 candidates, also test mobile okhttp profile once if web Referer returned 404
-                            if c_idx < 3 and not tried_mobile_fallback and len(profiles_to_try) > 1:
-                                tried_mobile_fallback = True
-                                m_dict, m_str, m_ref = profiles_to_try[-1]
-                                if m_dict is not h_dict:
-                                    m_probe = {**m_dict, "Range": "bytes=0-512"} if is_direct_media else dict(m_dict)
-                                    async with session.get(cand, headers=m_probe, allow_redirects=True) as m_resp:
-                                        m_ctype = m_resp.headers.get("Content-Type", "").lower()
-                                        if m_resp.status in (200, 206) and "text/html" not in m_ctype:
-                                            LOGGER.info(f"[URL Probe OK (Mobile)] HTTP {m_resp.status} -> {cand[:140]}")
-                                            valid_hits.append((cand, m_dict, m_str, m_ref))
-                                            return valid_hits, f"HTTP {m_resp.status}"
-                                        if m_resp.status in (401, 403):
-                                            non_404_status = f"HTTP {m_resp.status}"
+                            # Google-Edge-Cache returns 404 on wrong Referer; try remaining profiles on top candidates.
+                            if c_idx < 2:
+                                continue
                             break
                     except Exception as e:
                         last_status = f"{type(e).__name__}"
@@ -494,6 +492,51 @@ async def _run_ffmpeg_hls(
     return False, err
 
 
+async def _download_from_hits(
+    verified_hits: list[tuple[str, dict, str, str]],
+    save_dir: str,
+    video_name: str,
+    output_path: str,
+    progress_cb=None,
+    resolution: str = "best",
+    dec_key: str = "",
+    is_yt: bool = False,
+) -> tuple[str | None, str]:
+    """Run Stage 1 (yt-dlp 16x) then Stage 2 (ffmpeg HLS) across verified candidate hits."""
+    last_err = ""
+    for cand, h_dict, h_str, ref in verified_hits[:4]:
+        found, err = await _run_fast_ytdlp(
+            cand,
+            save_dir,
+            video_name,
+            output_path,
+            h_dict,
+            ref,
+            progress_cb=progress_cb,
+            resolution=resolution,
+        )
+        if found:
+            if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
+                _xor_decrypt_video_file(found, dec_key)
+            LOGGER.info(f"[yt-dlp-16x] Downloaded: {video_name} ({os.path.getsize(found)} bytes)")
+            return found, ""
+        last_err = err
+        LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[:150]}")
+
+    if not is_yt:
+        for cand, h_dict, h_str, ref in verified_hits[:4]:
+            ok, err = await _run_ffmpeg_hls(
+                cand, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
+            )
+            if ok:
+                if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
+                    _xor_decrypt_video_file(output_path, dec_key)
+                LOGGER.info(f"[ffmpeg-hls] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
+                return output_path, ""
+            last_err = err
+    return None, last_err
+
+
 async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best", api_base="", cookie=""):
     try:
         video_name = await sanitize_name(name)
@@ -506,6 +549,24 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             return None
 
         last_err = ""
+
+        # Fast-path: probe each fallback entry's direct URL first before exhausting 32 mirror mutations on entry #0
+        if len(raw_url_list) > 1:
+            for raw_url in raw_url_list:
+                is_yt = ("youtube.com" in raw_url or "youtu.be" in raw_url)
+                if is_yt:
+                    continue
+                c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
+                h_profs = _build_classx_header_profiles(c_url, api_base=api_base, cookie=cookie)
+                fast_hits, _ = await _verify_working_candidate_urls([c_url], h_profs)
+                if fast_hits:
+                    downloaded, err = await _download_from_hits(
+                        fast_hits, save_dir, video_name, output_path,
+                        progress_cb=progress_cb, resolution=resolution, dec_key=d_key, is_yt=False,
+                    )
+                    if downloaded:
+                        return downloaded
+                    last_err = err
 
         for raw_url in raw_url_list:
             is_yt = ("youtube.com" in raw_url or "youtu.be" in raw_url)
@@ -533,38 +594,13 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     else:
                         continue
 
-            # --- STAGE 1 (PRIMARY): 16-Thread Concurrent yt-dlp / aria2c ---
-            for cand, h_dict, h_str, ref in verified_hits[:4]:
-                found, err = await _run_fast_ytdlp(
-                    cand,
-                    save_dir,
-                    video_name,
-                    output_path,
-                    h_dict,
-                    ref,
-                    progress_cb=progress_cb,
-                    resolution=resolution,
-                )
-                if found:
-                    if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
-                        _xor_decrypt_video_file(found, dec_key)
-                    LOGGER.info(f"[yt-dlp-16x] Downloaded: {video_name} ({os.path.getsize(found)} bytes)")
-                    return found
-                last_err = err
-                LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[:150]}")
-
-            # --- STAGE 2 (FALLBACK): Direct ffmpeg HLS / AES-128 ---
-            if not is_yt:
-                for cand, h_dict, h_str, ref in verified_hits[:4]:
-                    ok, err = await _run_ffmpeg_hls(
-                        cand, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
-                    )
-                    if ok:
-                        if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
-                            _xor_decrypt_video_file(output_path, dec_key)
-                        LOGGER.info(f"[ffmpeg-hls] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
-                        return output_path
-                    last_err = err
+            downloaded, err = await _download_from_hits(
+                verified_hits, save_dir, video_name, output_path,
+                progress_cb=progress_cb, resolution=resolution, dec_key=dec_key, is_yt=is_yt,
+            )
+            if downloaded:
+                return downloaded
+            last_err = err
 
         LOGGER.error(f"All downloaders failed for {video_name} | Last Error: {last_err}")
         return None
