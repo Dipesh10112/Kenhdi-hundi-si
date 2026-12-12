@@ -172,6 +172,7 @@ async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="
                     userid=fresh_uid,
                     force_reupload=False,
                     use_log_cache=True,
+                    scheduled=True,
                 )
             except RateLimitError as rle:
                 LOGGER.warning(f"Scheduled batch {key} hit rate limit: {rle}")

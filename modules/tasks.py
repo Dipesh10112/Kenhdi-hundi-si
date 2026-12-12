@@ -14,8 +14,10 @@ import os
 import shutil
 import ssl
 import time
+from datetime import datetime
 from urllib.parse import urlparse
 import aiohttp
+import pytz
 from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from logger import LOGGER
@@ -33,6 +35,7 @@ from modules.apnaex_extractor import (
 
 DEV_BRAND = "GUTS UPLOADER"
 DEFAULT_MAX_RETRIES = 2
+IST = pytz.timezone("Asia/Kolkata")
 
 USER_HANDLE_CACHE: dict[str, str] = {}
 
@@ -398,6 +401,16 @@ async def _chat_supports_topics(bot, chat_id) -> bool:
         return False
 
 
+def _format_scheduled_update_banner() -> str:
+    """Build the clean IST date banner posted before newly uploaded scheduled classes."""
+    now_ist = datetime.now(IST)
+    return (
+        "🤖 <b>Today's Classes Updated Successfully</b> 📥\n"
+        "━━━━━━━━━━━━━━━\n"
+        f"📅 {now_ist.strftime('%A, %d %B %Y • %I:%M %p')}"
+    )
+
+
 async def _ensure_topic_header_text(
     bot,
     chat_id,
@@ -406,8 +419,10 @@ async def _ensure_topic_header_text(
     subject_name: str = "",
     forum_id: int | None = None,
     course_id="",
+    scheduled: bool = False,
+    scheduled_posted_keys: set[str] | None = None,
 ) -> None:
-    """Post Batch Name + Topic Name as a text message before the first lecture of a topic (Group & Channel)."""
+    """Post topic header (or Today's Classes Updated banner when scheduled=True) before new topic content."""
     if not chat_id:
         return
     try:
@@ -418,6 +433,26 @@ async def _ensure_topic_header_text(
     clean_topic = " ".join(str(forum_title or "General").split()).strip()
     clean_batch = " ".join(str(course_name or "Batch").split()).strip()
     clean_sub = " ".join(str(subject_name or "").split()).strip()
+
+    if scheduled:
+        target_thread = int(forum_id) if (forum_id and int(forum_id) > 1) else None
+        banner_key = f"{cid}:{target_thread}" if target_thread else f"{cid}:channel:{course_id}"
+        posted_set = scheduled_posted_keys if scheduled_posted_keys is not None else set()
+        if banner_key in posted_set:
+            return
+        lock = TOPIC_HEADER_LOCKS.setdefault(f"sched:{banner_key}", asyncio.Lock())
+        async with lock:
+            if banner_key in posted_set:
+                return
+            kwargs = dict(chat_id=cid, text=_format_scheduled_update_banner())
+            if target_thread:
+                kwargs["message_thread_id"] = target_thread
+            try:
+                await bot.send_message(**kwargs)
+                posted_set.add(banner_key)
+            except Exception as he:
+                LOGGER.warning(f"Could not post scheduled update banner for '{clean_topic}': {he}")
+        return
 
     if forum_id and int(forum_id) > 1:
         cache_key = f"{cid}:{int(forum_id)}"
@@ -787,6 +822,8 @@ async def process_single_item(
     force_reupload: bool = False,
     log_forum_id: int | None = None,
     use_log_cache: bool = True,
+    scheduled: bool = False,
+    scheduled_posted_keys: set[str] | None = None,
 ):
     raw_name = url_data.get("name", "Untitled")
     name = await _maybe_await(helper.sanitize_name(raw_name))
@@ -825,26 +862,8 @@ async def process_single_item(
         await _ensure_topic_thumbnail(
             bot, chat_id, target_thread_id, thumb, course_name, course_id
         )
-        await _ensure_topic_header_text(
-            bot,
-            chat_id,
-            course_name,
-            forum_title,
-            subject_name=subjectname,
-            forum_id=target_thread_id,
-            course_id=course_id,
-        )
     else:
         target_thread_id = None
-        await _ensure_topic_header_text(
-            bot,
-            chat_id,
-            course_name,
-            forum_title,
-            subject_name=subjectname,
-            forum_id=None,
-            course_id=course_id,
-        )
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
     seq_num = counters.get("processed", 0) or (counters.get("video", 0) + counters.get("pdf", 0) + 1)
@@ -908,6 +927,18 @@ async def process_single_item(
 
         if not force_reupload and await db_instance.is_file_uploaded(course_id, primary_url):
             return True
+
+        await _ensure_topic_header_text(
+            bot,
+            chat_id,
+            course_name,
+            forum_title,
+            subject_name=subjectname,
+            forum_id=target_thread_id,
+            course_id=course_id,
+            scheduled=scheduled,
+            scheduled_posted_keys=scheduled_posted_keys,
+        )
 
         success = False
         if use_log_cache:
@@ -1149,6 +1180,7 @@ async def start_live_stream_batch(
     status_msg=None,
     force_reupload: bool = False,
     use_log_cache: bool = True,
+    scheduled: bool = False,
 ):
     """
     Main Sequential Live Stream Entrypoint:
@@ -1213,6 +1245,7 @@ async def start_live_stream_batch(
 
     batch_key = str(course_id).strip()
     STOP_FLAGS[batch_key] = False
+    scheduled_posted_keys: set[str] = set()
     if chat_id:
         CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
@@ -1326,15 +1359,6 @@ async def start_live_stream_batch(
                 await _ensure_topic_thumbnail(
                     bot, chat_id, forum_id, thumb, course_name, course_id
                 )
-            await _ensure_topic_header_text(
-                bot,
-                chat_id,
-                course_name,
-                forum_title,
-                subject_name=subj,
-                forum_id=forum_id,
-                course_id=course_id,
-            )
 
             if forum_id and forum_id != live_state.get("active_topic_id"):
                 old_t_msg = live_state.get("topic_status_msg")
@@ -1377,6 +1401,8 @@ async def start_live_stream_batch(
                     force_reupload=force_reupload,
                     log_forum_id=log_forum_id,
                     use_log_cache=use_log_cache,
+                    scheduled=scheduled,
+                    scheduled_posted_keys=scheduled_posted_keys,
                 )
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")
@@ -1419,14 +1445,15 @@ async def start_live_stream_batch(
             pass
     elif not stats["rate_limited"]:
         await db_instance.save_batch_status(user_id, course_id, "completed")
-        try:
-            summary_msg = msg.LAST_BATCH_COMPLETED.format(course_id, course_name, counters["pdf"], counters["video"])
-            if counters["failed"] > 0 and not force_reupload:
-                summary_msg += f"\n\n⚠️ <b>Skipped Files (After Auto-Retry):</b> {counters['failed']}"
-            summary_msg += f"\n\n🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
-            await bot.send_message(int(chat_id), summary_msg)
-        except Exception:
-            pass
+        if not scheduled:
+            try:
+                summary_msg = msg.LAST_BATCH_COMPLETED.format(course_id, course_name, counters["pdf"], counters["video"])
+                if counters["failed"] > 0 and not force_reupload:
+                    summary_msg += f"\n\n⚠️ <b>Skipped Files (After Auto-Retry):</b> {counters['failed']}"
+                summary_msg += f"\n\n🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+                await bot.send_message(int(chat_id), summary_msg)
+            except Exception:
+                pass
 
     try:
         if os.path.exists(save_dir):
@@ -1462,6 +1489,7 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
 
     batch_key = str(course_id).strip()
     STOP_FLAGS[batch_key] = False
+    scheduled_posted_keys: set[str] = set()
     if chat_id:
         CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
