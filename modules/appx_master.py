@@ -26,6 +26,7 @@ from master.server import HttpxClient
 from constant import msg
 from modules import appxdata, apnaex_extractor
 from modules.tasks import start_live_stream_batch, get_resolution_selector_keyboard
+from modules.scheduler import schedule_or_reschedule_batch, parse_schedule_time, is_schedule_off
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -736,13 +737,9 @@ async def add_batch(bot, m, api, app_name):
         await _safe_delete(input3)
 
         time = None
-        if time_input.lower() != "no":
-            try:
-                h, mi = time_input.split(":")
-                int(h)
-                int(mi)
-                time = time_input
-            except Exception:
+        if not is_schedule_off(time_input):
+            time = parse_schedule_time(time_input)
+            if not time:
                 await editable1.edit_text(msg.INVALID_TIME_FORMAT)
                 return
 
@@ -889,6 +886,7 @@ async def add_batch(bot, m, api, app_name):
             selected_subjects=selected_subjects,
             resolution=resolution,
         )
+        await schedule_or_reschedule_batch(bot, course_id)
 
         # Clean up batch listing messages in PM
         for sm in sent_messages:

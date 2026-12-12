@@ -92,6 +92,8 @@ async def delete_batch_data(course_id, chat_id=None, bot=None) -> dict:
     """Stop batch, wipe DB records, log cache (msg_logs), Telegram log topics/messages, & temp folder."""
     cid = str(course_id).strip()
     request_stop_batch(cid)
+    from modules.scheduler import cancel_batch_scheduler
+    cancel_batch_scheduler(cid)
     res = await db_instance.delete_batch_completely(cid, chat_id=chat_id)
 
     chats_to_clear = [c for c in (res.get("chat_id"), res.get("log_chat")) if c]

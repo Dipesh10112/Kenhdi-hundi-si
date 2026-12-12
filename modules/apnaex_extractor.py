@@ -3891,7 +3891,7 @@ async def stream_batch_apnaex_logic(
 
 
 async def extract_batch_apnaex_logic(batch_id, api_base, token, userid):
-    queue = asyncio.Queue(maxsize=500)
+    queue = asyncio.Queue()
     stats = {"scanned": 0, "scan_done": False, "rate_limited": None, "stopped": False}
     await stream_batch_apnaex_logic(batch_id, api_base, token, userid, queue, stats)
     all_data = []

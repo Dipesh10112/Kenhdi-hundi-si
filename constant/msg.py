@@ -34,6 +34,7 @@ HELP_MSG = """<b>📖 GUTS MEDIA DOWNLOADER — HELP & COMMANDS</b>
 • <code>/stop</code> or <code>/stop &lt;batch_id&gt;</code> — Immediately stop & unlock running batch
 • <code>/reupload &lt;batch_id&gt;</code> — Re-send all lectures to same group
 • <code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code> — Forward/upload full batch to a new group
+• <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Set or disable daily IST auto-upload on saved batches
 • <code>/id</code> — Check your User ID, Chat ID & Forum Topic ID
 • <code>/legal</code> — View legal disclaimer
 

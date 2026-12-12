@@ -249,6 +249,21 @@ class Database:
             },
         )
 
+    async def update_batch_schedule(self, course_id, time_str: str | None):
+        """Persist or clear daily IST auto-upload time for an existing batch."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "time": time_str,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
     async def soft_delete_batch_for_user(self, user_id: int, course_id) -> bool:
         """Hide/remove a saved batch for a non-admin user while keeping it for admins."""
         uid = int(user_id)

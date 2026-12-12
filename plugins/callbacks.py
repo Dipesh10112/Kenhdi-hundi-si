@@ -23,6 +23,7 @@ from modules.tasks import (
     delete_batch_data,
     get_resolution_selector_keyboard,
 )
+from modules.scheduler import update_batch_schedule, get_next_run_time, is_schedule_off
 
 _CACHED_APPS: list[dict] = []
 
@@ -59,6 +60,119 @@ async def _check_cb_auth(query) -> bool:
 
 def _back_close_keyboard() -> KM:
     return KM([[KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]])
+
+
+SCHEDULE_PRESETS = ("06:00", "09:00", "12:00", "18:00", "21:00", "23:00")
+
+
+def get_schedule_selector_keyboard(
+    cid, current_time: str | None = None, include_back: bool = True
+) -> KM:
+    """Build inline keyboard with preset IST auto-upload times, custom input & turn-off option."""
+    cur = str(current_time or "").strip() or None
+    rows = []
+    for i in range(0, len(SCHEDULE_PRESETS), 3):
+        row = []
+        for t in SCHEDULE_PRESETS[i : i + 3]:
+            icon = "✅" if cur == t else "⏰"
+            row.append(KB(f"{icon} {t}", callback_data=f"set_sched:{t.replace(':', '')}:{cid}"))
+        rows.append(row)
+
+    rows.append([KB("⌨️ Custom Time (HH:MM)", callback_data=f"batch_action:schedule_custom:{cid}")])
+    if cur:
+        rows.append([KB("🔕 Turn Off Auto-Upload", callback_data=f"set_sched:off:{cid}")])
+    if include_back:
+        rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}")])
+    else:
+        rows.append([KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")])
+    return KM(rows)
+
+
+async def apply_schedule_and_format(client, cid, batch_doc: dict, raw_time: str) -> tuple[bool, str | None, str]:
+    """Validate/save schedule, reschedule live task, and return (valid, normalized_time, html_message)."""
+    ok, normalized, active = await update_batch_schedule(client, batch_doc["course_id"], raw_time)
+    if not ok:
+        return (
+            False,
+            batch_doc.get("time") or None,
+            "❌ <b>Invalid Time Format!</b>\n\n"
+            "24-hour IST format mein bhejein (<code>HH:MM</code>, e.g. <code>21:30</code>) ya band karne ke liye <code>off</code> likhein.",
+        )
+
+    cname = html.escape(str(batch_doc.get("select", "Unknown")))
+    if normalized is None:
+        return (
+            True,
+            None,
+            f"🔕 <b>Daily Auto-Upload Disabled!</b>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Name:</b> {cname}\n"
+            f"<i>Ab is batch ke liye daily automatic scan nahi chalega.</i>",
+        )
+
+    next_run = await get_next_run_time(normalized)
+    next_str = next_run.strftime("%d-%m-%Y %H:%M IST") if next_run else f"{normalized} IST"
+    if active:
+        return (
+            True,
+            normalized,
+            f"✅ <b>Daily Auto-Upload Set!</b>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Name:</b> {cname}\n"
+            f"⏰ <b>Daily Time:</b> <code>{normalized} IST</code>\n"
+            f"📅 <b>Next Scan & Upload:</b> <code>{next_str}</code>\n\n"
+            f"<i>Rozana isi time par yeh batch scan hoga aur sirf naye lectures/PDFs/quizzes upload honge.</i>",
+        )
+
+    return (
+        True,
+        normalized,
+        f"⚠️ <b>Schedule Time Saved (<code>{normalized} IST</code>), Par Active Nahi Ho Saka!</b>\n\n"
+        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📚 <b>Name:</b> {cname}\n"
+        f"<i>Scheduler start karne ke liye batch ka API, Token aur Target Group ID valid hona zaroori hai.</i>",
+    )
+
+
+async def _prompt_custom_schedule(client, message, uid: int, cid: str):
+    """Listen for a custom HH:MM IST schedule input or 'off' in chat."""
+    back_markup = KM([[KB("🔙 Back to Auto-Upload", callback_data=f"batch_action:schedule:{cid}")]])
+    try:
+        user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
+    except asyncio.TimeoutError:
+        try:
+            await message.edit_text(
+                "⏳ <b>Time Input Timed Out!</b>\n\n<i>Dobara try karne ke liye neeche button dabaye.</i>",
+                reply_markup=back_markup,
+            )
+        except Exception:
+            pass
+        return
+    except Exception:
+        return
+
+    raw_text = (user_msg.text or "").strip() if user_msg else ""
+    try:
+        await user_msg.delete()
+    except Exception:
+        pass
+
+    if is_schedule_off(raw_text):
+        raw_time = "off"
+    else:
+        raw_time = raw_text
+
+    query_ids = [cid, int(cid)] if str(cid).isdigit() else [cid]
+    b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _can_view_batch(uid, b):
+        await message.edit_text("❌ <b>Batch not found.</b>", reply_markup=_back_close_keyboard())
+        return
+
+    _, new_time, reply_text = await apply_schedule_and_format(client, cid, b, raw_time)
+    await message.edit_text(
+        reply_text,
+        reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
+    )
 
 
 def _extract_userid_from_jwt(token: str) -> str:
@@ -353,9 +467,10 @@ async def cb_batch_manager(client, query):
         rows = []
         for b in batches:
             cid = b.get("course_id")
-            cname = str(b.get("select", "Batch"))[:26]
+            cname = str(b.get("select", "Batch"))[:24]
+            sched_tag = " ⏰" if b.get("time") else ""
             tag = " [UserDel]" if (is_adm and b.get("user_deleted")) else ""
-            rows.append([KB(f"📚 [{cid}] {cname}{tag}", callback_data=f"manage_batch:{cid}")])
+            rows.append([KB(f"📚 [{cid}] {cname}{sched_tag}{tag}", callback_data=f"manage_batch:{cid}")])
         rows.append([KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")])
 
         await query.message.edit_text(
@@ -377,6 +492,8 @@ async def cb_batch_manager(client, query):
         status = b.get("status", "idle")
         res_val = str(b.get("resolution") or "best")
         res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
+        sched_val = str(b.get("time") or "").strip()
+        sched_label = f"{sched_val} IST" if sched_val else "Not Set"
 
         extra_note = ""
         if db_instance.is_admin(uid) and b.get("user_deleted"):
@@ -388,6 +505,7 @@ async def cb_batch_manager(client, query):
             f"📚 <b>Name:</b> {cname}\n"
             f"👥 <b>Group ID:</b> <code>{gid}</code>\n"
             f"🎞 <b>Resolution:</b> {res_label}\n"
+            f"⏰ <b>Auto-Upload:</b> <code>{sched_label}</code>\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
             f"{extra_note}"
         )
@@ -399,9 +517,12 @@ async def cb_batch_manager(client, query):
                 ],
                 [
                     KB("🎞 Resolution", callback_data=f"batch_action:resolution:{cid}"),
-                    KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
+                    KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
                 ],
-                [KB("🗑️ Delete Batch", callback_data=f"batch_action:delete:{cid}")],
+                [
+                    KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
+                    KB("🗑️ Delete Batch", callback_data=f"batch_action:delete:{cid}"),
+                ],
                 [KB("🔙 Back to Batches", callback_data="show_batch_list")],
             ]
         )
@@ -429,6 +550,8 @@ async def cb_batch_manager(client, query):
             )
         else:
             request_stop_batch(cid)
+            from modules.scheduler import cancel_batch_scheduler
+            cancel_batch_scheduler(cid)
             await db_instance.soft_delete_batch_for_user(uid, cid)
             await query.message.edit_text(
                 f"🗑️ <b>Saved Batch Deleted!</b>\n\n"
@@ -456,6 +579,33 @@ async def cb_batch_manager(client, query):
                 f"<i>Select a resolution below (applies to upcoming videos immediately):</i>",
                 reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
             )
+            return
+
+        if action == "schedule":
+            cur_sched = str(b.get("time") or "").strip() or None
+            cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
+            await query.message.edit_text(
+                f"<b>⏰ Daily Auto-Upload Schedule</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📚 <b>Name:</b> {html.escape(str(b.get('select', 'Unknown')))}\n"
+                f"📌 <b>Current Schedule:</b> <code>{cur_label}</code>\n\n"
+                f"<i>Koi ek daily IST time chunein ya Custom Time par tap karein — usi time par naye lectures, PDFs & quizzes scan hokar automatically upload ho jayenge:</i>",
+                reply_markup=get_schedule_selector_keyboard(cid, current_time=cur_sched, include_back=True),
+            )
+            return
+
+        if action == "schedule_custom":
+            cur_sched = str(b.get("time") or "").strip() or None
+            cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
+            await query.message.edit_text(
+                f"<b>⌨️ Enter Custom Daily Auto-Upload Time (IST)</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📌 <b>Current:</b> <code>{cur_label}</code>\n\n"
+                f"Send daily check time in 24-hour <code>HH:MM</code> format (e.g. <code>21:30</code> or <code>07:15</code>),\n"
+                f"ya band karne ke liye <code>off</code> bhejein <i>(120s timeout)</i>:",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:schedule:{cid}")]]),
+            )
+            asyncio.create_task(_prompt_custom_schedule(client, query.message, uid, cid))
             return
 
         if action == "delete":
@@ -544,6 +694,36 @@ async def cb_set_resolution(client, query):
         f"<i>All upcoming videos in this batch will use this resolution.</i>",
         reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
     )
+@Client.on_callback_query(filters.regex(r"^set_sched:"), group=-1)
+async def cb_set_schedule(client, query):
+    if not await _check_cb_auth(query):
+        return
+
+    _, raw_t, cid = query.data.split(":", 2)
+    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
+    b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _can_view_batch(query.from_user.id, b):
+        await query.answer("❌ Batch not found.", show_alert=True)
+        return
+
+    if raw_t == "off":
+        time_arg = "off"
+    elif len(raw_t) == 4 and raw_t.isdigit():
+        time_arg = f"{raw_t[:2]}:{raw_t[2:]}"
+    else:
+        time_arg = raw_t
+
+    ok, new_time, reply_text = await apply_schedule_and_format(client, cid, b, time_arg)
+    toast = "🔕 Auto-Upload disabled" if new_time is None else f"⏰ Set to {new_time} IST"
+    if not ok:
+        toast = "❌ Invalid time format"
+    await query.answer(toast, show_alert=False)
+    await query.message.edit_text(
+        reply_text,
+        reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
+    )
+
+
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)
 async def cb_caption_style(client, query):
     await query.answer("✅ Fixed default caption format is active.", show_alert=False)

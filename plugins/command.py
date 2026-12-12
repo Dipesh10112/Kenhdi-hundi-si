@@ -297,12 +297,84 @@ async def del_batch_cmd(client, message):
         )
     else:
         request_stop_batch(batch_id)
+        from modules.scheduler import cancel_batch_scheduler
+        cancel_batch_scheduler(batch_id)
         await db_instance.soft_delete_batch_for_user(uid, batch_id)
         await message.reply_text(
             f"🗑️ <b>Batch Deleted!</b>\n\n"
             f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
             f"✅ <i>Yeh batch aapke saved batches, reupload aur sabhi user lists se hata diya gaya hai.</i>"
         )
+
+
+@Client.on_message(filters.command(["autoupload", "schedule", "setschedule"]), group=-1)
+async def auto_upload_cmd(client, message):
+    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
+        await message.reply_text("🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>")
+        return
+
+    from plugins.callbacks import apply_schedule_and_format, get_schedule_selector_keyboard
+
+    uid = message.from_user.id
+    parts = message.text.split(maxsplit=2)
+
+    if len(parts) < 2 or not parts[1].strip():
+        batches = await db_instance.get_visible_batches(uid, limit=50)
+        if not batches:
+            await message.reply_text("📭 <b>No saved batches found in database.</b>")
+            return
+
+        lines = [
+            "<b>⏰ Daily Auto-Upload Scheduler</b>\n",
+            "<i>Pehle se uploaded batches par daily auto-scan & upload set/update karein:</i>\n",
+        ]
+        for b in batches:
+            cid = b.get("course_id", "N/A")
+            cname = html.escape(str(b.get("select", "Unknown"))[:32])
+            sched_val = str(b.get("time") or "").strip()
+            sched_badge = f"⏰ <code>{sched_val} IST</code>" if sched_val else "⚪ <i>Not Set</i>"
+            lines.append(f"• <code>{cid}</code> — <b>{cname}</b> ({sched_badge})")
+
+        lines.append(
+            "\n💡 <b>Usage:</b>\n"
+            "• <code>/autoupload &lt;batch_id&gt; 21:30</code> — Daily IST time set karein\n"
+            "• <code>/autoupload &lt;batch_id&gt; off</code> — Auto-upload band karein\n"
+            "• <code>/autoupload &lt;batch_id&gt;</code> — Preset buttons kholein"
+        )
+        await message.reply_text(
+            "\n".join(lines),
+            reply_markup=KM([[KB("📋 My Batches", callback_data="show_batch_list")]]),
+        )
+        return
+
+    cid = parts[1].strip()
+    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
+    batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _is_batch_visible(uid, batch_doc):
+        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
+        return
+
+    cur_sched = str(batch_doc.get("time") or "").strip() or None
+    if len(parts) < 3 or not parts[2].strip():
+        cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
+        cname = html.escape(str(batch_doc.get("select", "Unknown")))
+        await message.reply_text(
+            f"<b>⏰ Set Daily Auto-Upload Schedule</b>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Name:</b> {cname}\n"
+            f"📌 <b>Current Schedule:</b> <code>{cur_label}</code>\n\n"
+            f"<i>Neeche se daily IST time select karein, Custom Time bhejein, ya command use karein:</i>\n"
+            f"<code>/autoupload {cid} 21:30</code>",
+            reply_markup=get_schedule_selector_keyboard(cid, current_time=cur_sched, include_back=True),
+        )
+        return
+
+    raw_time = parts[2].strip()
+    _, new_time, reply_text = await apply_schedule_and_format(client, cid, batch_doc, raw_time)
+    await message.reply_text(
+        reply_text,
+        reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
+    )
 
 
 # ==========================================
