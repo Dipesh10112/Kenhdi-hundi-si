@@ -102,9 +102,13 @@ CREDIT_OPTIONS = """<b>🏷 Watermark / Credit Name (Optional)</b>
 
 Send your custom credit/channel name (e.g. <code>@MyChannel</code>), or send <code>no</code> to use default:"""
 
-THUMBNAIL_OPTIONS = """<b>🖼 Custom Video Thumbnail (Optional)</b>
+THUMBNAIL_OPTIONS = """<b>🖼 Video Thumbnail Settings</b>
 
-Send a direct image URL (<code>https://...</code>) for custom video thumbnails, or send <code>no</code> to use the app's video thumbnail (or auto-generated if unavailable):"""
+Choose how thumbnails should be applied to videos in this batch:
+• <b>🔗 Direct Image URL</b> — Use a custom image link (<code>https://...</code>)
+• <b>🖼 Send Photo</b> — Upload a Telegram photo as custom thumbnail
+• <b>📱 App Video Thumbnail</b> — Auto-use app's video thumbnail (or video frame)
+• <b>🚫 Without Thumbnail</b> — Upload videos without any thumbnail"""
 
 GROUP_SETUP = """<b>👥 Target Group / Channel ID</b>
 

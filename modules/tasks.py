@@ -573,8 +573,10 @@ async def send_progress_card(
         send_kwargs["message_thread_id"] = int(thread_id)
 
     clean_photo = str(photo or "").strip()
-    if clean_photo.lower() in {"", "no", "none", "null"}:
+    if clean_photo.lower() in {"", "no", "none", "null", "off", "__off__", "without"}:
         clean_photo = ""
+    elif clean_photo.lower().startswith("tgfile:"):
+        clean_photo = clean_photo[7:].strip()
 
     cached_fid = (media_state or {}).get("photo_file_id")
     candidate = cached_fid or clean_photo
@@ -631,11 +633,16 @@ async def edit_progress_card(msg_obj, text: str):
 
 async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, course_id) -> bool:
     """Post and pin the batch thumbnail once in every chapter topic."""
-    if not thumb or str(thumb).strip().lower() in {"", "no", "none", "null"}:
+    clean_thumb = str(thumb or "").strip()
+    if clean_thumb.lower() in {"", "no", "none", "null", "off", "__off__", "without"}:
         LOGGER.warning(
             f"[Topic Thumbnail Skipped] Batch={course_id} | Topic={forum_id} | No thumbnail configured"
         )
         return False
+    if clean_thumb.lower().startswith("tgfile:"):
+        clean_thumb = clean_thumb[7:].strip()
+        if not clean_thumb:
+            return False
 
     try:
         cid = int(chat_id)
@@ -661,16 +668,16 @@ async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, co
             try:
                 photo_message = await bot.send_photo(
                     chat_id=cid,
-                    photo=thumb,
+                    photo=clean_thumb,
                     caption=caption,
                     message_thread_id=tid,
                 )
             except Exception:
-                if str(thumb).strip().lower().startswith(("http://", "https://")):
+                if clean_thumb.lower().startswith(("http://", "https://")):
                     os.makedirs("downloads", exist_ok=True)
                     local_img = os.path.join("downloads", f"topic_thumb_{int(time.time() * 1000)}.jpg")
                     try:
-                        if await helper._download_image_as_jpeg(str(thumb).strip(), local_img):
+                        if await helper._download_image_as_jpeg(clean_thumb, local_img):
                             photo_message = await bot.send_photo(
                                 chat_id=cid,
                                 photo=local_img,
@@ -1152,11 +1159,13 @@ async def process_single_item(
             return False
 
         target_thread_id: int | None = int(forum_id)
-        topic_thumb = (
-            thumb
-            if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
-            else batch_thumb
-        )
+        _thumb_lower = str(thumb or "").strip().lower()
+        if _thumb_lower in {"off", "__off__", "without"}:
+            topic_thumb = None
+        elif _thumb_lower not in {"", "no", "none", "null"}:
+            topic_thumb = thumb
+        else:
+            topic_thumb = batch_thumb
     else:
         target_thread_id = None
         topic_thumb = None
@@ -1321,8 +1330,13 @@ async def process_single_item(
                             f"⬆️ <b>Uploading Video:</b> [{_make_file_bar(0)}] <b>0.0%</b>\n"
                             f"📦 <code>{helper._format_bytes(os.path.getsize(filename))}</code> • 🚀 Starting upload..."
                         )
-                    has_custom_thumb = bool(thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
-                    effective_video_thumb = thumb if has_custom_thumb else (url_data.get("thumbnail") or None)
+                    _thumb_lower = str(thumb or "").strip().lower()
+                    if _thumb_lower in {"off", "__off__", "without"}:
+                        effective_video_thumb = "__OFF__"
+                    elif _thumb_lower not in {"", "no", "none", "null"}:
+                        effective_video_thumb = thumb
+                    else:
+                        effective_video_thumb = url_data.get("thumbnail") or None
                     sent_msg = await helper.send_vid(
                         bot,
                         primary_url,
@@ -1557,14 +1571,15 @@ async def start_live_stream_batch(
         if batch_thumb:
             await db_instance.update_batch_thumb(course_id, batch_thumb)
 
-    report_thumb = batch_thumb or (
-        thumb if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"}) else None
-    )
-    topic_thumb = (
-        thumb
-        if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
-        else batch_thumb
-    )
+    _thumb_lower = str(thumb or "").strip().lower()
+    _has_custom_thumb = _thumb_lower not in {"", "no", "none", "null", "off", "__off__", "without"}
+    report_thumb = batch_thumb or (thumb if _has_custom_thumb else None)
+    if _thumb_lower in {"off", "__off__", "without"}:
+        topic_thumb = None
+    elif _has_custom_thumb:
+        topic_thumb = thumb
+    else:
+        topic_thumb = batch_thumb
     report_media_state: dict = {}
     if status_msg and getattr(status_msg, "photo", None):
         report_media_state["photo_file_id"] = status_msg.photo.file_id

@@ -662,15 +662,20 @@ async def _video_dimensions(video) -> tuple[int, int]:
 async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None):
     thumb = None
     try:
-        if thumbs:
-            thumb = await thumbnail_gen(thumbs, filename)
+        skip_thumb = str(thumbs or "").strip().lower() in {"off", "__off__", "without"}
+        if skip_thumb:
+            thumb = None
+            LOGGER.info(f"[Video Thumb Skipped] {name[:40]} | mode=without_thumbnail")
+        elif thumbs:
+            thumb = await thumbnail_gen(thumbs, filename, bot=bot)
         else:
-            thumb = await thumbnail_gen(None, filename)
+            thumb = await thumbnail_gen(None, filename, bot=bot)
 
-        if thumb and os.path.exists(thumb):
-            LOGGER.info(f"[Video Thumb Ready] {name[:40]} | size={os.path.getsize(thumb)}B")
-        else:
-            LOGGER.warning(f"[Video Thumb Missing] {name[:40]} | thumbs={bool(thumbs)}")
+        if not skip_thumb:
+            if thumb and os.path.exists(thumb):
+                LOGGER.info(f"[Video Thumb Ready] {name[:40]} | size={os.path.getsize(thumb)}B")
+            else:
+                LOGGER.warning(f"[Video Thumb Missing] {name[:40]} | thumbs={bool(thumbs)}")
 
         dur = await duration(filename)
         vid_w, vid_h = await _video_dimensions(filename)
@@ -834,21 +839,41 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
         return False
 
 
-async def thumbnail_gen(thumb, filename):
+async def thumbnail_gen(thumb, filename, bot=None):
     ts = int(time.time() * 1000)
     raw_thumb = f"thumb_{ts}.jpg"
     try:
-        if thumb and str(thumb).strip().lower().startswith(("http://", "https://")):
-            if await _download_image_as_jpeg(str(thumb).strip(), raw_thumb):
+        thumb_str = str(thumb or "").strip()
+        if thumb_str.startswith("tgfile:") and bot is not None:
+            fid = thumb_str[7:].strip()
+            if fid:
+                dl_path = await bot.download_media(fid, file_name=os.path.abspath(raw_thumb))
+                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) > 0:
+                    if dl_path != raw_thumb:
+                        with Image.open(dl_path) as im:
+                            im.convert("RGB").save(raw_thumb, format="JPEG", quality=90)
+                        try:
+                            os.remove(dl_path)
+                        except Exception:
+                            pass
+                    mark = await watermark_image(raw_thumb, "@AutoUploader")
+                    if mark != raw_thumb and os.path.exists(raw_thumb):
+                        os.remove(raw_thumb)
+                    _fit_tg_thumb(mark)
+                    LOGGER.info("[Thumb Source] Telegram photo")
+                    return mark
+            LOGGER.warning("[Thumb Fallback] Telegram photo failed, using ffmpeg frame")
+        elif thumb_str.lower().startswith(("http://", "https://")):
+            if await _download_image_as_jpeg(thumb_str, raw_thumb):
                 mark = await watermark_image(raw_thumb, "@AutoUploader")
                 if mark != raw_thumb and os.path.exists(raw_thumb):
                     os.remove(raw_thumb)
                 _fit_tg_thumb(mark)
-                LOGGER.info(f"[Thumb Source] URL -> {str(thumb)[:70]}")
+                LOGGER.info(f"[Thumb Source] URL -> {thumb_str[:70]}")
                 return mark
             LOGGER.warning(f"[Thumb Fallback] URL failed, using ffmpeg frame for {os.path.basename(filename)}")
-        elif thumb and os.path.exists(thumb):
-            mark = await watermark_image(thumb, "@AutoUploader")
+        elif thumb_str and os.path.exists(thumb_str):
+            mark = await watermark_image(thumb_str, "@AutoUploader")
             _fit_tg_thumb(mark)
             LOGGER.info("[Thumb Source] Local file")
             return mark

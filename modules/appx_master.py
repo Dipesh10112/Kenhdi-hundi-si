@@ -766,11 +766,54 @@ async def add_batch(bot, m, api, app_name):
             else:
                 credit = credit_filename
 
-        await editable1.edit_text(msg.THUMBNAIL_OPTIONS)
-        input5 = await bot.listen(chat_id=chat_id, timeout=300)
-        thumb = input5.text.strip() if (input5 and input5.text) else "no"
-        await _safe_delete(input5)
-        if thumb.lower() == "no":
+        thumb_kb = KM(
+            [
+                [
+                    KB("🔗 Direct URL", callback_data="thumb_sel:url"),
+                    KB("🖼 Send Photo", callback_data="thumb_sel:photo"),
+                ],
+                [
+                    KB("📱 App Thumbnail", callback_data="thumb_sel:app"),
+                    KB("🚫 Without Thumb", callback_data="thumb_sel:none"),
+                ],
+            ]
+        )
+        await editable1.edit_text(msg.THUMBNAIL_OPTIONS, reply_markup=thumb_kb)
+        thumb_choice = await _wait_for_button_click(bot, chat_id, editable1.id, ("thumb_sel:",), timeout=300)
+        thumb = None
+        if thumb_choice == "thumb_sel:url":
+            await editable1.edit_text(
+                "🔗 <b>Direct Image URL</b>\n\n"
+                "Apna custom thumbnail image link (<code>https://...</code>) bhejein:"
+            )
+            input5 = await bot.listen(chat_id=chat_id, timeout=300)
+            url_txt = input5.text.strip() if (input5 and input5.text) else ""
+            await _safe_delete(input5)
+            if url_txt.lower().startswith(("http://", "https://")):
+                thumb = url_txt
+            else:
+                thumb = None
+        elif thumb_choice == "thumb_sel:photo":
+            await editable1.edit_text(
+                "🖼 <b>Send Thumbnail Photo</b>\n\n"
+                "Telegram par seedhe koi photo (ya image file) send karein:"
+            )
+            input5 = await bot.listen(chat_id=chat_id, timeout=300)
+            fid = None
+            if input5:
+                if getattr(input5, "photo", None):
+                    fid = input5.photo.file_id
+                elif getattr(input5, "document", None) and str(getattr(input5.document, "mime_type", "")).startswith("image/"):
+                    fid = input5.document.file_id
+                elif input5.text and input5.text.strip().lower().startswith(("http://", "https://")):
+                    thumb = input5.text.strip()
+            await _safe_delete(input5)
+            if fid:
+                thumb = f"tgfile:{fid}"
+        elif thumb_choice == "thumb_sel:none":
+            thumb = "off"
+        else:
+            # thumb_sel:app or timeout -> default to app video thumbnail
             thumb = None
 
         await editable1.edit_text(
@@ -919,7 +962,10 @@ async def add_batch(bot, m, api, app_name):
             if force_reupload
             else "⚡ LIVE STREAM MODE STARTED"
         )
-        report_thumb = batch_thumb or thumb
+        _valid_custom_thumb = (
+            thumb if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null", "off", "__off__", "without"}) else None
+        )
+        report_thumb = batch_thumb or _valid_custom_thumb
         try:
             group_status_msg = await send_progress_card(
                 bot,
