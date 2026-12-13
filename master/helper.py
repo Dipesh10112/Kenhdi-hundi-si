@@ -668,7 +668,7 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
             thumb = await thumbnail_gen(None, filename)
 
         if thumb and os.path.exists(thumb):
-            LOGGER.info(f"[Video Thumb Ready] {name[:40]} | source={'app/custom' if thumbs else 'ffmpeg'} | size={os.path.getsize(thumb)}B")
+            LOGGER.info(f"[Video Thumb Ready] {name[:40]} | size={os.path.getsize(thumb)}B")
         else:
             LOGGER.warning(f"[Video Thumb Missing] {name[:40]} | thumbs={bool(thumbs)}")
 
@@ -788,6 +788,24 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
         except Exception:
             raw_bytes = None
 
+        if not raw_bytes:
+            def _cs_fetch_img():
+                try:
+                    import cloudscraper
+                    sc = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
+                    for ref in (None, "https://web.classx.co.in/"):
+                        kw = {"timeout": 20, "allow_redirects": True}
+                        if ref:
+                            kw["headers"] = {"Referer": ref}
+                        r = sc.get(image_url, **kw)
+                        if r.status_code == 200 and r.content:
+                            return r.content
+                except Exception:
+                    return None
+                return None
+
+            raw_bytes = await asyncio.to_thread(_cs_fetch_img)
+
         if raw_bytes:
             with open(dest_path, "wb") as f:
                 f.write(raw_bytes)
@@ -799,13 +817,15 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
             await proc.communicate()
 
         if not os.path.exists(dest_path) or os.path.getsize(dest_path) <= 0:
+            LOGGER.warning(f"[Thumb Download Failed] url={image_url[:90]}")
             return False
 
         with Image.open(dest_path) as img:
             rgb_img = img.convert("RGB")
             rgb_img.save(dest_path, format="JPEG", quality=90)
         return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
-    except Exception:
+    except Exception as e:
+        LOGGER.warning(f"[Thumb Image Error] url={str(image_url)[:90]} err={e}")
         try:
             if os.path.exists(dest_path):
                 os.remove(dest_path)
@@ -824,18 +844,23 @@ async def thumbnail_gen(thumb, filename):
                 if mark != raw_thumb and os.path.exists(raw_thumb):
                     os.remove(raw_thumb)
                 _fit_tg_thumb(mark)
+                LOGGER.info(f"[Thumb Source] URL -> {str(thumb)[:70]}")
                 return mark
+            LOGGER.warning(f"[Thumb Fallback] URL failed, using ffmpeg frame for {os.path.basename(filename)}")
         elif thumb and os.path.exists(thumb):
             mark = await watermark_image(thumb, "@AutoUploader")
             _fit_tg_thumb(mark)
+            LOGGER.info("[Thumb Source] Local file")
             return mark
 
-        cmd = f'ffmpeg -i {shlex.quote(filename)} -ss 00:00:02.000 -vframes 1 {shlex.quote(raw_thumb)} -y'
-        proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        await proc.communicate()
-        if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
-            _fit_tg_thumb(raw_thumb)
-            return raw_thumb
+        for seek_ts in ("00:00:05.000", "00:00:00.500"):
+            cmd = f'ffmpeg -ss {seek_ts} -i {shlex.quote(filename)} -vframes 1 -q:v 2 {shlex.quote(raw_thumb)} -y'
+            proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            await proc.communicate()
+            if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
+                _fit_tg_thumb(raw_thumb)
+                LOGGER.info(f"[Thumb Source] ffmpeg frame ({seek_ts})")
+                return raw_thumb
         return None
     except Exception as e:
         LOGGER.error(f"Thumbnail gen error: {e}")

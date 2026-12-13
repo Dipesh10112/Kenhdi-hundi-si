@@ -883,18 +883,41 @@ def _download_pdf_cloudscraper_sync(url: str, pdf_path: str, headers_list: list[
     try:
         import cloudscraper
         scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
+        is_cs = True
     except Exception:
         import requests
         scraper = requests.Session()
+        is_cs = False
+
+    # Build clean attempts: default cloudscraper headers first, then Referer/Cookie variants without overwriting UA
+    attempts: list[dict] = [{}]
+    seen_refs: set[str] = set()
+    for h in headers_list:
+        ref = h.get("Referer", "")
+        cookie = h.get("Cookie", "")
+        if ref and ref not in seen_refs:
+            seen_refs.add(ref)
+            d = {"Referer": ref}
+            if cookie:
+                d["Cookie"] = cookie
+            attempts.append(d)
 
     last_err = "Unknown PDF error"
-    for hdr in headers_list:
+    for hdr in attempts:
         try:
-            with scraper.get(url, headers=hdr, stream=True, timeout=(20, 120), allow_redirects=True, verify=False) as resp:
+            req_kwargs = dict(headers=hdr or None, stream=True, timeout=(20, 120), allow_redirects=True)
+            if not is_cs:
+                req_kwargs["verify"] = False
+            with scraper.get(url, **req_kwargs) as resp:
                 if resp.status_code == 429:
                     return False, "HTTP 429 Too Many Requests from PDF server"
                 if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code} from PDF server"
+                    snippet = ""
+                    try:
+                        snippet = resp.text[:120].replace("\n", " ").strip()
+                    except Exception:
+                        pass
+                    last_err = f"HTTP {resp.status_code} from PDF server" + (f" ({snippet})" if snippet else "")
                     continue
                 ct = (resp.headers.get("Content-Type") or "").lower()
                 if "text/html" in ct:

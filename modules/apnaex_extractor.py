@@ -682,7 +682,12 @@ async def resolve_single_video_url(
     # Only short-circuit from item_data if we already have an active non-DRM stream
     if _has_active_non_drm(collected_urls):
         res_str = "||".join(collected_urls[:8])
-        LOGGER.info(f"[VideoURL Direct] id={video_id} -> {res_str[:160]}")
+        has_thumb = bool(extra_meta and extra_meta.get("thumbnail"))
+        if not has_thumb and isinstance(item_data, dict):
+            img_keys = {k: str(item_data.get(k))[:60] for k in item_data if any(w in k.lower() for w in ("thumb", "img", "image", "poster", "pic", "photo", "cover"))}
+            LOGGER.info(f"[VideoURL Direct] id={video_id} thumb=None img_keys={img_keys} -> {res_str[:130]}")
+        else:
+            LOGGER.info(f"[VideoURL Direct] id={video_id} thumb=OK -> {res_str[:140]}")
         return res_str
 
     if video_id:
@@ -897,8 +902,9 @@ async def resolve_single_pdf_url(
     cookie_val = url_data.get("cookie", "")
 
     if video_id:
+        fwc_order = (0, 1) if (subject_id and topic_id) else (1, 0)
         for ytflag in (0, 1):
-            for fwc in (1, 0):
+            for fwc in fwc_order:
                 ep = (
                     f"{api_base}/get/fetchVideoDetailsById"
                     f"?course_id={batch_id}&video_id={video_id}&ytflag={ytflag}&folder_wise_course={fwc}"
