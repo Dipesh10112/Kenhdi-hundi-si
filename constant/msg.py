@@ -108,7 +108,7 @@ Choose how thumbnails should be applied to videos in this batch:
 • <b>🔗 Direct Image URL</b> — Use a custom image link (<code>https://...</code>)
 • <b>🖼 Send Photo</b> — Upload a Telegram photo as custom thumbnail
 • <b>📱 App Video Thumbnail</b> — Auto-use app's video thumbnail (or video frame)
-• <b>🚫 Without Thumbnail</b> — Upload videos without any thumbnail"""
+• <b>🚫 Without Thumbnail</b> — No app/custom thumbnail (video's own frame preview only)"""
 
 GROUP_SETUP = """<b>👥 Target Group / Channel ID</b>
 

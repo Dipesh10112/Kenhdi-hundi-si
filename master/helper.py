@@ -662,20 +662,20 @@ async def _video_dimensions(video) -> tuple[int, int]:
 async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None):
     thumb = None
     try:
-        skip_thumb = str(thumbs or "").strip().lower() in {"off", "__off__", "without"}
-        if skip_thumb:
-            thumb = None
-            LOGGER.info(f"[Video Thumb Skipped] {name[:40]} | mode=without_thumbnail")
+        frame_only = str(thumbs or "").strip().lower() in {"off", "__off__", "without"}
+        if frame_only:
+            # Skip custom/app thumbnail images, but extract a video frame so Telegram shows a proper preview.
+            thumb = await thumbnail_gen(None, filename, bot=bot)
+            LOGGER.info(f"[Video Thumb Preview] {name[:40]} | mode=without_thumbnail (video frame)")
         elif thumbs:
             thumb = await thumbnail_gen(thumbs, filename, bot=bot)
         else:
             thumb = await thumbnail_gen(None, filename, bot=bot)
 
-        if not skip_thumb:
-            if thumb and os.path.exists(thumb):
-                LOGGER.info(f"[Video Thumb Ready] {name[:40]} | size={os.path.getsize(thumb)}B")
-            else:
-                LOGGER.warning(f"[Video Thumb Missing] {name[:40]} | thumbs={bool(thumbs)}")
+        if thumb and os.path.exists(thumb):
+            LOGGER.info(f"[Video Thumb Ready] {name[:40]} | size={os.path.getsize(thumb)}B")
+        else:
+            LOGGER.warning(f"[Video Thumb Missing] {name[:40]} | thumbs={bool(thumbs)}")
 
         dur = await duration(filename)
         vid_w, vid_h = await _video_dimensions(filename)
@@ -878,7 +878,7 @@ async def thumbnail_gen(thumb, filename, bot=None):
             LOGGER.info("[Thumb Source] Local file")
             return mark
 
-        for seek_ts in ("00:00:05.000", "00:00:00.500"):
+        for seek_ts in ("00:00:05.000", "00:00:00.500", "00:00:00.000"):
             cmd = f'ffmpeg -ss {seek_ts} -i {shlex.quote(filename)} -vframes 1 -q:v 2 {shlex.quote(raw_thumb)} -y'
             proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             await proc.communicate()
