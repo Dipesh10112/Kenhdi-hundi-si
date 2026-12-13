@@ -849,9 +849,9 @@ async def thumbnail_gen(thumb, filename, bot=None):
             if fid:
                 dl_path = await bot.download_media(fid, file_name=os.path.abspath(raw_thumb))
                 if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) > 0:
-                    if dl_path != raw_thumb:
-                        with Image.open(dl_path) as im:
-                            im.convert("RGB").save(raw_thumb, format="JPEG", quality=90)
+                    with Image.open(dl_path) as im:
+                        im.convert("RGB").save(raw_thumb, format="JPEG", quality=90)
+                    if os.path.abspath(dl_path) != os.path.abspath(raw_thumb):
                         try:
                             os.remove(dl_path)
                         except Exception:
@@ -894,8 +894,8 @@ async def thumbnail_gen(thumb, filename, bot=None):
 
 async def watermark_image(image_path, watermark):
     try:
-        img = Image.open(image_path)
-        _, height = img.size
+        with Image.open(image_path) as img:
+            _, height = img.size
         font_size = max(int(height * 0.05), 12)
 
         output_path = f"wm_{os.path.basename(image_path)}"
