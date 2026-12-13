@@ -642,6 +642,23 @@ async def sanitize_name(name):
     return name if name else "untitled"
 
 
+async def _video_dimensions(video) -> tuple[int, int]:
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            f'ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 {shlex.quote(video)}',
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        output, _ = await proc.communicate()
+        raw = output.decode().strip()
+        if "x" in raw:
+            w_str, h_str = raw.splitlines()[0].split("x", 1)
+            return int(w_str), int(h_str)
+    except Exception:
+        pass
+    return 0, 0
+
+
 async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None):
     thumb = None
     try:
@@ -650,7 +667,13 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
         else:
             thumb = await thumbnail_gen(None, filename)
 
+        if thumb and os.path.exists(thumb):
+            LOGGER.info(f"[Video Thumb Ready] {name[:40]} | source={'app/custom' if thumbs else 'ffmpeg'} | size={os.path.getsize(thumb)}B")
+        else:
+            LOGGER.warning(f"[Video Thumb Missing] {name[:40]} | thumbs={bool(thumbs)}")
+
         dur = await duration(filename)
+        vid_w, vid_h = await _video_dimensions(filename)
         ext = os.path.splitext(filename)[1] or ".mkv"
 
         last_edit = [0.0]
@@ -677,6 +700,8 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
             video=filename,
             caption=caption,
             duration=dur,
+            width=vid_w,
+            height=vid_h,
             thumb=thumb,
             file_name=f"{name}{ext}",
             supports_streaming=True,
@@ -714,6 +739,24 @@ async def temp_File_name(name):
     return os.path.join("downloads", f"{name}_{int(time.time())}")
 
 
+def _fit_tg_thumb(image_path: str, max_bytes: int = 190 * 1024) -> bool:
+    """Resize and compress a thumbnail in-place to Telegram's <=320x320px and <200KB JPEG spec."""
+    try:
+        if not image_path or not os.path.exists(image_path):
+            return False
+        with Image.open(image_path) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((320, 320))
+            for quality in (90, 80, 70, 60, 50, 40):
+                rgb.save(image_path, format="JPEG", quality=quality, optimize=True)
+                if os.path.getsize(image_path) <= max_bytes:
+                    return True
+        return os.path.exists(image_path) and os.path.getsize(image_path) > 0
+    except Exception as e:
+        LOGGER.warning(f"Thumb normalize failed: {e}")
+        return False
+
+
 async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
     """Download a remote image (via aiohttp/wget) and normalize it as a valid RGB JPEG."""
     try:
@@ -722,17 +765,26 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
         ssl_ctx.verify_mode = ssl.CERT_NONE
         timeout = aiohttp.ClientTimeout(total=25, connect=10)
         raw_bytes = None
+        header_attempts = (
+            {"User-Agent": "okhttp/4.9.1"},
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Referer": "https://web.classx.co.in/",
+            },
+        )
         try:
             async with aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout
             ) as session:
-                async with session.get(
-                    image_url,
-                    headers={"User-Agent": "okhttp/4.9.1"},
-                    allow_redirects=True,
-                ) as resp:
-                    if resp.status == 200:
-                        raw_bytes = await resp.read()
+                for hdr in header_attempts:
+                    async with session.get(image_url, headers=hdr, allow_redirects=True) as resp:
+                        if resp.status == 200:
+                            raw_bytes = await resp.read()
+                            if raw_bytes:
+                                break
         except Exception:
             raw_bytes = None
 
@@ -771,14 +823,18 @@ async def thumbnail_gen(thumb, filename):
                 mark = await watermark_image(raw_thumb, "@AutoUploader")
                 if mark != raw_thumb and os.path.exists(raw_thumb):
                     os.remove(raw_thumb)
+                _fit_tg_thumb(mark)
                 return mark
         elif thumb and os.path.exists(thumb):
-            return await watermark_image(thumb, "@AutoUploader")
+            mark = await watermark_image(thumb, "@AutoUploader")
+            _fit_tg_thumb(mark)
+            return mark
 
         cmd = f'ffmpeg -i {shlex.quote(filename)} -ss 00:00:02.000 -vframes 1 {shlex.quote(raw_thumb)} -y'
         proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         await proc.communicate()
         if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
+            _fit_tg_thumb(raw_thumb)
             return raw_thumb
         return None
     except Exception as e:

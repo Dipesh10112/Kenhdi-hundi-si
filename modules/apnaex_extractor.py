@@ -517,6 +517,7 @@ def extract_video_thumbnail(video_data: dict) -> str:
     for key in (
         "thumbnail",
         "video_thumbnail",
+        "video_thumb",
         "thumbnail_url",
         "thumb",
         "thumb_url",
@@ -526,9 +527,16 @@ def extract_video_thumbnail(video_data: dict) -> str:
         "poster_url",
         "image",
         "image_url",
+        "img",
+        "img_url",
+        "pic",
+        "photo",
         "cover",
         "cover_image",
         "banner",
+        "lecture_thumbnail",
+        "class_thumbnail",
+        "preview_image",
     ):
         raw_val = merged.get(key)
         if not raw_val or not isinstance(raw_val, str):

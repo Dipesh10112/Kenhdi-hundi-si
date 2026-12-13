@@ -368,9 +368,7 @@ def _format_item_captions(
         uploader_link = safe_uploader
         brand_link = safe_brand
 
-    downloaded_by_html = (
-        f"{brand_link} ({html.escape(handle_text)})" if handle_text else brand_link
-    )
+    downloaded_by_html = brand_link
 
     fmt_ctx = {
         "file_id": html.escape(file_id_str),
@@ -535,6 +533,8 @@ async def _get_or_create_forum_topic(bot, chat_id, topic_title: str) -> int | No
         if existing_id and int(existing_id) > 1:
             tid = int(existing_id)
             TOPIC_MEM_CACHE[cache_key] = tid
+            TOPIC_THUMB_POSTED.add(f"{cid}:{tid}")
+            TOPIC_HEADER_POSTED.add(f"{cid}:{tid}")
             return tid
 
         for attempt in range(1, 4):
@@ -1134,11 +1134,9 @@ async def process_single_item(
             if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
             else batch_thumb
         )
-        await _ensure_topic_thumbnail(
-            bot, chat_id, target_thread_id, topic_thumb, course_name, course_id
-        )
     else:
         target_thread_id = None
+        topic_thumb = None
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
     folder_path = _build_folder_path(subjectname, topicname, chapter_name, forum_title)
@@ -1204,6 +1202,11 @@ async def process_single_item(
 
         if not force_reupload and await db_instance.is_file_uploaded(course_id, primary_url):
             return True
+
+        if target_thread_id and not scheduled:
+            await _ensure_topic_thumbnail(
+                bot, chat_id, target_thread_id, topic_thumb, course_name, course_id
+            )
 
         await _ensure_topic_header_text(
             bot,
@@ -1713,10 +1716,6 @@ async def start_live_stream_batch(
             forum_title = _resolve_forum_topic_title(subj, topc, chap)
             is_forum_chat = await _chat_supports_topics(bot, chat_id)
             forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title) if is_forum_chat else None
-            if forum_id:
-                await _ensure_topic_thumbnail(
-                    bot, chat_id, forum_id, topic_thumb, course_name, course_id
-                )
 
             if forum_id and forum_id != live_state.get("active_topic_id"):
                 old_t_msg = live_state.get("topic_status_msg")
