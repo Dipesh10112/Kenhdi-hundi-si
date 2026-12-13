@@ -29,6 +29,7 @@ from modules.manager import create_topic
 from modules.apnaex_extractor import (
     stream_batch_apnaex_logic,
     resolve_single_video_url,
+    fetch_batch_thumbnail,
     RateLimitError,
     GENERIC_CONTAINER_NAMES,
 )
@@ -304,6 +305,31 @@ async def _resolve_user_handle(bot, user_id) -> tuple[str, str]:
     return result
 
 
+def _build_folder_path(subject_name: str, topic_name: str, chapter_name: str = "", forum_title: str = "") -> str:
+    """Build full readable app folder hierarchy (e.g. 'Arithmetic ▸ Percentage ▸ Class PDF')."""
+    segments: list[str] = []
+
+    def _add_seg(val: str):
+        s = " ".join(str(val or "").split()).strip()
+        if not s or s.lower() in ("general", "none", "null", "n/a", "untitled"):
+            return
+        if not segments or segments[-1].casefold() != s.casefold():
+            segments.append(s)
+
+    _add_seg(subject_name)
+    raw_trail = str(topic_name or "").strip()
+    trail_parts = [p.strip() for p in raw_trail.split("▸") if p.strip()]
+    if trail_parts:
+        for part in trail_parts:
+            _add_seg(part)
+    else:
+        _add_seg(chapter_name or forum_title)
+
+    if not segments:
+        return "General"
+    return " ▸ ".join(segments)
+
+
 def _format_item_captions(
     style_key: str,
     name: str,
@@ -316,6 +342,7 @@ def _format_item_captions(
     question_count: int = 0,
     raw_ts: str = "",
     user_handle: str | tuple[str, str] = "",
+    folder_path: str = "",
 ) -> tuple[str, str, str]:
     """Build the single fixed default caption format for Video, PDF, and Quiz HTML."""
     file_id_str = f"{max(1, int(file_seq_id or 1)):03d}"
@@ -327,6 +354,7 @@ def _format_item_captions(
 
     clean_topic = " ".join(str(topicname or "General").split()).strip()
     clean_sub = " ".join(str(subjectname or "General").split()).strip()
+    clean_folder = " ".join(str(folder_path or clean_topic or clean_sub or "General").split()).strip()
     clean_batch = " ".join(str(course_name or "Batch").split()).strip()
     clean_date = _format_caption_date(raw_ts, ts_str)
 
@@ -361,6 +389,7 @@ def _format_item_captions(
         "file_id": html.escape(file_id_str),
         "title": html.escape(clean_title[:160]),
         "topic": html.escape(clean_topic[:100]),
+        "folder": html.escape(clean_folder[:160]),
         "subject": html.escape(clean_sub[:100]),
         "batch": html.escape(clean_batch[:100]),
         "date": html.escape(clean_date[:40]),
@@ -541,6 +570,78 @@ async def _get_or_create_forum_topic(bot, chat_id, topic_title: str) -> int | No
     return None
 
 
+async def send_progress_card(
+    bot,
+    chat_id,
+    text: str,
+    photo: str | None = None,
+    thread_id: int | None = None,
+    media_state: dict | None = None,
+    cache_dir: str | None = None,
+):
+    """Send a progress/summary card with batch thumbnail photo when available, else plain text."""
+    cid = int(chat_id)
+    send_kwargs = {}
+    if thread_id and int(thread_id) > 1:
+        send_kwargs["message_thread_id"] = int(thread_id)
+
+    clean_photo = str(photo or "").strip()
+    if clean_photo.lower() in {"", "no", "none", "null"}:
+        clean_photo = ""
+
+    cached_fid = (media_state or {}).get("photo_file_id")
+    candidate = cached_fid or clean_photo
+
+    if candidate:
+        try:
+            sent = await bot.send_photo(
+                chat_id=cid,
+                photo=candidate,
+                caption=text,
+                **send_kwargs,
+            )
+            if media_state is not None and getattr(sent, "photo", None):
+                media_state["photo_file_id"] = sent.photo.file_id
+            return sent
+        except Exception as pe:
+            if not cached_fid and clean_photo.lower().startswith(("http://", "https://")):
+                tmp_dir = cache_dir or "downloads"
+                os.makedirs(tmp_dir, exist_ok=True)
+                local_img = os.path.join(tmp_dir, f"report_thumb_{int(time.time() * 1000)}.jpg")
+                try:
+                    if await helper._download_image_as_jpeg(clean_photo, local_img):
+                        sent = await bot.send_photo(
+                            chat_id=cid,
+                            photo=local_img,
+                            caption=text,
+                            **send_kwargs,
+                        )
+                        if media_state is not None and getattr(sent, "photo", None):
+                            media_state["photo_file_id"] = sent.photo.file_id
+                        return sent
+                except Exception as lpe:
+                    LOGGER.warning(f"Local progress thumbnail upload failed: {lpe}")
+                finally:
+                    try:
+                        if os.path.exists(local_img):
+                            os.remove(local_img)
+                    except Exception:
+                        pass
+            LOGGER.warning(f"Progress card send_photo failed, falling back to text: {pe}")
+
+    return await bot.send_message(chat_id=cid, text=text, **send_kwargs)
+
+
+async def edit_progress_card(msg_obj, text: str):
+    """Update either a photo-based progress card (edit_caption) or a text message (edit_text)."""
+    if not msg_obj:
+        return
+    if getattr(msg_obj, "photo", None):
+        await msg_obj.edit_caption(text)
+    else:
+        await msg_obj.edit_text(text)
+
+
 async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, course_id) -> bool:
     """Post and pin the batch thumbnail once in every chapter topic."""
     if not thumb or str(thumb).strip().lower() in {"", "no", "none", "null"}:
@@ -564,16 +665,40 @@ async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, co
     async with lock:
         if cache_key in TOPIC_THUMB_POSTED:
             return True
+        caption = (
+            f"📚 <b>{html.escape(str(course_name or 'Batch'))}</b>\n"
+            f"🆔 <code>{html.escape(str(course_id))}</code>"
+        )
         try:
-            photo_message = await bot.send_photo(
-                chat_id=cid,
-                photo=thumb,
-                caption=(
-                    f"📚 <b>{html.escape(str(course_name or 'Batch'))}</b>\n"
-                    f"🆔 <code>{html.escape(str(course_id))}</code>"
-                ),
-                message_thread_id=tid,
-            )
+            photo_message = None
+            try:
+                photo_message = await bot.send_photo(
+                    chat_id=cid,
+                    photo=thumb,
+                    caption=caption,
+                    message_thread_id=tid,
+                )
+            except Exception:
+                if str(thumb).strip().lower().startswith(("http://", "https://")):
+                    os.makedirs("downloads", exist_ok=True)
+                    local_img = os.path.join("downloads", f"topic_thumb_{int(time.time() * 1000)}.jpg")
+                    try:
+                        if await helper._download_image_as_jpeg(str(thumb).strip(), local_img):
+                            photo_message = await bot.send_photo(
+                                chat_id=cid,
+                                photo=local_img,
+                                caption=caption,
+                                message_thread_id=tid,
+                            )
+                    finally:
+                        try:
+                            if os.path.exists(local_img):
+                                os.remove(local_img)
+                        except Exception:
+                            pass
+                if not photo_message:
+                    raise
+
             try:
                 await photo_message.pin(disable_notification=True)
             except Exception as pin_error:
@@ -798,6 +923,8 @@ async def _refresh_video_url(url_data: dict) -> str:
             )
             if vid_meta.get("cookie") and not url_data.get("cookie"):
                 url_data["cookie"] = vid_meta["cookie"]
+            if vid_meta.get("thumbnail") and not url_data.get("thumbnail"):
+                url_data["thumbnail"] = vid_meta["thumbnail"]
             return refreshed
     except RateLimitError:
         raise
@@ -824,6 +951,7 @@ async def process_single_item(
     use_log_cache: bool = True,
     scheduled: bool = False,
     scheduled_posted_keys: set[str] | None = None,
+    batch_thumb: str | None = None,
 ):
     raw_name = url_data.get("name", "Untitled")
     name = await _maybe_await(helper.sanitize_name(raw_name))
@@ -859,13 +987,19 @@ async def process_single_item(
             return False
 
         target_thread_id: int | None = int(forum_id)
+        topic_thumb = (
+            thumb
+            if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
+            else batch_thumb
+        )
         await _ensure_topic_thumbnail(
-            bot, chat_id, target_thread_id, thumb, course_name, course_id
+            bot, chat_id, target_thread_id, topic_thumb, course_name, course_id
         )
     else:
         target_thread_id = None
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
+    folder_path = _build_folder_path(subjectname, topicname, chapter_name, forum_title)
     seq_num = counters.get("processed", 0) or (counters.get("video", 0) + counters.get("pdf", 0) + 1)
     owner_uid = (
         url_data.get("user_id")
@@ -885,6 +1019,7 @@ async def process_single_item(
         question_count=url_data.get("question_count", 0),
         raw_ts=timestamp,
         user_handle=user_handle,
+        folder_path=folder_path,
     )
 
     fail_reason = "Unknown error"
@@ -975,7 +1110,7 @@ async def process_single_item(
                 )
                 yt_kwargs = dict(
                     chat_id=int(chat_id),
-                    text=msg.YT_VIDEO_CAPTION + f"\n\n📖 <b>Subject:</b> {html.escape(subjectname)}\n📂 <b>Topic:</b> {html.escape(topicname)}\n📌 <b>{html.escape(name)}</b>",
+                    text=msg.YT_VIDEO_CAPTION + f"\n\n📖 <b>Subject:</b> {html.escape(subjectname)}\n📂 <b>Topic:</b> {html.escape(display_topic)}\n📁 <b>Folder:</b> {html.escape(folder_path)}\n📌 <b>{html.escape(name)}</b>",
                     reply_markup=kb,
                 )
                 if target_thread_id and int(target_thread_id) > 1:
@@ -1010,6 +1145,8 @@ async def process_single_item(
                             f"⬆️ <b>Uploading Video:</b> [{_make_file_bar(0)}] <b>0.0%</b>\n"
                             f"📦 <code>{helper._format_bytes(os.path.getsize(filename))}</code> • 🚀 Starting upload..."
                         )
+                    has_custom_thumb = bool(thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
+                    effective_video_thumb = thumb if has_custom_thumb else (url_data.get("thumbnail") or None)
                     sent_msg = await helper.send_vid(
                         bot,
                         primary_url,
@@ -1018,7 +1155,7 @@ async def process_single_item(
                         name,
                         int(chat_id),
                         target_thread_id,
-                        thumb,
+                        effective_video_thumb,
                         progress_cb=progress_cb,
                         log_forum_id=log_forum_id,
                         course_id=course_id,
@@ -1205,12 +1342,30 @@ async def start_live_stream_batch(
     save_dir = os.path.join("downloads", str(course_id))
     credit = data.get("credit", "")
     thumb = data.get("thumb", None)
+    batch_thumb = data.get("batch_thumb", None)
     chat_id = data.get("group_id", "")
     user_id = data.get("user_id", "")
     resolution = str(data.get("resolution") or "best")
     selected_subjects = data.get("selected_subjects") or None
     log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
     start_time = time.time()
+
+    if not batch_thumb and api_base and token:
+        batch_thumb = await fetch_batch_thumbnail(api_base, course_id, token, userid=str(userid or ""))
+        if batch_thumb:
+            await db_instance.update_batch_thumb(course_id, batch_thumb)
+
+    report_thumb = batch_thumb or (
+        thumb if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"}) else None
+    )
+    topic_thumb = (
+        thumb
+        if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null"})
+        else batch_thumb
+    )
+    report_media_state: dict = {}
+    if status_msg and getattr(status_msg, "photo", None):
+        report_media_state["photo_file_id"] = status_msg.photo.file_id
 
     ephemeral_msgs: list = []
     if status_msg:
@@ -1220,12 +1375,16 @@ async def start_live_stream_batch(
     mode_label = "FULL RE-UPLOAD / RECOVERY" if force_reupload else "LIVE STREAM"
     if not status_msg and chat_id:
         try:
-            status_msg = await bot.send_message(
+            status_msg = await send_progress_card(
+                bot,
                 int(chat_id),
                 f"{mode_icon} <b>{DEV_BRAND} — {mode_label}</b>\n\n"
                 f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
                 f"🔍 <b>Status:</b> Scanning lectures & uploading live...\n\n"
-                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>",
+                photo=report_thumb,
+                media_state=report_media_state,
+                cache_dir=save_dir,
             )
             ephemeral_msgs.append(status_msg)
         except Exception as e:
@@ -1292,14 +1451,14 @@ async def start_live_stream_batch(
 
         if status_msg:
             try:
-                await status_msg.edit_text(card_text)
+                await edit_progress_card(status_msg, card_text)
             except Exception:
                 pass
 
         t_msg = live_state.get("topic_status_msg")
         if t_msg:
             try:
-                await t_msg.edit_text(card_text)
+                await edit_progress_card(t_msg, card_text)
             except Exception:
                 pass
 
@@ -1332,7 +1491,7 @@ async def start_live_stream_batch(
             for target_msg in (status_msg, live_state.get("topic_status_msg")):
                 if target_msg:
                     try:
-                        await target_msg.edit_text(err_card)
+                        await edit_progress_card(target_msg, err_card)
                     except Exception:
                         pass
         except Exception as e:
@@ -1359,7 +1518,7 @@ async def start_live_stream_batch(
             forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title) if is_forum_chat else None
             if forum_id:
                 await _ensure_topic_thumbnail(
-                    bot, chat_id, forum_id, thumb, course_name, course_id
+                    bot, chat_id, forum_id, topic_thumb, course_name, course_id
                 )
 
             if forum_id and forum_id != live_state.get("active_topic_id"):
@@ -1369,10 +1528,14 @@ async def start_live_stream_batch(
                 live_state["active_topic_id"] = forum_id
                 live_state["topic_status_msg"] = None
                 try:
-                    new_t_msg = await bot.send_message(
+                    new_t_msg = await send_progress_card(
+                        bot,
                         int(chat_id),
                         _build_progress_text(),
-                        message_thread_id=int(forum_id),
+                        photo=report_thumb,
+                        thread_id=int(forum_id),
+                        media_state=report_media_state,
+                        cache_dir=save_dir,
                     )
                     live_state["topic_status_msg"] = new_t_msg
                     ephemeral_msgs.append(new_t_msg)
@@ -1405,6 +1568,7 @@ async def start_live_stream_batch(
                     use_log_cache=use_log_cache,
                     scheduled=scheduled,
                     scheduled_posted_keys=scheduled_posted_keys,
+                    batch_thumb=batch_thumb,
                 )
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")
@@ -1453,7 +1617,14 @@ async def start_live_stream_batch(
                 if counters["failed"] > 0 and not force_reupload:
                     summary_msg += f"\n\n⚠️ <b>Skipped Files (After Auto-Retry):</b> {counters['failed']}"
                 summary_msg += f"\n\n🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
-                await bot.send_message(int(chat_id), summary_msg)
+                await send_progress_card(
+                    bot,
+                    int(chat_id),
+                    summary_msg,
+                    photo=report_thumb,
+                    media_state=report_media_state,
+                    cache_dir=save_dir,
+                )
             except Exception:
                 pass
 
@@ -1486,6 +1657,7 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
     save_dir = os.path.join("downloads", str(course_id))
     credit = data.get("credit", "")
     thumb = data.get("thumb", None)
+    batch_thumb = data.get("batch_thumb", None)
     chat_id = data.get("group_id", "")
     counters = {"video": 0, "pdf": 0, "failed": 0, "processed": 0}
 
@@ -1517,6 +1689,7 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
                 chat_id,
                 counters,
                 max_retries=DEFAULT_MAX_RETRIES,
+                batch_thumb=batch_thumb,
             )
     finally:
         STOP_FLAGS.pop(batch_key, None)

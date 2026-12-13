@@ -104,7 +104,7 @@ Send your custom credit/channel name (e.g. <code>@MyChannel</code>), or send <co
 
 THUMBNAIL_OPTIONS = """<b>🖼 Custom Video Thumbnail (Optional)</b>
 
-Send a direct image URL (<code>https://...</code>) for video thumbnails, or send <code>no</code> for auto-generated thumbnail:"""
+Send a direct image URL (<code>https://...</code>) for custom video thumbnails, or send <code>no</code> to use the app's video thumbnail (or auto-generated if unavailable):"""
 
 GROUP_SETUP = """<b>👥 Target Group / Channel ID</b>
 
@@ -133,6 +133,7 @@ FIXED_VIDEO_CAPTION = (
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
     "<blockquote>"
     "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
     "<b>📖 Subject Name :</b> {subject}\n\n"
     "<b>📚 Batch Name :</b> {batch}"
     "</blockquote>\n\n"
@@ -146,6 +147,7 @@ FIXED_PDF_CAPTION = (
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
     "<blockquote>"
     "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
     "<b>📖 Subject Name :</b> {subject}\n\n"
     "<b>📚 Batch Name :</b> {batch}"
     "</blockquote>\n\n"
@@ -159,6 +161,7 @@ FIXED_QUIZ_CAPTION = (
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
     "<blockquote>"
     "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
     "<b>📖 Subject Name :</b> {subject}\n\n"
     "<b>📚 Batch Name :</b> {batch}\n\n"
     "<b>🧠 Quiz Details :</b> {quiz_details}"

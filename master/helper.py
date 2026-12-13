@@ -714,15 +714,60 @@ async def temp_File_name(name):
     return os.path.join("downloads", f"{name}_{int(time.time())}")
 
 
+async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
+    """Download a remote image (via aiohttp/wget) and normalize it as a valid RGB JPEG."""
+    try:
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        timeout = aiohttp.ClientTimeout(total=25, connect=10)
+        raw_bytes = None
+        try:
+            async with aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout
+            ) as session:
+                async with session.get(
+                    image_url,
+                    headers={"User-Agent": "okhttp/4.9.1"},
+                    allow_redirects=True,
+                ) as resp:
+                    if resp.status == 200:
+                        raw_bytes = await resp.read()
+        except Exception:
+            raw_bytes = None
+
+        if raw_bytes:
+            with open(dest_path, "wb") as f:
+                f.write(raw_bytes)
+        elif shutil.which("wget"):
+            cmd = f'wget -q -O {shlex.quote(dest_path)} {shlex.quote(image_url)}'
+            proc = await asyncio.create_subprocess_shell(
+                cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            await proc.communicate()
+
+        if not os.path.exists(dest_path) or os.path.getsize(dest_path) <= 0:
+            return False
+
+        with Image.open(dest_path) as img:
+            rgb_img = img.convert("RGB")
+            rgb_img.save(dest_path, format="JPEG", quality=90)
+        return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
+    except Exception:
+        try:
+            if os.path.exists(dest_path):
+                os.remove(dest_path)
+        except Exception:
+            pass
+        return False
+
+
 async def thumbnail_gen(thumb, filename):
     ts = int(time.time() * 1000)
     raw_thumb = f"thumb_{ts}.jpg"
     try:
-        if thumb and thumb.startswith("http"):
-            cmd = f'wget -q -O {shlex.quote(raw_thumb)} {shlex.quote(thumb)}'
-            proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            await proc.communicate()
-            if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
+        if thumb and str(thumb).strip().lower().startswith(("http://", "https://")):
+            if await _download_image_as_jpeg(str(thumb).strip(), raw_thumb):
                 mark = await watermark_image(raw_thumb, "@AutoUploader")
                 if mark != raw_thumb and os.path.exists(raw_thumb):
                     os.remove(raw_thumb)

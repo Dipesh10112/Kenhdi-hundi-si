@@ -25,7 +25,12 @@ from master.database import db_instance
 from master.server import HttpxClient
 from constant import msg
 from modules import appxdata, apnaex_extractor
-from modules.tasks import start_live_stream_batch, get_resolution_selector_keyboard
+from modules.tasks import (
+    start_live_stream_batch,
+    get_resolution_selector_keyboard,
+    send_progress_card,
+    edit_progress_card,
+)
 from modules.scheduler import schedule_or_reschedule_batch, parse_schedule_time, is_schedule_off
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -648,6 +653,9 @@ async def add_batch(bot, m, api, app_name):
 
         bid = _extract_batch_id(select)
         batch_name = _extract_batch_name(select)
+        batch_thumb = apnaex_extractor.extract_batch_thumbnail(select)
+        if not batch_thumb:
+            batch_thumb = await apnaex_extractor.fetch_batch_thumbnail(api, bid, clean_token, userid=str(userid or ""))
 
         # ==========================================
         # SUBJECT SELECTION (specific subjects or all)
@@ -885,6 +893,7 @@ async def add_batch(bot, m, api, app_name):
             thumb=thumb,
             selected_subjects=selected_subjects,
             resolution=resolution,
+            batch_thumb=batch_thumb,
         )
         await schedule_or_reschedule_batch(bot, course_id)
 
@@ -910,12 +919,16 @@ async def add_batch(bot, m, api, app_name):
             if force_reupload
             else "⚡ LIVE STREAM MODE STARTED"
         )
+        report_thumb = batch_thumb or thumb
         try:
-            group_status_msg = await bot.send_message(
+            group_status_msg = await send_progress_card(
+                bot,
                 int(group_id),
                 f"<b>{mode_heading} ({app_name})</b>\n\n"
                 f"📚 <b>Batch:</b> {batch_name} (<code>{course_id}</code>)\n"
                 f"🔄 <b>Status:</b> Scanning lectures & uploading live...",
+                photo=report_thumb,
+                cache_dir=f"downloads/{course_id}",
             )
         except Exception as e:
             LOGGER.error(f"Failed to send initial group status: {e}")
@@ -934,7 +947,8 @@ async def add_batch(bot, m, api, app_name):
     except apnaex_extractor.RateLimitError:
         if group_status_msg:
             try:
-                await group_status_msg.edit_text(
+                await edit_progress_card(
+                    group_status_msg,
                     "<b>⚠️ RATE LIMIT ALERT (429)!</b>\n\n"
                     "Server ne abhi IP par <b>1-hour rate limit</b> laga diya hai.\n"
                     "🛑 Bot ne aage requests bhejna rok diya hai."

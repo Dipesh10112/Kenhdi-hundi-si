@@ -205,6 +205,7 @@ class Database:
         thumb=None,
         selected_subjects=None,
         resolution: str = "best",
+        batch_thumb=None,
     ):
         batch_data = {
             "user_id": user_id,
@@ -218,6 +219,7 @@ class Database:
             "credit": credit,
             "filename": filename,
             "thumb": thumb,
+            "batch_thumb": batch_thumb,
             "selected_subjects": list(selected_subjects or []),
             "resolution": str(resolution or "best"),
             "user_deleted": False,
@@ -259,6 +261,21 @@ class Database:
             {
                 "$set": {
                     "time": time_str,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
+    async def update_batch_thumb(self, course_id, batch_thumb: str | None):
+        """Persist the app's batch thumbnail URL for an existing batch."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "batch_thumb": batch_thumb,
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
             },

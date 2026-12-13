@@ -103,6 +103,34 @@ async def fetch_appx_v1(api, batch_id, hdr):
         return []
 
 
+def _extract_item_thumbnail(item: dict) -> str:
+    """Extract video thumbnail URL from an AppX item dict if present."""
+    if not isinstance(item, dict):
+        return ""
+    for key in (
+        "thumbnail",
+        "video_thumbnail",
+        "thumbnail_url",
+        "thumb",
+        "thumb_url",
+        "yt_thumbnail",
+        "yt_thumb",
+        "poster",
+        "poster_url",
+        "image",
+        "image_url",
+        "cover",
+    ):
+        val = item.get(key)
+        if isinstance(val, str):
+            s = val.strip()
+            if s.startswith("//"):
+                return f"https:{s}"
+            if s.startswith(("http://", "https://")):
+                return s
+    return ""
+
+
 async def fetch_appx_v2(api, Batch_id, hdr, u=-1, TopicName=None, SubjectName=None):
     """Fetch data using Appx API v2 (folder-based structure)."""
     try:
@@ -142,6 +170,7 @@ async def fetch_appx_v2(api, Batch_id, hdr, u=-1, TopicName=None, SubjectName=No
                         "url": url,
                         "name": item.get("topic_name", item.get("name", item.get("Title", ""))),
                         "type": "video",
+                        "thumbnail": _extract_item_thumbnail(item),
                         "topicName": TopicName if TopicName else "",
                         "subjectName": SubjectName if SubjectName else "",
                         "timestamp": item.get("strtotime", item.get("createdAt", ""))
@@ -197,6 +226,7 @@ async def fetch_details(semaphore, api, batch_id, subject_id, topic_id, hdr, top
                             "url": video_url,
                             "name": name,
                             "type": "video",
+                            "thumbnail": _extract_item_thumbnail(j),
                             "topicName": topicName if topicName else "",
                             "subjectName": subjectName if subjectName else "",
                             "timestamp": j.get("strtotime", j.get("createdAt", j.get("startDate", "")))
