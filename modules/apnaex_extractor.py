@@ -547,37 +547,91 @@ def extract_video_thumbnail(video_data: dict) -> str:
     return ""
 
 
+def _extract_first_image_url(obj: dict, keys: tuple[str, ...]) -> str:
+    """Return the first decrypted http/https image URL matching any key in `keys`."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in keys:
+        raw_val = obj.get(key)
+        if not raw_val or not isinstance(raw_val, str):
+            continue
+        dec = _try_decrypt_url(raw_val)
+        if dec and dec.startswith(("http://", "https://")):
+            return dec
+    return ""
+
+
+def extract_topic_thumbnail(item_data: dict) -> str:
+    """Extract chapter/topic/subject/folder thumbnail URL from AppX/ClassX metadata."""
+    if isinstance(item_data, list) and item_data:
+        item_data = item_data[0]
+    if not isinstance(item_data, dict):
+        return ""
+    return _extract_first_image_url(
+        item_data,
+        (
+            "topic_logo",
+            "topic_thumbnail",
+            "topic_image",
+            "topic_thumb",
+            "chapter_logo",
+            "chapter_thumbnail",
+            "chapter_image",
+            "subject_logo",
+            "subject_thumbnail",
+            "subject_image",
+            "folder_logo",
+            "folder_thumbnail",
+            "folder_image",
+            "thumbnail",
+            "thumbnail_url",
+            "thumb",
+            "thumb_url",
+            "image",
+            "image_url",
+            "img",
+            "img_url",
+            "logo",
+            "logo_url",
+            "icon",
+            "icon_url",
+            "banner",
+            "banner_url",
+            "poster",
+            "cover",
+            "pic",
+            "photo",
+        ),
+    )
+
+
 def extract_batch_thumbnail(course_data: dict) -> str | None:
     """Extract and decrypt the batch/course thumbnail URL from AppX/ClassX course metadata."""
     if isinstance(course_data, list) and course_data:
         course_data = course_data[0]
     if not isinstance(course_data, dict):
         return None
-
-    for key in (
-        "course_thumbnail",
-        "thumbnail",
-        "thumb",
-        "thumbnail_url",
-        "thumb_url",
-        "course_image",
-        "banner",
-        "banner_url",
-        "poster",
-        "poster_url",
-        "image",
-        "image_url",
-        "cover",
-        "course_logo",
-        "logo",
-    ):
-        raw_val = course_data.get(key)
-        if not raw_val or not isinstance(raw_val, str):
-            continue
-        dec = _try_decrypt_url(raw_val)
-        if dec and dec.startswith(("http://", "https://")):
-            return dec
-    return None
+    found = _extract_first_image_url(
+        course_data,
+        (
+            "course_thumbnail",
+            "thumbnail",
+            "thumb",
+            "thumbnail_url",
+            "thumb_url",
+            "course_image",
+            "banner",
+            "banner_url",
+            "poster",
+            "poster_url",
+            "image",
+            "image_url",
+            "cover",
+            "course_logo",
+            "logo",
+        ),
+    )
+    return found or None
 
 
 async def fetch_batch_thumbnail(api_base: str, batch_id, token: str = "", userid: str = "") -> str | None:
@@ -3468,6 +3522,7 @@ async def _enqueue_content_items(
     stop_check=None,
     primary_chapter_name: str = "",
     resolution: str = "best",
+    chapter_thumb: str = "",
 ):
     clean_subject = " ".join(str(subject_name or "General").split())
     clean_chapter_trail = " ".join(str(chapter_trail or clean_subject).split())
@@ -3586,6 +3641,7 @@ async def _enqueue_content_items(
                     "resolution": resolution,
                     "cookie": vid_meta.get("cookie", ""),
                     "thumbnail": vid_meta.get("thumbnail", ""),
+                    "topicThumbnail": chapter_thumb,
                     "chapterName": forum_chapter,
                     "topicName": item_trail,
                     "subjectName": clean_subject,
@@ -3621,6 +3677,7 @@ async def _enqueue_content_items(
                 "topic_id": item.get("_topic_id", ""),
                 "concept_id": item.get("_concept_id", ""),
                 "parent_id": item.get("_parent_id", ""),
+                "topicThumbnail": chapter_thumb,
                 "chapterName": forum_chapter,
                 "topicName": item_trail,
                 "subjectName": clean_subject,
@@ -3700,6 +3757,7 @@ async def _enqueue_content_items(
                         "html_content": html_content,
                         "quiz_id": quiz_id,
                         "question_count": len(questions),
+                        "topicThumbnail": chapter_thumb,
                         "chapterName": forum_chapter,
                         "topicName": item_trail,
                         "subjectName": clean_subject,
@@ -3808,6 +3866,7 @@ async def _crawl_folder_tree(
     stats: dict,
     stop_check=None,
     resolution: str = "best",
+    folder_thumb: str = "",
 ):
     """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
     if stop_check and stop_check():
@@ -3870,6 +3929,7 @@ async def _crawl_folder_tree(
             stop_check,
             primary_chapter_name=primary_chap,
             resolution=resolution,
+            chapter_thumb=folder_thumb,
         )
 
     for folder in folders:
@@ -3884,6 +3944,7 @@ async def _crawl_folder_tree(
         if not fid:
             continue
 
+        cur_folder_thumb = extract_topic_thumbnail(folder) or folder_thumb
         if not root_folder_name:
             await _crawl_folder_tree(
                 session,
@@ -3899,6 +3960,7 @@ async def _crawl_folder_tree(
                 stats,
                 stop_check,
                 resolution=resolution,
+                folder_thumb=cur_folder_thumb,
             )
         else:
             primary_chap = _pick_smart_forum_chapter(root_folder_name, fname)
@@ -3921,6 +3983,7 @@ async def _crawl_folder_tree(
                     stop_check,
                     primary_chapter_name=primary_chap,
                     resolution=resolution,
+                    chapter_thumb=cur_folder_thumb,
                 )
 
 
@@ -4408,6 +4471,7 @@ async def stream_batch_apnaex_logic(
 
                 si = subject.get("subjectid")
                 sn = " ".join(str(subject.get("subject_name") or "General").split())
+                subj_thumb = extract_topic_thumbnail(subject)
                 if selected_subjects and sn.casefold() not in {str(x).casefold() for x in selected_subjects}:
                     continue
 
@@ -4423,6 +4487,7 @@ async def stream_batch_apnaex_logic(
 
                     topic_id = topic.get("topicid") or topic.get("id") or topic.get("_id")
                     topic_name = " ".join(str(topic.get("topic_name") or topic.get("name") or "").split())
+                    chap_thumb = extract_topic_thumbnail(topic) or subj_thumb
                     smart_chap = _pick_smart_forum_chapter(sn, topic_name)
 
                     subtopics = await _fetch_subtopics_or_concepts(
@@ -4474,6 +4539,7 @@ async def stream_batch_apnaex_logic(
                                 sn, base_trail, token, userid, queue, stats, stop_check,
                                 primary_chapter_name=smart_chap,
                                 resolution=resolution,
+                                chapter_thumb=chap_thumb,
                             )
                         else:
                             subtopics = []
@@ -4498,6 +4564,7 @@ async def stream_batch_apnaex_logic(
                                 sn, clean_chapter_trail, token, userid, queue, stats, stop_check,
                                 primary_chapter_name=smart_chap,
                                 resolution=resolution,
+                                chapter_thumb=chap_thumb,
                             )
 
             await _scan_course_level_quizzes(

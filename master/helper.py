@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 import aiohttp
-from PIL import Image
+from PIL import Image, ImageStat
 from logger import LOGGER
 from config import Config
 from master.database import db_instance
@@ -839,6 +839,78 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
         return False
 
 
+def _frame_visual_score(image_path: str) -> tuple[float, float]:
+    """Return (mean_brightness, stddev_contrast) for an extracted video frame."""
+    try:
+        with Image.open(image_path) as im:
+            stat = ImageStat.Stat(im.convert("L"))
+            return float(stat.mean[0]), float(stat.stddev[0])
+    except Exception:
+        return 0.0, 0.0
+
+
+async def _pick_best_video_frame(filename: str, raw_thumb: str) -> str | None:
+    """Seek inside the video to extract a non-black, contentful preview frame."""
+    dur = await duration(filename)
+    if dur >= 120:
+        candidates = [max(60, int(dur * 0.15)), int(dur * 0.30), int(dur * 0.50), 30, 5]
+    elif dur >= 20:
+        candidates = [int(dur * 0.35), int(dur * 0.65), 10, 5, 1]
+    elif dur >= 3:
+        candidates = [int(dur * 0.50), 1, 0]
+    else:
+        candidates = [5, 0.5, 0]
+
+    seen_t = set()
+    ordered_t = []
+    for t in candidates:
+        if t not in seen_t:
+            seen_t.add(t)
+            ordered_t.append(t)
+
+    best_score = -1.0
+    best_tmp = f"{raw_thumb}.best.jpg"
+    try:
+        for seek_t in ordered_t:
+            cand_tmp = f"{raw_thumb}.cand.jpg"
+            cmd = f'ffmpeg -ss {seek_t} -i {shlex.quote(filename)} -vframes 1 -q:v 2 {shlex.quote(cand_tmp)} -y'
+            proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            await proc.communicate()
+            if not (os.path.exists(cand_tmp) and os.path.getsize(cand_tmp) > 0):
+                continue
+
+            mean_b, std_c = _frame_visual_score(cand_tmp)
+            if mean_b >= 14.0 and std_c >= 12.0:
+                os.replace(cand_tmp, raw_thumb)
+                _fit_tg_thumb(raw_thumb)
+                LOGGER.info(f"[Thumb Source] ffmpeg frame (t={seek_t}s, mean={mean_b:.1f}, std={std_c:.1f})")
+                return raw_thumb
+
+            score = std_c if mean_b >= 4.0 else (mean_b * 0.25)
+            if score > best_score:
+                best_score = score
+                os.replace(cand_tmp, best_tmp)
+            else:
+                try:
+                    os.remove(cand_tmp)
+                except Exception:
+                    pass
+
+        if os.path.exists(best_tmp) and os.path.getsize(best_tmp) > 0:
+            os.replace(best_tmp, raw_thumb)
+            _fit_tg_thumb(raw_thumb)
+            LOGGER.info(f"[Thumb Source] ffmpeg best fallback frame (score={best_score:.1f})")
+            return raw_thumb
+        return None
+    finally:
+        for p in (f"{raw_thumb}.cand.jpg", best_tmp):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+
 async def thumbnail_gen(thumb, filename, bot=None):
     ts = int(time.time() * 1000)
     raw_thumb = f"thumb_{ts}.jpg"
@@ -878,15 +950,7 @@ async def thumbnail_gen(thumb, filename, bot=None):
             LOGGER.info("[Thumb Source] Local file")
             return mark
 
-        for seek_ts in ("00:00:05.000", "00:00:00.500", "00:00:00.000"):
-            cmd = f'ffmpeg -ss {seek_ts} -i {shlex.quote(filename)} -vframes 1 -q:v 2 {shlex.quote(raw_thumb)} -y'
-            proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            await proc.communicate()
-            if os.path.exists(raw_thumb) and os.path.getsize(raw_thumb) > 0:
-                _fit_tg_thumb(raw_thumb)
-                LOGGER.info(f"[Thumb Source] ffmpeg frame ({seek_ts})")
-                return raw_thumb
-        return None
+        return await _pick_best_video_frame(filename, raw_thumb)
     except Exception as e:
         LOGGER.error(f"Thumbnail gen error: {e}")
         return None

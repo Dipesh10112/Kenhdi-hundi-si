@@ -1159,9 +1159,14 @@ async def process_single_item(
             return False
 
         target_thread_id: int | None = int(forum_id)
+        app_topic_thumb = str(url_data.get("topicThumbnail") or "").strip()
+        if app_topic_thumb.lower() in {"", "no", "none", "null", "0"}:
+            app_topic_thumb = ""
         _thumb_lower = str(thumb or "").strip().lower()
         if _thumb_lower in {"off", "__off__", "without"}:
             topic_thumb = None
+        elif app_topic_thumb:
+            topic_thumb = app_topic_thumb
         elif _thumb_lower not in {"", "no", "none", "null"}:
             topic_thumb = thumb
         else:
