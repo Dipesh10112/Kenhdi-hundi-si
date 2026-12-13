@@ -841,6 +841,114 @@ PDF_MATERIAL_TYPES = (
 )
 
 
+def _extract_pdf_url_from_item(item: dict, preferred_field: str = "", old_url: str = "") -> str:
+    """Extract and decrypt a fresh PDF URL from an item or video details dict."""
+    if not isinstance(item, dict):
+        return ""
+    candidate_fields = list(PDF_FIELD_KEYS) + [
+        "download_link", "download_link2", "download_url", "url", "link", "path",
+    ]
+    if preferred_field and preferred_field in candidate_fields:
+        candidate_fields.remove(preferred_field)
+        candidate_fields.insert(0, preferred_field)
+
+    old_path = urlparse(str(old_url or "")).path if old_url else ""
+    first_valid = ""
+    for k in candidate_fields:
+        raw = item.get(k, "")
+        if not raw or not isinstance(raw, str):
+            continue
+        dec = _try_decrypt_url(raw.strip())
+        if not dec or not dec.startswith("http"):
+            continue
+        lower_u = dec.lower().split("?")[0]
+        if lower_u.endswith((".m3u8", ".mp4", ".mpd", ".mkv")) or "/videos/" in lower_u:
+            continue
+        if old_path and urlparse(dec).path == old_path:
+            return dec
+        if not first_valid:
+            first_valid = dec
+    return first_valid
+
+
+async def resolve_single_pdf_url(
+    session,
+    api_base: str,
+    batch_id,
+    headers: dict,
+    url_data: dict,
+) -> tuple[str, str]:
+    """Re-fetch a fresh signed PDF URL (and optional cookie) from ClassX/AppX endpoints."""
+    video_id = url_data.get("video_id", "")
+    pdf_field = url_data.get("pdf_field", "")
+    old_url = str(url_data.get("url", "")).split("||")[0].strip()
+    subject_id = url_data.get("subject_id", "")
+    topic_id = url_data.get("topic_id", "")
+    concept_id = url_data.get("concept_id", "")
+    parent_id = url_data.get("parent_id", "")
+    cookie_val = url_data.get("cookie", "")
+
+    if video_id:
+        for ytflag in (0, 1):
+            for fwc in (1, 0):
+                ep = (
+                    f"{api_base}/get/fetchVideoDetailsById"
+                    f"?course_id={batch_id}&video_id={video_id}&ytflag={ytflag}&folder_wise_course={fwc}"
+                )
+                res = await fetch(session, ep, headers)
+                vid_data = res.get("data", {}) if isinstance(res, dict) else {}
+                if isinstance(vid_data, list) and vid_data:
+                    vid_data = vid_data[0]
+                if isinstance(vid_data, dict) and vid_data:
+                    c_hdr = _extract_cookie_header(vid_data)
+                    if c_hdr:
+                        cookie_val = c_hdr
+                    fresh = _extract_pdf_url_from_item(vid_data, preferred_field=pdf_field, old_url=old_url)
+                    if fresh:
+                        return fresh, cookie_val
+
+    def _find_matching_item(rows: list[dict]) -> dict | None:
+        vid_str = str(video_id or "").strip()
+        old_path = urlparse(old_url).path if old_url else ""
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            rid = str(r.get("id") or r.get("_id") or r.get("video_id") or "").strip()
+            if vid_str and rid == vid_str:
+                return r
+            if old_path:
+                cand = _extract_pdf_url_from_item(r, preferred_field=pdf_field, old_url=old_url)
+                if cand and urlparse(cand).path == old_path:
+                    return r
+        return None
+
+    if subject_id and topic_id:
+        rows = await _fetch_topic_concept_classes(
+            session, api_base, batch_id, subject_id, topic_id, concept_id, headers
+        )
+        matched = _find_matching_item(rows)
+        if matched:
+            c_hdr = _extract_cookie_header(matched)
+            if c_hdr:
+                cookie_val = c_hdr
+            fresh = _extract_pdf_url_from_item(matched, preferred_field=pdf_field, old_url=old_url)
+            if fresh:
+                return fresh, cookie_val
+
+    if parent_id:
+        rows = await _fetch_folder_entries(session, api_base, batch_id, headers, str(parent_id))
+        matched = _find_matching_item(rows)
+        if matched:
+            c_hdr = _extract_cookie_header(matched)
+            if c_hdr:
+                cookie_val = c_hdr
+            fresh = _extract_pdf_url_from_item(matched, preferred_field=pdf_field, old_url=old_url)
+            if fresh:
+                return fresh, cookie_val
+
+    return old_url, cookie_val
+
+
 QUIZ_MATERIAL_TYPES = (
     "QUIZ",
     "QUIZ_V2",
@@ -3484,6 +3592,13 @@ async def _enqueue_content_items(
                 "name": exact_pdf_label,
                 "type": "pdf",
                 "is_pdf": True,
+                "video_id": video_id or "",
+                "pdf_field": pdf_field,
+                "cookie": vid_meta.get("cookie") or _extract_cookie_header(item),
+                "subject_id": item.get("_subject_id", ""),
+                "topic_id": item.get("_topic_id", ""),
+                "concept_id": item.get("_concept_id", ""),
+                "parent_id": item.get("_parent_id", ""),
                 "chapterName": forum_chapter,
                 "topicName": item_trail,
                 "subjectName": clean_subject,
@@ -3651,6 +3766,7 @@ async def _collect_folder_items_recursive(
         else:
             if trail_prefix:
                 entry["_custom_trail"] = trail_prefix
+            entry["_parent_id"] = str(parent_id)
             collected.append(entry)
 
     return collected
@@ -3691,6 +3807,7 @@ async def _crawl_folder_tree(
         if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
             folders.append(entry)
         else:
+            entry["_parent_id"] = str(parent_id)
             files.append(entry)
 
     # Ensure video/lecture folders are processed before PDF-only folders at the same level
@@ -4303,6 +4420,9 @@ async def stream_batch_apnaex_logic(
                             for it in items:
                                 if isinstance(it, dict):
                                     it["_custom_trail"] = clean_chapter_trail
+                                    it["_subject_id"] = si
+                                    it["_topic_id"] = topic_id
+                                    it["_concept_id"] = concept_id
                                     merged_chapter_items.append(it)
 
                         if merged_chapter_items:
@@ -4325,6 +4445,11 @@ async def stream_batch_apnaex_logic(
                         items = await _fetch_topic_concept_classes(
                             session, api_base, batch_id, si, topic_id, "", headers
                         )
+                        for it in items:
+                            if isinstance(it, dict):
+                                it["_subject_id"] = si
+                                it["_topic_id"] = topic_id
+                                it["_concept_id"] = ""
                         if items:
                             await _enqueue_content_items(
                                 session, api_base, batch_id, headers, items,

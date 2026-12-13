@@ -453,30 +453,69 @@ class Database:
     # ==========================================
     # 6. UPLOADED FILES & LOG CACHE TRACKING
     # ==========================================
-    async def is_file_uploaded(self, course_id, url: str) -> bool:
+    async def get_uploaded_file(self, course_id, url: str) -> dict | None:
         clean_u = str(url).split("?")[0].strip()
         query_ids = (
             [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
         )
-        doc = await self.uploaded_files.find_one(
+        return await self.uploaded_files.find_one(
             {"course_id": {"$in": query_ids}, "url_key": clean_u}
         )
-        return bool(doc)
 
-    async def mark_file_uploaded(self, course_id, url: str, chat_id):
+    async def is_file_uploaded(self, course_id, url: str) -> bool:
+        return bool(await self.get_uploaded_file(course_id, url))
+
+    async def mark_file_uploaded(
+        self,
+        course_id,
+        url: str,
+        chat_id,
+        forum_id: int | None = None,
+        group_msg_id: int | None = None,
+    ):
         clean_u = str(url).split("?")[0].strip()
+        fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+        set_doc = {
+            "course_id": course_id,
+            "url_key": clean_u,
+            "chat_id": str(chat_id),
+            "forum_id": fid,
+            "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if group_msg_id is not None and int(group_msg_id) > 0:
+            set_doc["group_msg_id"] = int(group_msg_id)
         await self.uploaded_files.update_one(
             {"course_id": course_id, "url_key": clean_u},
-            {
-                "$set": {
-                    "course_id": course_id,
-                    "url_key": clean_u,
-                    "chat_id": str(chat_id),
-                    "uploaded_at": datetime.now(timezone.utc).isoformat(),
-                }
-            },
+            {"$set": set_doc},
             upsert=True,
         )
+
+    async def get_topic_files_after_msg(
+        self,
+        course_id,
+        chat_id,
+        forum_id: int,
+        after_msg_id: int,
+        before_msg_id: int,
+    ) -> list[dict]:
+        """Return already-uploaded docs in the exact same topic sitting between after_msg_id and before_msg_id."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+        query = {
+            "course_id": {"$in": query_ids},
+            "chat_id": str(chat_id),
+            "forum_id": fid,
+            "group_msg_id": {"$gt": int(after_msg_id), "$lt": int(before_msg_id)},
+        }
+        return await self.uploaded_files.find(query).sort("group_msg_id", 1).to_list(length=5000)
+
+    async def unmark_uploaded_files_by_ids(self, doc_ids: list):
+        """Remove uploaded_files entries by MongoDB _id so they re-forward in sequence."""
+        if not doc_ids:
+            return
+        await self.uploaded_files.delete_many({"_id": {"$in": list(doc_ids)}})
 
     async def save_msg_id(self, url: str, msg_id: int, course_id=None):
         clean_u = str(url).split("?")[0].strip()

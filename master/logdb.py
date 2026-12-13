@@ -38,8 +38,8 @@ async def check_and_send_from_db(
                 }
                 if forum_id and int(forum_id) > 1:
                     copy_kwargs["message_thread_id"] = int(forum_id)
-                await bot.copy_message(**copy_kwargs)
-                return True
+                copied_msg = await bot.copy_message(**copy_kwargs)
+                return copied_msg or True
             except FloodWait as e:
                 LOGGER.warning(f"FloodWait: Sleeping {e.value}s")
                 await asyncio.sleep(e.value)

@@ -11,11 +11,12 @@ import asyncio
 import html
 import inspect
 import os
+import re
 import shutil
 import ssl
 import time
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import aiohttp
 import pytz
 from pyrogram.errors import FloodWait
@@ -29,6 +30,7 @@ from modules.manager import create_topic
 from modules.apnaex_extractor import (
     stream_batch_apnaex_logic,
     resolve_single_video_url,
+    resolve_single_pdf_url,
     fetch_batch_thumbnail,
     RateLimitError,
     GENERIC_CONTAINER_NAMES,
@@ -779,11 +781,80 @@ async def _notify_failed_file(
         pass
 
 
-async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, progress_cb=None) -> tuple[bool, str]:
-    os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
-    api_base = url_data.get("api_base", "")
-    token = url_data.get("token", "")
-    userid = str(url_data.get("userid", ""))
+def _is_signed_url_expired(url: str) -> bool:
+    """Return True if a CDN signed URL carries an Expires timestamp that has elapsed."""
+    try:
+        qs = parse_qs(urlparse(str(url or "")).query)
+        for key in ("Expires", "expires", "X-Amz-Expires"):
+            vals = qs.get(key)
+            if vals and str(vals[0]).strip().isdigit():
+                exp_ts = int(str(vals[0]).strip())
+                if exp_ts > 1_000_000_000 and time.time() >= (exp_ts - 10):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _build_pdf_header_profiles(url_data: dict) -> list[dict]:
+    """Build ordered header profiles (derived web host -> clean mobile/browser -> web.classx -> app API)."""
+    api_base = str(url_data.get("api_base") or "").strip()
+    token = str(url_data.get("token") or "").strip()
+    userid = str(url_data.get("userid") or "").strip()
+    cookie = str(url_data.get("cookie") or "").strip()
+    ua_chrome = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+
+    profiles: list[dict] = []
+    seen_refs: set[str] = set()
+
+    def _add_web(origin_url: str):
+        origin_clean = origin_url.rstrip("/")
+        if not origin_clean or origin_clean in seen_refs:
+            return
+        seen_refs.add(origin_clean)
+        h = {
+            "User-Agent": ua_chrome,
+            "Accept": "application/pdf,application/octet-stream,*/*",
+            "Accept-Encoding": "identity",
+            "Referer": f"{origin_clean}/",
+            "Origin": origin_clean,
+        }
+        if cookie:
+            h["Cookie"] = cookie
+        profiles.append(h)
+
+    if api_base:
+        parsed_api = urlparse(api_base if api_base.startswith("http") else f"https://{api_base}")
+        if parsed_api.netloc:
+            host = parsed_api.netloc
+            if "api." in host:
+                web_host = re.sub(r"api(?=\.)", "", host, count=1)
+                _add_web(f"https://{web_host}")
+            _add_web(f"https://{host}")
+
+    # Clean mobile/browser profiles (no Authorization/Referer — works for GCS/S3 signed URLs)
+    clean_mobile = {
+        "User-Agent": "okhttp/4.9.1",
+        "Accept": "application/pdf,application/octet-stream,*/*",
+        "Accept-Encoding": "identity",
+    }
+    if cookie:
+        clean_mobile["Cookie"] = cookie
+    profiles.append(clean_mobile)
+
+    clean_browser = {
+        "User-Agent": ua_chrome,
+        "Accept": "application/pdf,application/octet-stream,*/*",
+        "Accept-Encoding": "identity",
+    }
+    if cookie:
+        clean_browser["Cookie"] = cookie
+    profiles.append(clean_browser)
+
+    _add_web("https://web.classx.co.in")
 
     app_headers = {
         "User-Agent": "okhttp/4.9.1",
@@ -800,16 +871,52 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
     if api_base:
         app_headers["Referer"] = f"{api_base.rstrip('/')}/"
         app_headers["Origin"] = api_base.rstrip("/")
+    if cookie:
+        app_headers["Cookie"] = cookie
+    profiles.append(app_headers)
 
-    browser_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/pdf,application/octet-stream,*/*",
-        "Accept-Encoding": "identity",
-        "Referer": "https://web.classx.co.in/",
-    }
+    return profiles
+
+
+def _download_pdf_cloudscraper_sync(url: str, pdf_path: str, headers_list: list[dict]) -> tuple[bool, str]:
+    """Synchronous cloudscraper fallback for Cloudflare-protected PDF CDN URLs."""
+    try:
+        import cloudscraper
+        scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
+    except Exception:
+        import requests
+        scraper = requests.Session()
+
+    last_err = "Unknown PDF error"
+    for hdr in headers_list:
+        try:
+            with scraper.get(url, headers=hdr, stream=True, timeout=(20, 120), allow_redirects=True, verify=False) as resp:
+                if resp.status_code == 429:
+                    return False, "HTTP 429 Too Many Requests from PDF server"
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code} from PDF server"
+                    continue
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ct:
+                    last_err = "Server returned HTML instead of PDF"
+                    continue
+                written = 0
+                with open(pdf_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1048576):
+                        if chunk:
+                            f.write(chunk)
+                            written += len(chunk)
+                if written > 0:
+                    return True, ""
+                last_err = "Downloaded 0 bytes (empty file)"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+    return False, last_err
+
+
+async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, progress_cb=None) -> tuple[bool, str]:
+    os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
+    header_profiles = _build_pdf_header_profiles(url_data)
 
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
@@ -821,7 +928,7 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
     last_err = "Unknown PDF error"
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            for headers in (app_headers, browser_headers):
+            for headers in header_profiles:
                 async with session.get(url, headers=headers, allow_redirects=True) as resp:
                     if resp.status == 429:
                         raise RateLimitError("HTTP 429 Too Many Requests from PDF server")
@@ -867,13 +974,63 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
                         continue
 
                     return True, ""
-            return False, last_err
+
+        # Cloudflare TLS fingerprint fallback via cloudscraper when aiohttp gets 403/HTML
+        if "403" in last_err or "HTML" in last_err:
+            ok_cs, err_cs = await asyncio.to_thread(
+                _download_pdf_cloudscraper_sync, url, pdf_path, header_profiles[:4]
+            )
+            if ok_cs:
+                return True, ""
+            if "429" in err_cs:
+                raise RateLimitError(err_cs)
+            last_err = err_cs or last_err
+
+        return False, last_err
     except RateLimitError:
         raise
     except asyncio.TimeoutError:
         return False, "PDF download timed out (120s)"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
+
+
+async def _refresh_pdf_url(url_data: dict) -> str:
+    """Re-fetch a fresh signed PDF URL from AppX/ClassX endpoints when 403/expired occurs."""
+    api_base = url_data.get("api_base", "")
+    batch_id = url_data.get("batch_id", "")
+    token = url_data.get("token", "")
+    userid = url_data.get("userid", "")
+    if not (api_base and batch_id):
+        return url_data.get("url", "")
+    if not (
+        url_data.get("video_id")
+        or (url_data.get("subject_id") and url_data.get("topic_id"))
+        or url_data.get("parent_id")
+    ):
+        return url_data.get("url", "")
+
+    headers = {
+        "Client-Service": "Appx",
+        "source": "website",
+        "Auth-Key": "appxapi",
+        "Authorization": token,
+        "User-ID": str(userid),
+        "User-Agent": "okhttp/4.9.1",
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            refreshed, new_cookie = await resolve_single_pdf_url(
+                session, api_base, batch_id, headers, url_data
+            )
+            if new_cookie:
+                url_data["cookie"] = new_cookie
+            return refreshed or url_data.get("url", "")
+    except RateLimitError:
+        raise
+    except Exception as e:
+        LOGGER.error(f"Fresh PDF URL refresh failed ({url_data.get('name')}): {e}")
+        return url_data.get("url", "")
 
 
 async def _refresh_video_url(url_data: dict) -> str:
@@ -1061,7 +1218,7 @@ async def process_single_item(
         )
 
         success = False
-        if use_log_cache:
+        if use_log_cache or url_data.get("_force_log_forward"):
             success = await logdb.check_and_send_from_db(
                 bot,
                 primary_url,
@@ -1074,7 +1231,12 @@ async def process_single_item(
                 is_pdf=(file_type in ("pdf", "quiz_html")),
             )
         if success:
-            await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+            copied_mid = getattr(success, "id", None)
+            if copied_mid:
+                url_data["_uploaded_msg_id"] = int(copied_mid)
+            await db_instance.mark_file_uploaded(
+                course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=copied_mid
+            )
             if file_type in ("pdf", "quiz_html"):
                 counters["pdf"] += 1
             else:
@@ -1101,8 +1263,11 @@ async def process_single_item(
                 if target_thread_id and int(target_thread_id) > 1:
                     yt_kwargs["message_thread_id"] = int(target_thread_id)
                 sent_msg = await bot.send_message(**yt_kwargs)
+                url_data["_uploaded_msg_id"] = int(sent_msg.id)
                 await db_instance.save_msg_id(primary_url, sent_msg.id, course_id=course_id)
-                await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                await db_instance.mark_file_uploaded(
+                    course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=sent_msg.id
+                )
                 counters["video"] += 1
                 await asyncio.sleep(1.0)
                 return True
@@ -1146,7 +1311,10 @@ async def process_single_item(
                         course_id=course_id,
                     )
                     if sent_msg:
-                        await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                        url_data["_uploaded_msg_id"] = int(sent_msg.id)
+                        await db_instance.mark_file_uploaded(
+                            course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=sent_msg.id
+                        )
                         counters["video"] += 1
                         return True
                     fail_reason = "Telegram video upload returned None"
@@ -1174,6 +1342,16 @@ async def process_single_item(
         # 2. PDF UPLOAD
         elif file_type == "pdf":
             pdf_path = os.path.join(save_dir, f"{name}.pdf")
+            if not url_refreshed_once and _is_signed_url_expired(primary_url):
+                try:
+                    fresh_pdf = await _refresh_pdf_url(url_data)
+                    if fresh_pdf:
+                        url_data["url"] = fresh_pdf
+                        primary_url = fresh_pdf.split("||")[0].strip()
+                    url_refreshed_once = True
+                except RateLimitError:
+                    fail_reason = "Rate Limit (429) during PDF URL refresh"
+                    break
             if progress_cb:
                 retry_tag = f" (Retry {attempt - 1}/{max_retries})" if attempt > 1 else ""
                 await progress_cb(f"⬇️ <b>Downloading PDF{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
@@ -1207,7 +1385,10 @@ async def process_single_item(
                     prog = await bot.send_document(**pdf_send_kwargs)
                     await _copy_to_log_group(bot, prog, primary_url, log_forum_id, course_id=course_id)
 
-                    await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                    url_data["_uploaded_msg_id"] = int(prog.id)
+                    await db_instance.mark_file_uploaded(
+                        course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=prog.id
+                    )
                     counters["pdf"] += 1
                     await asyncio.sleep(0.8)
                     return True
@@ -1231,6 +1412,13 @@ async def process_single_item(
                 if progress_cb:
                     await progress_cb(f"🔄 <b>Auto-Retrying PDF ({attempt}/{max_retries}) in {backoff_s}s...</b>")
                 await asyncio.sleep(backoff_s)
+                if not url_refreshed_once:
+                    try:
+                        url_data["url"] = await _refresh_pdf_url(url_data)
+                        url_refreshed_once = True
+                    except RateLimitError:
+                        fail_reason = "Rate Limit (429) during PDF URL refresh"
+                        break
                 continue
 
         # 3. QUIZ HTML UPLOAD
@@ -1260,7 +1448,10 @@ async def process_single_item(
                 prog = await bot.send_document(**quiz_send_kwargs)
                 await _copy_to_log_group(bot, prog, primary_url, log_forum_id, course_id=course_id)
 
-                await db_instance.mark_file_uploaded(course_id, primary_url, chat_id)
+                url_data["_uploaded_msg_id"] = int(prog.id)
+                await db_instance.mark_file_uploaded(
+                    course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=prog.id
+                )
                 counters["pdf"] += 1
                 await asyncio.sleep(0.8)
                 return True
@@ -1482,7 +1673,28 @@ async def start_live_stream_batch(
         except Exception as e:
             LOGGER.error(f"Producer stream error: {e}")
 
+    async def _repost_bottom_card(old_msg, text: str, thread_id: int | None = None):
+        if old_msg:
+            await _safe_delete_message(old_msg)
+            if old_msg in ephemeral_msgs:
+                ephemeral_msgs.remove(old_msg)
+        new_msg = await send_progress_card(
+            bot,
+            int(chat_id),
+            text,
+            photo=report_thumb,
+            thread_id=thread_id,
+            media_state=report_media_state,
+            cache_dir=save_dir,
+        )
+        ephemeral_msgs.append(new_msg)
+        last_render_ts[0] = time.time()
+        return new_msg
+
     async def consumer():
+        nonlocal status_msg
+        topic_last_kept_msg_id: dict[int, int] = {}
+        reordered_url_keys: set[str] = set()
         while True:
             item = await queue.get()
             if item is None or is_batch_stopped(batch_key):
@@ -1508,22 +1720,12 @@ async def start_live_stream_batch(
 
             if forum_id and forum_id != live_state.get("active_topic_id"):
                 old_t_msg = live_state.get("topic_status_msg")
-                if old_t_msg:
-                    await _safe_delete_message(old_t_msg)
                 live_state["active_topic_id"] = forum_id
                 live_state["topic_status_msg"] = None
                 try:
-                    new_t_msg = await send_progress_card(
-                        bot,
-                        int(chat_id),
-                        _build_progress_text(),
-                        photo=report_thumb,
-                        thread_id=int(forum_id),
-                        media_state=report_media_state,
-                        cache_dir=save_dir,
+                    live_state["topic_status_msg"] = await _repost_bottom_card(
+                        old_t_msg, _build_progress_text(), thread_id=int(forum_id)
                     )
-                    live_state["topic_status_msg"] = new_t_msg
-                    ephemeral_msgs.append(new_t_msg)
                 except Exception as te:
                     LOGGER.warning(f"Could not post progress msg in topic {forum_id}: {te}")
 
@@ -1533,6 +1735,22 @@ async def start_live_stream_batch(
             live_state["title"] = item.get("name", "Untitled")[:50]
             live_state["action"] = "🔍 Checking cache / preparing..."
             await render_status_card(force=True)
+
+            prev_uploaded_total = counters["video"] + counters["pdf"]
+            topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+            clean_url_key = str(item.get("url", "")).split("||")[0].split("?")[0].strip()
+            if clean_url_key and clean_url_key in reordered_url_keys:
+                item["_force_log_forward"] = True
+                reordered_url_keys.discard(clean_url_key)
+            elif not force_reupload and clean_url_key:
+                existing_up = await db_instance.get_uploaded_file(course_id, clean_url_key)
+                if existing_up:
+                    ex_gmid = int(existing_up.get("group_msg_id") or 0)
+                    ex_fid = int(existing_up.get("forum_id") or 0)
+                    if ex_gmid > 0 and ex_fid == topic_scope_id:
+                        topic_last_kept_msg_id[topic_scope_id] = max(
+                            topic_last_kept_msg_id.get(topic_scope_id, 0), ex_gmid
+                        )
 
             try:
                 await process_single_item(
@@ -1563,6 +1781,65 @@ async def start_live_stream_batch(
             if is_batch_stopped(batch_key):
                 stats["stopped"] = True
                 break
+
+            uploaded_now = (counters["video"] + counters["pdf"]) > prev_uploaded_total
+            if uploaded_now and not stats.get("rate_limited") and not is_batch_stopped(batch_key):
+                new_mid = int(item.get("_uploaded_msg_id") or 0)
+                has_log_group = bool(
+                    getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+                )
+                if not force_reupload and new_mid > 0 and has_log_group:
+                    after_mid = topic_last_kept_msg_id.get(topic_scope_id, 0)
+                    later_docs = await db_instance.get_topic_files_after_msg(
+                        course_id, chat_id, topic_scope_id, after_msg_id=after_mid, before_msg_id=new_mid
+                    )
+                    if later_docs:
+                        del_msg_ids = [
+                            int(d["group_msg_id"])
+                            for d in later_docs
+                            if str(d.get("group_msg_id", "")).isdigit()
+                        ]
+                        for idx in range(0, len(del_msg_ids), 100):
+                            chunk = del_msg_ids[idx : idx + 100]
+                            try:
+                                await bot.delete_messages(int(chat_id), chunk)
+                            except Exception as de:
+                                LOGGER.warning(
+                                    f"Could not delete out-of-order messages in topic {topic_scope_id}: {de}"
+                                )
+                        await db_instance.unmark_uploaded_files_by_ids(
+                            [d["_id"] for d in later_docs if "_id" in d]
+                        )
+                        for d in later_docs:
+                            if d.get("url_key"):
+                                reordered_url_keys.add(d["url_key"])
+                        LOGGER.info(
+                            f"[Topic Sequence Reorder] Batch={course_id} | Topic={topic_scope_id} | "
+                            f"Deleted & queued {len(later_docs)} item(s) for log-forward after msg {new_mid}"
+                        )
+                if new_mid > 0:
+                    topic_last_kept_msg_id[topic_scope_id] = max(
+                        topic_last_kept_msg_id.get(topic_scope_id, 0), new_mid
+                    )
+
+                live_state["action"] = "✅ Uploaded! Moving to next item..."
+                bottom_text = _build_progress_text()
+                if forum_id:
+                    old_t_msg = live_state.get("topic_status_msg")
+                    live_state["topic_status_msg"] = None
+                    try:
+                        live_state["topic_status_msg"] = await _repost_bottom_card(
+                            old_t_msg, bottom_text, thread_id=int(forum_id)
+                        )
+                    except Exception as te:
+                        LOGGER.warning(f"Could not move progress card to bottom in topic {forum_id}: {te}")
+                elif status_msg and chat_id:
+                    old_s_msg = status_msg
+                    status_msg = None
+                    try:
+                        status_msg = await _repost_bottom_card(old_s_msg, bottom_text)
+                    except Exception as se:
+                        LOGGER.warning(f"Could not move progress card to bottom in chat {chat_id}: {se}")
 
             await db_instance.save_batch_status(
                 user_id,
