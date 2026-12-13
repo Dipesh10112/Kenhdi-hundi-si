@@ -295,7 +295,7 @@ async def del_batch_cmd(client, message):
             f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
             f"🪵 <b>Log Cache Cleared:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
             f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>\n\n"
-            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se (Log Group cache samet) hat gaya hai.</i>"
+            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se (DB records) hat gaya hai; Telegram Log Group ke messages/topics safe hain.</i>"
         )
     else:
         request_stop_batch(batch_id)

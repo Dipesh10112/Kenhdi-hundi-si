@@ -378,7 +378,6 @@ class Database:
         target_chat = str(
             chat_id or (batch_doc.get("group_id") if batch_doc else "")
         ).strip()
-        batch_name = " ".join(str((batch_doc or {}).get("select") or "").split()).strip()
 
         file_docs = await self.uploaded_files.find(
             {"course_id": {"$in": query_ids}}, {"url_key": 1}
@@ -389,9 +388,6 @@ class Database:
         if url_keys:
             log_query_clauses.append({"url_key": {"$in": url_keys}})
         log_query = {"$or": log_query_clauses}
-
-        log_docs = await self.msg_logs.find(log_query, {"msg_id": 1}).to_list(length=50000)
-        log_msg_ids = [int(d["msg_id"]) for d in log_docs if str(d.get("msg_id", "")).isdigit()]
 
         b_res = await self.batches.delete_many({"course_id": {"$in": query_ids}})
         f_res = await self.uploaded_files.delete_many({"course_id": {"$in": query_ids}})
@@ -405,19 +401,6 @@ class Database:
         log_chat = str(
             getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", "") or ""
         ).strip()
-        log_topic_ids = []
-        if log_chat:
-            topic_patterns = [f"\\[{re.escape(cid_str)}\\]$"]
-            if batch_name and batch_name.lower() != "unknown":
-                topic_patterns.append(f"^{re.escape(batch_name.lower())}")
-            log_topic_query = {
-                "chat_id": log_chat,
-                "$or": [{"subject_key": {"$regex": pat}} for pat in topic_patterns],
-            }
-            lt_docs = await self.topics.find(log_topic_query, {"topic_id": 1}).to_list(length=50)
-            log_topic_ids = [int(d["topic_id"]) for d in lt_docs if str(d.get("topic_id", "")).isdigit()]
-            lt_res = await self.topics.delete_many(log_topic_query)
-            t_deleted += lt_res.deleted_count
 
         return {
             "batches_deleted": b_res.deleted_count,
@@ -426,8 +409,8 @@ class Database:
             "topics_cleared": t_deleted,
             "chat_id": target_chat,
             "log_chat": log_chat,
-            "log_topic_ids": log_topic_ids,
-            "log_msg_ids": log_msg_ids,
+            "log_topic_ids": [],
+            "log_msg_ids": [],
         }
 
     # ==========================================

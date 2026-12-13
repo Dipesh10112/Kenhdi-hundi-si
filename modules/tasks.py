@@ -93,15 +93,15 @@ def request_stop_batch(course_id=None) -> list[str]:
 
 
 async def delete_batch_data(course_id, chat_id=None, bot=None) -> dict:
-    """Stop batch, wipe DB records, log cache (msg_logs), Telegram log topics/messages, & temp folder."""
+    """Stop batch, wipe DB records, log cache (msg_logs), target topic cache, & temp folder (preserves Telegram Log Group)."""
     cid = str(course_id).strip()
     request_stop_batch(cid)
     from modules.scheduler import cancel_batch_scheduler
     cancel_batch_scheduler(cid)
     res = await db_instance.delete_batch_completely(cid, chat_id=chat_id)
 
-    chats_to_clear = [c for c in (res.get("chat_id"), res.get("log_chat")) if c]
-    for target_chat in chats_to_clear:
+    target_chat = res.get("chat_id")
+    if target_chat:
         for k in [k for k in TOPIC_MEM_CACHE if k.startswith(f"{target_chat}:")]:
             TOPIC_MEM_CACHE.pop(k, None)
         for k in [k for k in TOPIC_THUMB_POSTED if k.startswith(f"{target_chat}:")]:
@@ -109,21 +109,6 @@ async def delete_batch_data(course_id, chat_id=None, bot=None) -> dict:
         for k in [k for k in TOPIC_HEADER_POSTED if k.startswith(f"{target_chat}:")]:
             TOPIC_HEADER_POSTED.discard(k)
         CHANNEL_LAST_TOPIC.pop(str(target_chat), None)
-
-    log_chat = res.get("log_chat")
-    if bot and log_chat:
-        for ltid in res.get("log_topic_ids") or []:
-            try:
-                await bot.delete_forum_topic(int(log_chat), int(ltid))
-            except Exception:
-                pass
-        log_msg_ids = res.get("log_msg_ids") or []
-        for idx in range(0, len(log_msg_ids), 100):
-            chunk = log_msg_ids[idx : idx + 100]
-            try:
-                await bot.delete_messages(int(log_chat), chunk)
-            except Exception:
-                pass
 
     save_dir = os.path.join("downloads", cid)
     try:
