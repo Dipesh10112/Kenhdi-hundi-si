@@ -1185,6 +1185,9 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/livecoursequizbyid?courseid={batch_id}&quizid={quiz_id}", False),
         (f"{api_base}/get/livequizbyid?course_id={batch_id}&quiz_id={quiz_id}", False),
     ]
+    ts_id_ctx = _is_valid_quiz_ref_val(
+        (item_data or {}).get("test_series_id") or (item_data or {}).get("testseries_id")
+    ) if isinstance(item_data, dict) else ""
     test_endpoints = [
         (f"{api_base}/get/test_title_by_id?id={quiz_id}" + (f"&userid={uid}" if uid else ""), quiz_kind == "quiz"),
         (f"{api_base}/get/test_question_list?test_id={quiz_id}&course_id={batch_id}", False),
@@ -1196,11 +1199,16 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/test_titlev2?id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/testquestion?start=-1&testid={quiz_id}", False),
         (f"{api_base}/get/test_question?start=-1&testid={quiz_id}", False),
+        (f"{api_base}/get/testquestionv2?testid={quiz_id}&courseid={batch_id}", False),
+        (f"{api_base}/get/test_questionv2?test_id={quiz_id}&course_id={batch_id}", False),
+        (f"{api_base}/get/get_test_by_id?id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/test_question_list?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_questions?test_id={quiz_id}", False),
         (f"{api_base}/get/test_questions?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_title_by_id?id={quiz_id}", quiz_kind == "quiz"),
     ]
+    if ts_id_ctx:
+        test_endpoints.insert(0, (f"{api_base}/get/test_titlev2?testseriesid={ts_id_ctx}&id={quiz_id}&userid={uid}", False))
 
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
 
@@ -3937,7 +3945,7 @@ def _extract_series_ids_from_obj(obj) -> list[str]:
     ids: list[str] = []
     if not isinstance(obj, dict):
         return ids
-    for k in ("test_series_id", "testseries_id", "testSeriesId", "linked_test_series_id"):
+    for k in ("test_series_id", "testseries_id", "testSeriesId", "linked_test_series_id", "linked_testseries_id"):
         raw = obj.get(k)
         if isinstance(raw, (int, str)):
             for part in str(raw).split(","):
@@ -3952,13 +3960,14 @@ def _extract_series_ids_from_obj(obj) -> list[str]:
                     v = _is_valid_quiz_ref_val(entry)
                 if v and v not in ids:
                     ids.append(v)
-    ts_list = obj.get("test_series")
-    if isinstance(ts_list, list):
-        for entry in ts_list:
-            if isinstance(entry, dict):
-                v = _is_valid_quiz_ref_val(entry.get("id") or entry.get("test_series_id") or entry.get("testseries_id"))
-                if v and v not in ids:
-                    ids.append(v)
+    for list_k in ("test_series", "testseries", "testSeries", "test_series_details"):
+        ts_list = obj.get(list_k)
+        if isinstance(ts_list, list):
+            for entry in ts_list:
+                if isinstance(entry, dict):
+                    v = _is_valid_quiz_ref_val(entry.get("id") or entry.get("test_series_id") or entry.get("testseries_id"))
+                    if v and v not in ids:
+                        ids.append(v)
     return ids
 
 
@@ -3979,14 +3988,12 @@ def _looks_like_direct_test_item(t: dict) -> bool:
 
 
 async def _fetch_first_valid_list(session, endpoints: list[str], headers: dict) -> list[dict]:
-    """Try endpoint variants in order and stop once a real API response (with data or valid schema) is reached."""
+    """Try endpoint variants in order and return the first non-empty list of dicts."""
     for ep in endpoints:
         res = await fetch(session, ep, headers)
         rows = _extract_list_from_api_payload(res)
         if rows:
             return rows
-        if isinstance(res, dict) and "data" in res:
-            return []
     return []
 
 
@@ -4026,7 +4033,10 @@ async def _emit_course_test_entry(
     t_subj = " ".join(str(t.get("subject_name") or t.get("subject") or t.get("subjectName") or "").split())
     t_topic = " ".join(str(t.get("topic_name") or t.get("chapter_name") or series_title or "").split())
 
-    if selected_norm and t_subj and t_subj.casefold() not in selected_norm:
+    include_all_tests = not selected_norm or bool(
+        selected_norm & {"tests & quizzes", "tests", "test", "quizzes", "quiz"}
+    )
+    if not include_all_tests and t_subj and t_subj.casefold() not in selected_norm:
         return
 
     if default_kind == "quiz":
@@ -4135,6 +4145,7 @@ async def _scan_course_level_quizzes(
         return
     selected_norm = {str(x).strip().casefold() for x in (selected_subjects or []) if str(x).strip()}
     uid_q = str(userid or (headers or {}).get("User-ID") or (headers or {}).get("User-Id") or "").strip()
+    before_scanned = stats.get("scanned", 0)
 
     # 1. Discover any linked test_series_id(s) from course metadata
     discovered_series: dict[str, str] = {}
@@ -4157,12 +4168,18 @@ async def _scan_course_level_quizzes(
     # 2. Scan course test-series list endpoints
     series_endpoint_groups = [
         [
+            f"{api_base}/get/testseriesbycourse?courseid={batch_id}&userid={uid_q}&start=-1",
             f"{api_base}/get/testseriesbycourse?courseid={batch_id}&userid={uid_q}",
-            f"{api_base}/get/testseriesbycourse?course_id={batch_id}&userid={uid_q}",
+            f"{api_base}/get/testseriesbycourse?course_id={batch_id}&userid={uid_q}&start=-1",
+            f"{api_base}/get/test_series_by_course?courseid={batch_id}&userid={uid_q}&start=-1",
+            f"{api_base}/get/test_series_by_course?course_id={batch_id}&userid={uid_q}&start=-1",
         ],
         [
+            f"{api_base}/get/alltestseriesfrmcourse?courseid={batch_id}&start=-1",
             f"{api_base}/get/course_test_series?course_id={batch_id}&start=-1",
+            f"{api_base}/get/course_test_series?courseid={batch_id}&start=-1",
             f"{api_base}/get/get_test_series_by_course?course_id={batch_id}&start=-1",
+            f"{api_base}/get/get_test_series_by_course?courseid={batch_id}&start=-1",
             f"{api_base}/get/test_series?course_id={batch_id}&start=-1",
             f"{api_base}/get/get_all_test_series?course_id={batch_id}&start=-1",
         ],
@@ -4196,9 +4213,11 @@ async def _scan_course_level_quizzes(
         ts_test_rows = await _fetch_first_valid_list(
             session,
             [
+                f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id=-1&userid={uid_q}&start=-1",
                 f"{api_base}/get/test_titlev2?testseriesid={ts_id}&userid={uid_q}&start=-1",
                 f"{api_base}/get/test_titlev2?test_series_id={ts_id}&userid={uid_q}&start=-1",
                 f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id=-1&start=-1",
+                f"{api_base}/get/test_title?testseriesid={ts_id}&userid={uid_q}&start=-1",
                 f"{api_base}/get/test_title?testseriesid={ts_id}&start=-1",
                 f"{api_base}/get/test_title?test_series_id={ts_id}&start=-1",
                 f"{api_base}/get/test_title_list?test_series_id={ts_id}&start=-1",
@@ -4210,6 +4229,7 @@ async def _scan_course_level_quizzes(
             ts_subjects = await _fetch_first_valid_list(
                 session,
                 [
+                    f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}&start=-1",
                     f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}",
                     f"{api_base}/get/test_subjects?testseriesid={ts_id}",
                     f"{api_base}/get/test_subjects?test_series_id={ts_id}",
@@ -4311,7 +4331,11 @@ async def _scan_course_level_quizzes(
             "test",
             [
                 f"{api_base}/get/get_test_by_course?course_id={batch_id}&start=-1",
+                f"{api_base}/get/get_test_by_course?courseid={batch_id}&start=-1",
                 f"{api_base}/get/course_tests?course_id={batch_id}&start=-1",
+                f"{api_base}/get/alltestfrmcourse?courseid={batch_id}&start=-1",
+                f"{api_base}/get/alltestsfrmcourse?courseid={batch_id}&start=-1",
+                f"{api_base}/get/folder_wise_course_test?course_id={batch_id}&start=-1",
             ],
         ),
     ]
@@ -4328,6 +4352,10 @@ async def _scan_course_level_quizzes(
                 session, api_base, batch_id, headers, token, userid, queue, stats,
                 t, default_kind=default_kind, selected_norm=selected_norm,
             )
+    added_tests = max(0, stats.get("scanned", 0) - before_scanned)
+    LOGGER.info(
+        f"[Course Tests Scan] Batch={batch_id} | LinkedSeries={list(discovered_series.keys())} | Added={added_tests}"
+    )
 
 
 async def stream_batch_apnaex_logic(
