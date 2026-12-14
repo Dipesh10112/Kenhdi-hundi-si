@@ -475,8 +475,15 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
 
 
 def _cdn_host_rank(u: str) -> int:
-    """Rank live Akamai/CloudFront/v2/v3 mirrors ahead of v1, transcoded Edge-Cache, and legacy hosts."""
+    """Rank live Akamai/CloudFront/v2/v3 mirrors ahead of legacy hosts and HTML web-player wrappers."""
     lu = u.lower()
+    if (
+        "player.appx.co.in/" in lu
+        or "appx-play.classx.co.in/" in lu
+        or "combined-img-player" in lu
+        or "/app-player" in lu
+    ):
+        return 9
     if (
         "akamai.net.in" in lu
         or "cloudfront.net" in lu

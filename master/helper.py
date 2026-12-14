@@ -258,9 +258,9 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
                     for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
                         urls.append(f"{mh}{parent_vdir}/{fname}{mq}")
 
-    if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path:
+    if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path or "hls-drm" in path:
         parent_dir = path.rsplit("/", 1)[0]
-        non_drm_dir = parent_dir.replace("/drm-hls", "/hls").replace("/drm/", "/videos/")
+        non_drm_dir = re.sub(r"/(?:drm-hls|hls-drm-[a-z0-9]+)", "/hls", parent_dir, flags=re.I).replace("/drm/", "/videos/")
         drm_hls_dir = parent_dir.replace("/drm-hls", "/hls")
         extra_fnames = tuple(
             fn for fn in (cleaned_fname, short_master_fname, "master.m3u8", "index.m3u8", "playlist.m3u8") if fn
@@ -409,6 +409,8 @@ async def _run_fast_ytdlp(
     aria_flags = ""
     if HAS_ARIA2 and is_direct_file:
         aria_flags = '--downloader aria2c --downloader-args "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M" '
+    elif not is_direct_file:
+        aria_flags = '--downloader-args "ffmpeg_i:-allowed_extensions ALL -allowed_segment_extensions ALL" '
 
     res_digits = str(resolution or "best").lower().rstrip("p").strip()
     format_flag = ""
@@ -455,7 +457,10 @@ async def _run_fast_ytdlp(
     found = _find_downloaded_file(save_dir, video_name)
     if proc.returncode == 0 and found:
         return found, ""
-    return None, stderr.decode(errors="ignore").strip()[-250:]
+    raw_err = stderr.decode(errors="ignore").strip()
+    err_lines = [ln for ln in raw_err.splitlines() if ln.strip() and not ln.strip().startswith("WARNING:")]
+    concise_err = "\n".join(err_lines)[-250:] if err_lines else raw_err[-250:]
+    return None, concise_err
 
 
 async def _run_ffmpeg_hls(
@@ -466,6 +471,7 @@ async def _run_ffmpeg_hls(
         f'ffmpeg -y -loglevel error '
         f'-headers {shlex.quote(headers_arg)} '
         f'-allowed_extensions ALL '
+        f'-allowed_segment_extensions ALL '
         f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
         f'-i {shlex.quote(stream_url)} '
         f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
@@ -549,6 +555,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             return None
 
         last_err = ""
+        attempted_fast_urls: set[str] = set()
 
         # Fast-path: probe each fallback entry's direct URL first before exhausting 32 mirror mutations on entry #0
         if len(raw_url_list) > 1:
@@ -557,6 +564,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 if is_yt:
                     continue
                 c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
+                if "player.appx.co.in/" in c_url.lower() or "appx-play.classx.co.in/" in c_url.lower():
+                    continue
+                attempted_fast_urls.add(c_url)
                 h_profs = _build_classx_header_profiles(c_url, api_base=api_base, cookie=cookie)
                 fast_hits, _ = await _verify_working_candidate_urls([c_url], h_profs)
                 if fast_hits:
@@ -576,13 +586,18 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if "*" in raw_url and not is_yt:
                 clean_url, dec_key = raw_url.split("*", 1)
 
+            if "player.appx.co.in/" in clean_url.lower() or "appx-play.classx.co.in/" in clean_url.lower():
+                continue
+
             header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base, cookie=cookie)
 
             if is_yt:
                 h_dict, h_str, ref = header_profiles[0]
                 verified_hits = [(clean_url, h_dict, h_str, ref)]
             else:
-                raw_candidates = _generate_candidate_urls(clean_url, resolution=resolution)
+                raw_candidates = [u for u in _generate_candidate_urls(clean_url, resolution=resolution) if u not in attempted_fast_urls]
+                if not raw_candidates:
+                    continue
                 verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)
                 if not verified_hits:
                     last_err = f"{probe_status} on {clean_url[:160]}"
