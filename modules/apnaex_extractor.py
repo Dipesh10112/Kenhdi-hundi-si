@@ -393,7 +393,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                         continue
                     is_direct_xor_media = dec_path.lower().split("?")[0].endswith((".mp4", ".mkv", ".webm"))
                     full_u = f"{dec_path}*{dec_key}" if (dec_key and is_direct_xor_media) else dec_path
-                    is_drm = "/drm/" in dec_path.lower() or "drm-hls" in dec_path.lower()
+                    is_drm = _is_drm_stream_url(dec_path)
                     is_res_match = bool(pref_res and (_matches_resolution(item, pref_res) or _matches_resolution(dec_path, pref_res)))
                     if is_drm:
                         (matched_drm if is_res_match else active_drm).append(full_u)
@@ -451,7 +451,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                 is_res_match = bool(pref_res and _matches_resolution(dec, pref_res))
                 if "/uploadvideo" in lower_dec:
                     legacy_links.append(dec)
-                elif "/drm/" in lower_dec or "drm-hls" in lower_dec:
+                elif _is_drm_stream_url(dec):
                     (matched_drm if is_res_match else active_drm).append(dec)
                 else:
                     (matched_non_drm if is_res_match else active_non_drm).append(dec)
@@ -474,15 +474,25 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
     return "||".join(ordered) if ordered else ""
 
 
-def _cdn_host_rank(u: str) -> int:
-    """Rank live Akamai/CloudFront/v2/v3 mirrors ahead of legacy hosts and HTML web-player wrappers."""
+def _is_web_player_url(u: str) -> bool:
     lu = u.lower()
-    if (
+    return (
         "player.appx.co.in/" in lu
         or "appx-play.classx.co.in/" in lu
         or "combined-img-player" in lu
         or "/app-player" in lu
-    ):
+    )
+
+
+def _is_drm_stream_url(u: str) -> bool:
+    lu = u.lower()
+    return "/drm/" in lu or "drm-hls" in lu or "hls-drm" in lu
+
+
+def _cdn_host_rank(u: str) -> int:
+    """Rank live Akamai/CloudFront/v2/v3 mirrors ahead of legacy hosts and HTML web-player wrappers."""
+    lu = u.lower()
+    if _is_web_player_url(u):
         return 9
     if (
         "akamai.net.in" in lu
@@ -503,8 +513,8 @@ def _cdn_host_rank(u: str) -> int:
 def _has_active_non_drm(urls: list[str]) -> bool:
     return any(
         "/uploadvideo" not in u.lower()
-        and "/drm/" not in u.lower()
-        and "drm-hls" not in u.lower()
+        and not _is_drm_stream_url(u)
+        and not _is_web_player_url(u)
         for u in urls
     )
 
@@ -858,19 +868,20 @@ async def resolve_single_video_url(
         non_drm = sorted(
             [
                 u for u in collected_urls
-                if "/uploadvideo" not in u.lower() and "/drm/" not in u.lower() and "drm-hls" not in u.lower()
+                if "/uploadvideo" not in u.lower() and not _is_drm_stream_url(u) and not _is_web_player_url(u)
             ],
             key=_cdn_host_rank,
         )
         drm = sorted(
             [
                 u for u in collected_urls
-                if "/drm/" in u.lower() or "drm-hls" in u.lower()
+                if _is_drm_stream_url(u)
             ],
             key=_cdn_host_rank,
         )
         legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
-        final_list = (non_drm[:12] + drm[:12] + legacy[:4])
+        web_players = [u for u in collected_urls if _is_web_player_url(u)]
+        final_list = (non_drm[:12] + drm[:12] + legacy[:4]) or web_players[:4]
         res_str = "||".join(final_list)
         LOGGER.info(f"[VideoURL Resolved] id={video_id} -> {res_str[:160]}")
         return res_str

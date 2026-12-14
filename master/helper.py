@@ -458,8 +458,13 @@ async def _run_fast_ytdlp(
     if proc.returncode == 0 and found:
         return found, ""
     raw_err = stderr.decode(errors="ignore").strip()
-    err_lines = [ln for ln in raw_err.splitlines() if ln.strip() and not ln.strip().startswith("WARNING:")]
-    concise_err = "\n".join(err_lines)[-250:] if err_lines else raw_err[-250:]
+    err_lines = [
+        ln.strip() for ln in raw_err.splitlines()
+        if ln.strip()
+        and not ln.strip().lower().startswith("warning:")
+        and "passing cookies as a header" not in ln.lower()
+    ]
+    concise_err = " | ".join(err_lines)[-220:] if err_lines else raw_err[-220:]
     return None, concise_err
 
 
@@ -527,7 +532,7 @@ async def _download_from_hits(
             LOGGER.info(f"[yt-dlp-16x] Downloaded: {video_name} ({os.path.getsize(found)} bytes)")
             return found, ""
         last_err = err
-        LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[:150]}")
+        LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[-220:]}")
 
     if not is_yt:
         for cand, h_dict, h_str, ref in verified_hits[:4]:
@@ -540,6 +545,7 @@ async def _download_from_hits(
                 LOGGER.info(f"[ffmpeg-hls] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
                 return output_path, ""
             last_err = err
+            LOGGER.warning(f"[ffmpeg-hls] Fallback failed on {cand[:85]} -> {err[-220:]}")
     return None, last_err
 
 
