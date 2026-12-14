@@ -697,8 +697,6 @@ async def add_batch(bot, m, api, app_name):
             subject_names = []
 
         if subject_names:
-            if not any(x.strip().lower() in ("tests & quizzes", "tests", "quizzes") for x in subject_names):
-                subject_names.append("Tests & Quizzes")
             subject_text = "<b>📚 Select subjects to upload</b>\n\n"
             subject_text += "\n".join(
                 f"<code>{i + 1}.</code> {html.escape(name)}"

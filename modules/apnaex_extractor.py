@@ -1239,9 +1239,6 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/livecoursequizbyid?courseid={batch_id}&quizid={quiz_id}", False),
         (f"{api_base}/get/livequizbyid?course_id={batch_id}&quiz_id={quiz_id}", False),
     ]
-    ts_id_ctx = _is_valid_quiz_ref_val(
-        (item_data or {}).get("test_series_id") or (item_data or {}).get("testseries_id")
-    ) if isinstance(item_data, dict) else ""
     test_endpoints = [
         (f"{api_base}/get/test_title_by_id?id={quiz_id}" + (f"&userid={uid}" if uid else ""), quiz_kind == "quiz"),
         (f"{api_base}/get/test_question_list?test_id={quiz_id}&course_id={batch_id}", False),
@@ -1253,16 +1250,11 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/test_titlev2?id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/testquestion?start=-1&testid={quiz_id}", False),
         (f"{api_base}/get/test_question?start=-1&testid={quiz_id}", False),
-        (f"{api_base}/get/testquestionv2?testid={quiz_id}&courseid={batch_id}", False),
-        (f"{api_base}/get/test_questionv2?test_id={quiz_id}&course_id={batch_id}", False),
-        (f"{api_base}/get/get_test_by_id?id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/test_question_list?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_questions?test_id={quiz_id}", False),
         (f"{api_base}/get/test_questions?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_title_by_id?id={quiz_id}", quiz_kind == "quiz"),
     ]
-    if ts_id_ctx:
-        test_endpoints.insert(0, (f"{api_base}/get/test_titlev2?testseriesid={ts_id_ctx}&id={quiz_id}&userid={uid}", False))
 
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
 
@@ -3987,210 +3979,6 @@ async def _crawl_folder_tree(
                 )
 
 
-def _extract_list_from_api_payload(payload) -> list[dict]:
-    """Extract a list of dicts from varied AppX/ClassX list/dict payloads."""
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-    if isinstance(payload, dict):
-        for k in ("data", "tests", "test_list", "test_series", "quizzes", "quiz_list", "subjects", "items", "list"):
-            val = payload.get(k)
-            if isinstance(val, list):
-                return [x for x in val if isinstance(x, dict)]
-            if isinstance(val, dict):
-                nested = _extract_list_from_api_payload(val)
-                if nested:
-                    return nested
-    return []
-
-
-def _extract_series_ids_from_obj(obj) -> list[str]:
-    """Extract linked test_series_id values from a course or test-series dict."""
-    ids: list[str] = []
-    if not isinstance(obj, dict):
-        return ids
-    for k in ("test_series_id", "testseries_id", "testSeriesId", "linked_test_series_id", "linked_testseries_id"):
-        raw = obj.get(k)
-        if isinstance(raw, (int, str)):
-            for part in str(raw).split(","):
-                v = _is_valid_quiz_ref_val(part)
-                if v and v not in ids:
-                    ids.append(v)
-        elif isinstance(raw, list):
-            for entry in raw:
-                if isinstance(entry, dict):
-                    v = _is_valid_quiz_ref_val(entry.get("id") or entry.get("test_series_id") or entry.get("testseries_id"))
-                else:
-                    v = _is_valid_quiz_ref_val(entry)
-                if v and v not in ids:
-                    ids.append(v)
-    for list_k in ("test_series", "testseries", "testSeries", "test_series_details"):
-        ts_list = obj.get(list_k)
-        if isinstance(ts_list, list):
-            for entry in ts_list:
-                if isinstance(entry, dict):
-                    v = _is_valid_quiz_ref_val(entry.get("id") or entry.get("test_series_id") or entry.get("testseries_id"))
-                    if v and v not in ids:
-                        ids.append(v)
-    return ids
-
-
-def _looks_like_direct_test_item(t: dict) -> bool:
-    """Return True if a dict represents a test/quiz item rather than a test-series container."""
-    if not isinstance(t, dict):
-        return False
-    if any(t.get(k) for k in QUIZ_JSON_URL_KEYS):
-        return True
-    if _extract_questions_list_from_payload(t):
-        return True
-    direct_test_keys = (
-        "test_id", "testid", "test_title_id", "quiz_id", "quiz_title_id",
-        "total_questions", "totalQuestions", "question_count", "duration", "time",
-        "pdf_link", "solution_pdf", "question_pdf",
-    )
-    return any(_is_valid_quiz_ref_val(t.get(k)) for k in direct_test_keys)
-
-
-async def _fetch_first_valid_list(session, endpoints: list[str], headers: dict) -> list[dict]:
-    """Try endpoint variants in order and return the first non-empty list of dicts."""
-    for ep in endpoints:
-        res = await fetch(session, ep, headers)
-        rows = _extract_list_from_api_payload(res)
-        if rows:
-            return rows
-    return []
-
-
-async def _emit_course_test_entry(
-    session,
-    api_base: str,
-    batch_id,
-    headers: dict,
-    token: str,
-    userid,
-    queue: asyncio.Queue,
-    stats: dict,
-    t: dict,
-    default_kind: str = "test",
-    selected_norm: set[str] | None = None,
-    from_linked_series: bool = False,
-    series_title: str = "",
-):
-    """Resolve and queue a test/quiz (HTML + any attached PDF) into the dedicated Tests & Quizzes topic."""
-    if not isinstance(t, dict):
-        return
-
-    if not from_linked_series:
-        t_cid = str(t.get("course_id") or t.get("courseid") or t.get("batch_id") or "").strip()
-        if t_cid and t_cid not in ("0", "-1", "none", "null") and str(batch_id) and t_cid != str(batch_id).strip():
-            return
-
-    raw_title = (
-        t.get("Title")
-        or t.get("title")
-        or t.get("quiz_title")
-        or t.get("test_title")
-        or t.get("name")
-        or ""
-    )
-    title = " ".join(str(raw_title).split())
-    t_subj = " ".join(str(t.get("subject_name") or t.get("subject") or t.get("subjectName") or "").split())
-    t_topic = " ".join(str(t.get("topic_name") or t.get("chapter_name") or series_title or "").split())
-
-    include_all_tests = not selected_norm or bool(
-        selected_norm & {"tests & quizzes", "tests", "test", "quizzes", "quiz"}
-    )
-    if not include_all_tests and t_subj and t_subj.casefold() not in selected_norm:
-        return
-
-    if default_kind == "quiz":
-        qid = _is_valid_quiz_ref_val(
-            t.get("quiz_title_id") or t.get("quiz_id") or t.get("quizId") or t.get("id")
-        )
-        qkind = "quiz"
-    else:
-        qid, qkind = _extract_quiz_ref(t)
-        direct_id = _is_valid_quiz_ref_val(t.get("id") or t.get("test_id") or t.get("testid"))
-        if direct_id and (not qid or qkind != "test" or _is_valid_quiz_ref_val(t.get("test_series_id")) == qid):
-            qid = direct_id
-            qkind = "test"
-
-    test_forum_topic = "Tests & Quizzes"
-    subj_label = t_subj or "Tests & Quizzes"
-    display_topic = t_topic or test_forum_topic
-    timestamp = t.get("strtotime") or t.get("date_and_time") or ""
-
-    seen_qids = stats.setdefault("_seen_quiz_ids", set())
-    if qid and f"{qkind}:{qid}" not in seen_qids:
-        questions = await fetch_quiz_questions(
-            session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
-        )
-        if questions:
-            seen_qids.add(f"{qkind}:{qid}")
-            if not title:
-                title = f"{'Quiz' if qkind == 'quiz' else 'Test'} {qid}"
-            if qkind == "quiz":
-                item_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
-            else:
-                item_label = title if ("test" in title.lower() or "quiz" in title.lower()) else f"{title} - Test"
-            dur_raw = t.get("time") or t.get("duration") or t.get("total_time")
-            dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
-            html_content = build_quiz_html_content(
-                item_label, subj_label, display_topic, questions, duration_minutes=dur_mins, quiz_id=qid
-            )
-            v_kind_path = "quiz" if qkind == "quiz" else "test"
-            virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{qid}"
-            stats["scanned"] += 1
-            await queue.put({
-                "url": virtual_quiz_url,
-                "name": item_label,
-                "type": "quiz_html",
-                "html_content": html_content,
-                "quiz_id": qid,
-                "question_count": len(questions),
-                "chapterName": test_forum_topic,
-                "topicName": display_topic,
-                "subjectName": subj_label,
-                "timestamp": timestamp,
-                "api_base": api_base,
-                "batch_id": batch_id,
-                "token": token,
-                "userid": userid,
-            })
-
-    # Also extract any attached test/solution PDFs on the test entry
-    seen_test_pdfs = stats.setdefault("_seen_test_pdf_urls", set())
-    test_pdf_keys = tuple(PDF_FIELD_KEYS) + ("solution_pdf", "question_pdf", "test_pdf", "paper_pdf")
-    for pdf_field in test_pdf_keys:
-        raw_pdf = t.get(pdf_field, "")
-        if not raw_pdf or not isinstance(raw_pdf, str):
-            continue
-        pdf_url = _try_decrypt_url(raw_pdf.strip())
-        if not pdf_url or not pdf_url.startswith("http") or pdf_url in seen_test_pdfs:
-            continue
-        lower_u = pdf_url.lower().split("?")[0]
-        if lower_u.endswith((".m3u8", ".mp4", ".mpd", ".mkv")):
-            continue
-        seen_test_pdfs.add(pdf_url)
-        pdf_label = _resolve_exact_pdf_name(
-            t, pdf_field, pdf_url, title or f"Test {qid or 'Notes'}", 1, total_pdfs=1, is_pdf_only=True
-        )
-        stats["scanned"] += 1
-        await queue.put({
-            "url": pdf_url,
-            "name": pdf_label,
-            "type": "pdf",
-            "is_pdf": True,
-            "chapterName": test_forum_topic,
-            "topicName": display_topic,
-            "subjectName": subj_label,
-            "timestamp": timestamp,
-            "api_base": api_base,
-            "batch_id": batch_id,
-            "token": token,
-            "userid": userid,
-        })
-
-
 async def _scan_course_level_quizzes(
     session,
     api_base: str,
@@ -4203,131 +3991,12 @@ async def _scan_course_level_quizzes(
     stop_check=None,
     selected_subjects=None,
 ):
-    """Scan separate course-level Test/Quiz/TestSeries tabs across AppX/ClassX apps and route into Tests & Quizzes topic."""
+    """Scan course-level test/quiz endpoints across AppX/ClassX apps and emit HTML quizzes."""
     if stop_check and stop_check():
         return
     selected_norm = {str(x).strip().casefold() for x in (selected_subjects or []) if str(x).strip()}
     uid_q = str(userid or (headers or {}).get("User-ID") or (headers or {}).get("User-Id") or "").strip()
-    before_scanned = stats.get("scanned", 0)
-
-    # 1. Discover any linked test_series_id(s) from course metadata
-    discovered_series: dict[str, str] = {}
-    for course_ep in (
-        f"{api_base}/get/course_by_id?id={batch_id}",
-        f"{api_base}/get/coursedetails?id={batch_id}",
-    ):
-        if stop_check and stop_check():
-            return
-        cres = await fetch(session, course_ep, headers)
-        if isinstance(cres, dict):
-            c_obj = cres.get("data")
-            if isinstance(c_obj, list) and c_obj:
-                c_obj = c_obj[0]
-            if isinstance(c_obj, dict):
-                for ts_id in _extract_series_ids_from_obj(c_obj):
-                    discovered_series.setdefault(ts_id, "")
-                break
-
-    # 2. Scan course test-series list endpoints
-    series_endpoint_groups = [
-        [
-            f"{api_base}/get/testseriesbycourse?courseid={batch_id}&userid={uid_q}&start=-1",
-            f"{api_base}/get/testseriesbycourse?courseid={batch_id}&userid={uid_q}",
-            f"{api_base}/get/testseriesbycourse?course_id={batch_id}&userid={uid_q}&start=-1",
-            f"{api_base}/get/test_series_by_course?courseid={batch_id}&userid={uid_q}&start=-1",
-            f"{api_base}/get/test_series_by_course?course_id={batch_id}&userid={uid_q}&start=-1",
-        ],
-        [
-            f"{api_base}/get/alltestseriesfrmcourse?courseid={batch_id}&start=-1",
-            f"{api_base}/get/course_test_series?course_id={batch_id}&start=-1",
-            f"{api_base}/get/course_test_series?courseid={batch_id}&start=-1",
-            f"{api_base}/get/get_test_series_by_course?course_id={batch_id}&start=-1",
-            f"{api_base}/get/get_test_series_by_course?courseid={batch_id}&start=-1",
-            f"{api_base}/get/test_series?course_id={batch_id}&start=-1",
-            f"{api_base}/get/get_all_test_series?course_id={batch_id}&start=-1",
-        ],
-    ]
-    for s_eps in series_endpoint_groups:
-        if stop_check and stop_check():
-            return
-        s_rows = await _fetch_first_valid_list(session, s_eps, headers)
-        for entry in _sort_bottom_to_top(s_rows):
-            if stop_check and stop_check():
-                stats["stopped"] = True
-                return
-            if _looks_like_direct_test_item(entry):
-                await _emit_course_test_entry(
-                    session, api_base, batch_id, headers, token, userid, queue, stats,
-                    entry, default_kind="test", selected_norm=selected_norm,
-                )
-            else:
-                ts_id = _is_valid_quiz_ref_val(
-                    entry.get("test_series_id") or entry.get("testseries_id") or entry.get("id") or entry.get("_id")
-                )
-                ts_title = " ".join(str(entry.get("title") or entry.get("Title") or entry.get("name") or "").split())
-                if ts_id:
-                    discovered_series.setdefault(ts_id, ts_title)
-
-    # 3. Fetch tests inside each discovered test series
-    for ts_id, ts_title in list(discovered_series.items()):
-        if stop_check and stop_check():
-            stats["stopped"] = True
-            return
-        ts_test_rows = await _fetch_first_valid_list(
-            session,
-            [
-                f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id=-1&userid={uid_q}&start=-1",
-                f"{api_base}/get/test_titlev2?testseriesid={ts_id}&userid={uid_q}&start=-1",
-                f"{api_base}/get/test_titlev2?test_series_id={ts_id}&userid={uid_q}&start=-1",
-                f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id=-1&start=-1",
-                f"{api_base}/get/test_title?testseriesid={ts_id}&userid={uid_q}&start=-1",
-                f"{api_base}/get/test_title?testseriesid={ts_id}&start=-1",
-                f"{api_base}/get/test_title?test_series_id={ts_id}&start=-1",
-                f"{api_base}/get/test_title_list?test_series_id={ts_id}&start=-1",
-                f"{api_base}/get/get_test_titles?test_series_id={ts_id}&start=-1",
-            ],
-            headers,
-        )
-        if not ts_test_rows:
-            ts_subjects = await _fetch_first_valid_list(
-                session,
-                [
-                    f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}&start=-1",
-                    f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}",
-                    f"{api_base}/get/test_subjects?testseriesid={ts_id}",
-                    f"{api_base}/get/test_subjects?test_series_id={ts_id}",
-                ],
-                headers,
-            )
-            for sub in ts_subjects:
-                if stop_check and stop_check():
-                    stats["stopped"] = True
-                    return
-                sub_id = _is_valid_quiz_ref_val(sub.get("subjectid") or sub.get("subject_id") or sub.get("id"))
-                if not sub_id:
-                    continue
-                sub_tests = await _fetch_first_valid_list(
-                    session,
-                    [
-                        f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id={sub_id}&userid={uid_q}&start=-1",
-                        f"{api_base}/get/test_title?testseriesid={ts_id}&subject_id={sub_id}&start=-1",
-                    ],
-                    headers,
-                )
-                ts_test_rows.extend(sub_tests)
-
-        for t in _sort_bottom_to_top(ts_test_rows):
-            if stop_check and stop_check():
-                stats["stopped"] = True
-                return
-            await _emit_course_test_entry(
-                session, api_base, batch_id, headers, token, userid, queue, stats,
-                t, default_kind="test", selected_norm=selected_norm,
-                from_linked_series=True, series_title=ts_title,
-            )
-
-    # 4. Scan direct course-level quiz & test endpoints (without breaking across distinct endpoints)
-    direct_endpoint_groups = [
+    endpoint_groups = [
         (
             "quiz",
             [
@@ -4338,87 +4007,104 @@ async def _scan_course_level_quizzes(
         (
             "test",
             [
-                f"{api_base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid_q}&folder_wise_course=1",
-                f"{api_base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid_q}&folder_wise_course=0",
-            ],
-        ),
-        (
-            "test",
-            [
                 f"{api_base}/get/get_live_test?course_id={batch_id}&start=-1",
                 f"{api_base}/get/get_live_test?courseid={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
                 f"{api_base}/get/livecoursetest?courseid={batch_id}&start=-1",
-                f"{api_base}/get/livecoursetest?course_id={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
-                f"{api_base}/get/livecoursetestv2?courseid={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
-                f"{api_base}/get/test_titlev2?course_id={batch_id}&start=-1",
-                f"{api_base}/get/test_titlev2?courseid={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
-                f"{api_base}/get/test_title?course_id={batch_id}&start=-1",
-                f"{api_base}/get/test_title?courseid={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
                 f"{api_base}/get/test_title_list?course_id={batch_id}&start=-1",
-                f"{api_base}/get/test_title_list?courseid={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
                 f"{api_base}/get/get_all_test_by_course?course_id={batch_id}&start=-1",
-                f"{api_base}/get/get_all_test_by_course?courseid={batch_id}&start=-1",
-            ],
-        ),
-        (
-            "test",
-            [
-                f"{api_base}/get/get_test_by_course?course_id={batch_id}&start=-1",
-                f"{api_base}/get/get_test_by_course?courseid={batch_id}&start=-1",
-                f"{api_base}/get/course_tests?course_id={batch_id}&start=-1",
-                f"{api_base}/get/alltestfrmcourse?courseid={batch_id}&start=-1",
-                f"{api_base}/get/alltestsfrmcourse?courseid={batch_id}&start=-1",
-                f"{api_base}/get/folder_wise_course_test?course_id={batch_id}&start=-1",
             ],
         ),
     ]
-
-    for default_kind, ep_variants in direct_endpoint_groups:
-        if stop_check and stop_check():
-            return
-        rows = await _fetch_first_valid_list(session, ep_variants, headers)
-        for t in _sort_bottom_to_top(rows):
+    seen_qids = stats.setdefault("_seen_quiz_ids", set())
+    for default_kind, group_eps in endpoint_groups:
+        for ep in group_eps:
             if stop_check and stop_check():
-                stats["stopped"] = True
                 return
-            await _emit_course_test_entry(
-                session, api_base, batch_id, headers, token, userid, queue, stats,
-                t, default_kind=default_kind, selected_norm=selected_norm,
-            )
-    added_tests = max(0, stats.get("scanned", 0) - before_scanned)
-    LOGGER.info(
-        f"[Course Tests Scan] Batch={batch_id} | LinkedSeries={list(discovered_series.keys())} | Added={added_tests}"
-    )
+            res = await fetch(session, ep, headers)
+            data = res.get("data", []) if isinstance(res, dict) else []
+            if not isinstance(data, list) or not data:
+                continue
+            for t in _sort_bottom_to_top(data):
+                if stop_check and stop_check():
+                    stats["stopped"] = True
+                    return
+                if not isinstance(t, dict):
+                    continue
+
+                t_cid = str(t.get("course_id") or t.get("courseid") or t.get("batch_id") or "").strip()
+                if t_cid and t_cid not in ("0", "-1", "none", "null") and str(batch_id) and t_cid != str(batch_id).strip():
+                    continue
+
+                raw_title = (
+                    t.get("Title")
+                    or t.get("title")
+                    or t.get("quiz_title")
+                    or t.get("test_title")
+                    or t.get("name")
+                    or ""
+                )
+                title = " ".join(str(raw_title).split())
+                t_subj = " ".join(str(t.get("subject_name") or t.get("subject") or t.get("subjectName") or "").split())
+                t_topic = " ".join(str(t.get("topic_name") or t.get("chapter_name") or "").split())
+
+                if selected_norm:
+                    if t_subj:
+                        if t_subj.casefold() not in selected_norm:
+                            continue
+                    else:
+                        title_cf = title.casefold()
+                        if not any(s in title_cf for s in selected_norm):
+                            continue
+
+                if default_kind == "quiz":
+                    qid = _is_valid_quiz_ref_val(
+                        t.get("quiz_title_id") or t.get("quiz_id") or t.get("quizId") or t.get("id")
+                    )
+                    qkind = "quiz"
+                else:
+                    qid, qkind = _extract_quiz_ref(t)
+                    direct_id = _is_valid_quiz_ref_val(t.get("id") or t.get("test_id") or t.get("testid"))
+                    if direct_id and (not qid or qkind != "test" or _is_valid_quiz_ref_val(t.get("test_series_id")) == qid):
+                        qid = direct_id
+                        qkind = "test"
+                if not qid or f"{qkind}:{qid}" in seen_qids:
+                    continue
+                questions = await fetch_quiz_questions(
+                    session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
+                )
+                if not questions:
+                    continue
+                seen_qids.add(f"{qkind}:{qid}")
+                if not title:
+                    title = f"Quiz {qid}"
+                quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
+                subj_label = t_subj or "Quizzes & Tests"
+                chap_label = t_topic or ("Tests & Quizzes" if not t_subj else t_subj)
+                dur_raw = t.get("time") or t.get("duration") or t.get("total_time")
+                dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
+                html_content = build_quiz_html_content(
+                    quiz_label, subj_label, chap_label, questions, duration_minutes=dur_mins, quiz_id=qid
+                )
+                v_kind_path = "quiz" if qkind == "quiz" else "test"
+                virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{qid}"
+                stats["scanned"] += 1
+                await queue.put({
+                    "url": virtual_quiz_url,
+                    "name": quiz_label,
+                    "type": "quiz_html",
+                    "html_content": html_content,
+                    "quiz_id": qid,
+                    "question_count": len(questions),
+                    "chapterName": chap_label,
+                    "topicName": chap_label,
+                    "subjectName": subj_label,
+                    "timestamp": t.get("strtotime") or t.get("date_and_time") or "",
+                    "api_base": api_base,
+                    "batch_id": batch_id,
+                    "token": token,
+                    "userid": userid,
+                })
+            break
 
 
 async def stream_batch_apnaex_logic(
