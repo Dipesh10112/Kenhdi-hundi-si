@@ -1,6 +1,6 @@
 # ⚡ GUTS MEDIA DOWNLOADER (AppX / ClassX Batch Archiver)
 
-> Original base concept by [@ItsMeMaster](https://t.me/ItsMeMaster) — upgraded to **GUTS MEDIA DOWNLOADER**, an automated AppX & ClassX Telegram Forum archiver with live sequential streaming, interactive quiz HTML export, log-group caching, and daily IST auto-upload scheduling.
+ upgraded to **GUTS MEDIA DOWNLOADER**, an automated AppX & ClassX Telegram Forum archiver with live sequential streaming, interactive quiz HTML export, log-group caching, and daily IST auto-upload scheduling.
 
 ---
 
@@ -85,8 +85,8 @@ All configuration is loaded via environment variables in `config.py` and `main.p
 | `API_ID` | Yes | — | Telegram API ID from `my.telegram.org` |
 | `API_HASH` | Yes | — | Telegram API Hash from `my.telegram.org` |
 | `DB_URL` | Yes | — | MongoDB connection string (`mongodb+srv://...`) |
-| `DB_NAME` | No | `Cluster0` | MongoDB database name |
-| `ADMIN_ID` / `OWNER` | No | `8195746277` | Admin Telegram User ID |
+| `DB_NAME` | No | ......... | MongoDB database name |
+| `ADMIN_ID` / `OWNER` | No | ......... | Admin Telegram User ID |
 | `LOG_GROUP_ID` / `LOG_CHANNEL` | No | `-1004365720978` | Private supergroup ID used for log streaming & file cache (`msg_logs`) |
 | `PORT` | No | `8080` | Web server port for Flask health check (`5000` in `render.yaml`) |
 | `RENDER_EXTERNAL_URL` | No | — | Your Render service URL (`https://your-app.onrender.com`) so built-in `keep_alive_ping()` pings every 10 mins to prevent free-tier sleep |
