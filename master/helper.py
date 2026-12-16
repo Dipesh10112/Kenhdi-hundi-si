@@ -133,9 +133,14 @@ def _build_classx_header_profiles(
             h_str += f"Cookie: {clean_cookie}\r\n"
         profiles.append((h_dict, h_str, ref))
 
-    is_drm_stream = ("/drm/" in stream_url.lower() or "drm-hls" in stream_url.lower())
+    is_drm_stream = (
+        "/drm/" in stream_url.lower()
+        or "drm-hls" in stream_url.lower()
+        or "hls-drm" in stream_url.lower()
+    )
     if is_drm_stream:
         _add_web_profile("https://appx-play.akamai.net.in")
+        _add_web_profile("https://appx-play.classx.co.in")
 
     match = re.search(r"/videos/([a-zA-Z0-9_-]+)-data/", stream_url)
     if match:
@@ -474,6 +479,7 @@ async def _run_ffmpeg_hls(
     """Direct ffmpeg HLS / AES-128 fallback downloader."""
     cmd = (
         f'ffmpeg -y -loglevel error '
+        f'-rw_timeout 15000000 '
         f'-headers {shlex.quote(headers_arg)} '
         f'-allowed_extensions ALL '
         f'-allowed_segment_extensions ALL '

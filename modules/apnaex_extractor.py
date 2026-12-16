@@ -706,8 +706,13 @@ def _extract_cookie_header(video_data: dict) -> str:
     """Extract optional signed CDN cookie (cookie_key=cookie_value) from ClassX video details."""
     if not isinstance(video_data, dict):
         return ""
-    ck = str(video_data.get("cookie_key") or "").strip()
-    cv = str(video_data.get("cookie_value") or "").strip()
+    merged = dict(video_data)
+    for nested_key in ("video_details", "details", "video_data", "media"):
+        if isinstance(video_data.get(nested_key), dict) and video_data[nested_key]:
+            for k, v in video_data[nested_key].items():
+                merged.setdefault(k, v)
+    ck = str(merged.get("cookie_key") or "").strip()
+    cv = str(merged.get("cookie_value") or "").strip()
     if not ck or not cv or ck.lower() in ("none", "null", "0") or cv.lower() in ("none", "null", "0"):
         return ""
     if ":" in cv:
@@ -788,6 +793,7 @@ async def resolve_single_video_url(
                         "hls_stream_type",
                         "uhs_version",
                         "cookie_key",
+                        "cookie_value",
                         "drm_license_url",
                         "file_link",
                         "video_player_url",
@@ -838,7 +844,18 @@ async def resolve_single_video_url(
                 if isinstance(ad, list) and ad:
                     ad = ad[0]
                 if isinstance(ad, dict):
+                    if extra_meta is not None and not extra_meta.get("cookie"):
+                        c_hdr = _extract_cookie_header(ad)
+                        if c_hdr:
+                            extra_meta["cookie"] = c_hdr
+                    if extra_meta is not None and not extra_meta.get("thumbnail"):
+                        a_thumb = extract_video_thumbnail(ad)
+                        if a_thumb:
+                            extra_meta["thumbnail"] = a_thumb
                     _add_urls(extract_best_video_url(ad, preferred_resolution=preferred_resolution))
+                    LOGGER.info(
+                        f"[Android Fallback] id={video_id} total_urls={len(collected_urls)} has_non_drm={_has_active_non_drm(collected_urls)}"
+                    )
 
         # Try get_mpd_drm_links endpoint if no active non-DRM URL was found yet
         if not _has_active_non_drm(collected_urls):

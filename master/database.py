@@ -206,9 +206,11 @@ class Database:
         selected_subjects=None,
         resolution: str = "best",
         batch_thumb=None,
+        userid: str = "",
     ):
         batch_data = {
             "user_id": user_id,
+            "userid": str(userid or ""),
             "course_id": course_id,
             "api": api,
             "token": token,

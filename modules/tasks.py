@@ -425,6 +425,45 @@ def _format_scheduled_update_banner() -> str:
     )
 
 
+def _format_no_classes_today_banner() -> str:
+    """Build the daily 'No Classes Today!' General-topic banner matching Telegram quote card layout."""
+    now_ist = datetime.now(IST)
+    date_str = f"{now_ist.strftime('%A')}, {now_ist.day} {now_ist.strftime('%B %Y • %I:%M %p')}"
+    return (
+        "<blockquote><b>📢 No Classes Today!</b></blockquote>\n\n"
+        "Take this time to relax or revise a bit. 🌱 💪✨\n\n"
+        "_________________________\n\n"
+        f"<blockquote>📅 <i>{date_str}</i></blockquote>"
+    )
+
+
+def _format_scheduled_classes_summary_banner(added_items: list[dict], failed_count: int = 0) -> str:
+    """Build the General-topic summary listing only newly uploaded file names after a scheduled scan."""
+    now_ist = datetime.now(IST)
+    date_str = f"{now_ist.strftime('%A')}, {now_ist.day} {now_ist.strftime('%B %Y • %I:%M %p')}"
+    lines = []
+    for it in added_items[:35]:
+        ftype = str(it.get("type") or "video").lower()
+        icon = "📄" if ftype == "pdf" else ("📝" if ftype == "quiz_html" else "🎥")
+        fname = html.escape(str(it.get("name") or "Untitled"))
+        ftopic = html.escape(str(it.get("topic") or "").strip())
+        if ftopic and ftopic.lower() != "general":
+            lines.append(f"• {icon} <b>{fname}</b> <i>({ftopic})</i>")
+        else:
+            lines.append(f"• {icon} <b>{fname}</b>")
+    if len(added_items) > 35:
+        lines.append(f"<i>...and {len(added_items) - 35} more file(s)</i>")
+    if failed_count > 0:
+        lines.append(f"\n⚠️ <b>Skipped:</b> {failed_count}")
+    body = "\n".join(lines)
+    return (
+        f"<blockquote><b>📢 Today's New Updates ({len(added_items)})</b></blockquote>\n\n"
+        f"{body}\n\n"
+        "_________________________\n\n"
+        f"<blockquote>📅 <i>{date_str}</i></blockquote>"
+    )
+
+
 async def _ensure_topic_header_text(
     bot,
     chat_id,
@@ -1628,7 +1667,8 @@ async def start_live_stream_batch(
     batch_key = str(course_id).strip()
     STOP_FLAGS[batch_key] = False
     scheduled_posted_keys: set[str] = set()
-    if chat_id:
+    scheduled_added_items: list[dict] = []
+    if chat_id and str(chat_id).lstrip("-").isdigit():
         CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
         "name": course_name,
@@ -1760,7 +1800,18 @@ async def start_live_stream_batch(
             is_forum_chat = await _chat_supports_topics(bot, chat_id)
             forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title) if is_forum_chat else None
 
-            if forum_id and forum_id != live_state.get("active_topic_id"):
+            clean_url_key = str(item.get("url", "")).split("||")[0].split("?")[0].strip()
+            existing_up = None
+            is_reordered_item = bool(clean_url_key and clean_url_key in reordered_url_keys)
+            if is_reordered_item:
+                item["_force_log_forward"] = True
+                reordered_url_keys.discard(clean_url_key)
+            elif not force_reupload and clean_url_key:
+                existing_up = await db_instance.get_uploaded_file(course_id, clean_url_key)
+
+            already_done = bool(not force_reupload and not is_reordered_item and existing_up)
+
+            if forum_id and not already_done and forum_id != live_state.get("active_topic_id"):
                 old_t_msg = live_state.get("topic_status_msg")
                 live_state["active_topic_id"] = forum_id
                 live_state["topic_status_msg"] = None
@@ -1775,24 +1826,22 @@ async def start_live_stream_batch(
             live_state["subject"] = subj
             live_state["topic"] = topc
             live_state["title"] = item.get("name", "Untitled")[:50]
-            live_state["action"] = "🔍 Checking cache / preparing..."
-            await render_status_card(force=True)
+            live_state["action"] = (
+                "⏭️ Already uploaded, checking next..."
+                if already_done
+                else "🔍 Checking cache / preparing..."
+            )
+            await render_status_card(force=not already_done)
 
             prev_uploaded_total = counters["video"] + counters["pdf"]
             topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
-            clean_url_key = str(item.get("url", "")).split("||")[0].split("?")[0].strip()
-            if clean_url_key and clean_url_key in reordered_url_keys:
-                item["_force_log_forward"] = True
-                reordered_url_keys.discard(clean_url_key)
-            elif not force_reupload and clean_url_key:
-                existing_up = await db_instance.get_uploaded_file(course_id, clean_url_key)
-                if existing_up:
-                    ex_gmid = int(existing_up.get("group_msg_id") or 0)
-                    ex_fid = int(existing_up.get("forum_id") or 0)
-                    if ex_gmid > 0 and ex_fid == topic_scope_id:
-                        topic_last_kept_msg_id[topic_scope_id] = max(
-                            topic_last_kept_msg_id.get(topic_scope_id, 0), ex_gmid
-                        )
+            if existing_up:
+                ex_gmid = int(existing_up.get("group_msg_id") or 0)
+                ex_fid = int(existing_up.get("forum_id") or 0)
+                if ex_gmid > 0 and ex_fid == topic_scope_id:
+                    topic_last_kept_msg_id[topic_scope_id] = max(
+                        topic_last_kept_msg_id.get(topic_scope_id, 0), ex_gmid
+                    )
 
             try:
                 await process_single_item(
@@ -1826,6 +1875,14 @@ async def start_live_stream_batch(
 
             uploaded_now = (counters["video"] + counters["pdf"]) > prev_uploaded_total
             if uploaded_now and not stats.get("rate_limited") and not is_batch_stopped(batch_key):
+                if scheduled and not is_reordered_item:
+                    scheduled_added_items.append(
+                        {
+                            "name": item.get("name", "Untitled"),
+                            "type": item.get("type", "video"),
+                            "topic": forum_title or topc,
+                        }
+                    )
                 new_mid = int(item.get("_uploaded_msg_id") or 0)
                 has_log_group = bool(
                     getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
@@ -1914,7 +1971,8 @@ async def start_live_stream_batch(
         except Exception:
             pass
     elif not stats["rate_limited"]:
-        await db_instance.save_batch_status(user_id, course_id, "completed")
+        final_status = "partial_failed" if (counters["failed"] > 0 and not force_reupload) else "completed"
+        await db_instance.save_batch_status(user_id, course_id, final_status)
         if not scheduled:
             try:
                 summary_msg = msg.LAST_BATCH_COMPLETED.format(course_id, course_name, counters["pdf"], counters["video"])
@@ -1931,12 +1989,46 @@ async def start_live_stream_batch(
                 )
             except Exception:
                 pass
+        elif chat_id:
+            if scheduled_added_items:
+                try:
+                    await bot.send_message(
+                        int(chat_id),
+                        _format_scheduled_classes_summary_banner(
+                            scheduled_added_items, failed_count=counters["failed"]
+                        ),
+                    )
+                except Exception as sum_err:
+                    LOGGER.warning(f"Could not post scheduled summary banner: {sum_err}")
+            elif counters["failed"] > 0:
+                try:
+                    await bot.send_message(
+                        int(chat_id),
+                        f"⚠️ <b>Scheduled Auto-Update Finished with Skipped Files</b>\n\n"
+                        f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                        f"🎥 <b>New Videos:</b> {counters['video']} | 📄 <b>New PDFs:</b> {counters['pdf']} | ❌ <b>Failed:</b> {counters['failed']}",
+                    )
+                except Exception:
+                    pass
+            elif counters["video"] == 0 and counters["pdf"] == 0:
+                try:
+                    await bot.send_message(int(chat_id), _format_no_classes_today_banner())
+                except Exception as nb_err:
+                    LOGGER.warning(f"Could not post No Classes Today banner: {nb_err}")
 
     try:
         if os.path.exists(save_dir):
             shutil.rmtree(save_dir)
     except Exception:
         pass
+
+    return {
+        "rate_limited": stats.get("rate_limited"),
+        "stopped": bool(stats.get("stopped")),
+        "video": counters["video"],
+        "pdf": counters["pdf"],
+        "failed": counters["failed"],
+    }
 
 
 async def _delayed_delete(message_obj, delay_sec: int = 30):
@@ -1968,7 +2060,8 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
     batch_key = str(course_id).strip()
     STOP_FLAGS[batch_key] = False
     scheduled_posted_keys: set[str] = set()
-    if chat_id:
+    scheduled_added_items: list[dict] = []
+    if chat_id and str(chat_id).lstrip("-").isdigit():
         CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
         "name": course_name,

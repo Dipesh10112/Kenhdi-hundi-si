@@ -937,6 +937,7 @@ async def add_batch(bot, m, api, app_name):
             selected_subjects=selected_subjects,
             resolution=resolution,
             batch_thumb=batch_thumb,
+            userid=str(userid or ""),
         )
         await schedule_or_reschedule_batch(bot, course_id)
 

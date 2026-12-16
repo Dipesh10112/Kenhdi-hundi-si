@@ -23,7 +23,7 @@ def _extract_userid_from_token(token: str) -> str:
             return ""
         payload = parts[1] + "=" * (-len(parts[1]) % 4)
         data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
-        return str(data.get("id") or data.get("userid") or data.get("user_id") or "")
+        return str(data.get("id") or data.get("userid") or data.get("user_id") or data.get("sub") or "")
     except Exception:
         return ""
 
@@ -164,7 +164,7 @@ async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="
 
             LOGGER.info(f"Starting scheduled daily auto-upload for batch {key} ({fresh_name})")
             try:
-                await start_live_stream_batch(
+                run_res = await start_live_stream_batch(
                     bot=bot,
                     course_id=fresh_batch.get("course_id", course_id),
                     api_base=fresh_api,
@@ -174,6 +174,8 @@ async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="
                     use_log_cache=True,
                     scheduled=True,
                 )
+                if isinstance(run_res, dict) and run_res.get("rate_limited"):
+                    raise RateLimitError(str(run_res["rate_limited"]))
             except RateLimitError as rle:
                 LOGGER.warning(f"Scheduled batch {key} hit rate limit: {rle}")
                 try:
