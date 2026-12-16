@@ -601,8 +601,26 @@ async def _prepare_hls_manifest(
                     key_cands.append(f"{alt_u}?{base_q}")
                 key_cands.append(alt_u)
 
+            # Check parent folders (e.g. .../hls-drm-xxx/<key>) in case key sits above quality dir
+            k_dir, _, k_file = parsed_k.path.rpartition("/")
+            if "/" in k_dir and k_file:
+                up1 = k_dir.rsplit("/", 1)[0]
+                up2 = up1.rsplit("/", 1)[0] if "/" in up1 else ""
+                for rel_dir in (up1, up2):
+                    if not rel_dir or rel_dir == "/videos":
+                        continue
+                    for khost in (
+                        f"{parsed_k.scheme}://{parsed_k.netloc}",
+                        "https://appx-transcoded-videos-mcdn.akamai.net.in",
+                    ):
+                        ku = f"{khost}{rel_dir}/{k_file}"
+                        if base_q:
+                            key_cands.append(f"{ku}?{base_q}")
+                        key_cands.append(ku)
+
             key_bytes = b""
             last_kst = 0
+            k_statuses: list[str] = []
             seen_kc = set()
             for kc in key_cands:
                 if kc in seen_kc:
@@ -611,6 +629,9 @@ async def _prepare_hls_manifest(
                 try:
                     async with session.get(kc, headers=headers_dict, allow_redirects=True) as kr:
                         last_kst = kr.status
+                        st_lbl = f"{urlparse(kc).netloc.split('.')[0]}:{kr.status}"
+                        if st_lbl not in k_statuses and len(k_statuses) < 6:
+                            k_statuses.append(st_lbl)
                         if kr.status == 200:
                             data = await kr.read()
                             if 8 <= len(data) <= 128:
@@ -625,7 +646,8 @@ async def _prepare_hls_manifest(
             if not key_bytes:
                 key_line = next((ln.strip() for ln in manifest.splitlines() if ln.strip().startswith("#EXT-X-KEY:")), "")
                 LOGGER.warning(f"[HLS Key Tag] {key_line[:160]}")
-                return None, [], f"HLS key missing (HTTP {last_kst}) at {abs_key_url}"
+                st_summary = ",".join(k_statuses) if k_statuses else f"HTTP {last_kst}"
+                return None, [], f"HLS key missing ({st_summary}) at {abs_key_url}"
 
             os.makedirs(save_dir, exist_ok=True)
             tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}"
@@ -779,6 +801,8 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     if "HLS key missing" in err and c_dir:
                         failed_key_dirs.add(c_dir)
 
+        probed_candidates: set[str] = set(attempted_fast_urls)
+
         for raw_url in raw_url_list:
             is_yt = ("youtube.com" in raw_url or "youtu.be" in raw_url)
 
@@ -798,8 +822,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             else:
                 raw_candidates = [
                     u for u in _generate_candidate_urls(clean_url, resolution=resolution)
-                    if u not in attempted_fast_urls and urlparse(u).path.rsplit("/", 1)[0] not in failed_key_dirs
+                    if u not in probed_candidates and urlparse(u).path.rsplit("/", 1)[0] not in failed_key_dirs
                 ]
+                probed_candidates.update(raw_candidates)
                 if not raw_candidates:
                     continue
                 verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)

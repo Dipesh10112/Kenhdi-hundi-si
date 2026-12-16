@@ -359,7 +359,17 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
     active_drm = []
     legacy_links = []
 
-    for list_key in ("encrypted_links", "download_links", "links", "video_links", "quality_links", "formats", "drm_links"):
+    top_dec_key = ""
+    for tk in ("decryption_key", "video_key", "drm_key", "xor_key", "hls_key", "key"):
+        tk_val = video_data.get(tk)
+        if tk_val and isinstance(tk_val, str) and tk_val.strip().lower() not in ("0", "none", "null", "false"):
+            dec_tk = decrypt(tk_val.strip())
+            top_dec_key = dec_tk if dec_tk else tk_val.strip()
+            if len(top_dec_key) >= 8:
+                break
+            top_dec_key = ""
+
+    for list_key in ("encrypted_links", "webdrm_links", "download_links", "links", "video_links", "quality_links", "formats", "drm_links"):
         link_list = video_data.get(list_key)
         if isinstance(link_list, list):
             for item in link_list:
@@ -369,6 +379,8 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                 dec_key = decrypt(raw_key) if raw_key else ""
                 if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
                     dec_key = raw_key.strip()
+                if not dec_key and top_dec_key:
+                    dec_key = top_dec_key
 
                 raw_candidates = [
                     item.get("path")
@@ -408,12 +420,14 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
         "video_player_lower_url",
         "hls_url",
         "hlsUrl",
+        "recording_hls",
         "stream_url",
         "streamUrl",
         "recording_url",
         "play_url",
         "m3u8_url",
         "download_link",
+        "download_link2",
         "download_url",
         "downloadUrl",
         "mp4_url",
@@ -795,8 +809,17 @@ async def resolve_single_video_url(
                         "uhs_version",
                         "cookie_key",
                         "cookie_value",
+                        "decryption_key",
+                        "video_key",
+                        "iv_string",
+                        "webdrm_links",
                         "drm_license_url",
+                        "drm_certificate_url",
+                        "video_player_token",
                         "file_link",
+                        "download_link",
+                        "download_link2",
+                        "recording_hls",
                         "video_player_url",
                         "download_url_higher_version",
                         "download_url_lower_version",
@@ -806,7 +829,7 @@ async def resolve_single_video_url(
                         "play_url",
                         "embed_url",
                     )
-                    if vid_data.get(k) not in (None, "", "0", 0, False)
+                    if vid_data.get(k) not in (None, "", "0", 0, False, [])
                 }
                 enc_list = vid_data.get("encrypted_links") if isinstance(vid_data.get("encrypted_links"), list) else []
                 enc_summary = []
@@ -814,16 +837,19 @@ async def resolve_single_video_url(
                     if isinstance(el, dict):
                         q_lbl = el.get("quality") or el.get("resolution") or "?"
                         p_dec = _try_decrypt_url(el.get("path") or el.get("url") or "")
-                        b1_dec = _try_decrypt_url(el.get("backup_url1") or el.get("backupUrl1") or "")
+                        b1_dec = _try_decrypt_url(el.get("backup_url") or el.get("backup_url1") or el.get("backupUrl1") or "")
                         b2_dec = _try_decrypt_url(el.get("backup_url2") or el.get("backupUrl2") or "")
                         k_raw = str(el.get("key") or el.get("drm_key") or el.get("xor_key") or el.get("k") or "")
                         k_tag = f"|key_len={len(k_raw)}" if k_raw else ""
                         enc_summary.append(
-                            f"{q_lbl}:{p_dec.split('?')[0][:75]}|b1={b1_dec.split('?')[0][:45]}|b2={b2_dec.split('?')[0][:45]}{k_tag}"
+                            f"{q_lbl}:{p_dec.split('?')[0][:110]}|b1={b1_dec.split('?')[0][:65]}|b2={b2_dec.split('?')[0][:65]}{k_tag}"
                         )
                 el0_keys = list(enc_list[0].keys()) if (enc_list and isinstance(enc_list[0], dict)) else []
+                c_hdr_diag = _extract_cookie_header(vid_data)
                 LOGGER.info(
-                    f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} el0_keys={el0_keys} all_keys={sorted(vid_data.keys())} non_empty={diag_fields} items={enc_summary}"
+                    f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} el0_keys={el0_keys} "
+                    f"cookie_dec_len={len(c_hdr_diag)} all_keys={sorted(vid_data.keys())} "
+                    f"non_empty={diag_fields} items={enc_summary}"
                 )
                 if extra_meta is not None:
                     if not extra_meta.get("cookie"):
