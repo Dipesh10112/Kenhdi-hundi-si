@@ -509,8 +509,27 @@ async def _run_ffmpeg_hls(
     return False, err
 
 
+def _decode_hls_key_bytes(dec_key: str) -> bytes:
+    """Decode an API-provided HLS AES-128 key from raw 16B, 32-char hex, or base64."""
+    if not dec_key or not isinstance(dec_key, str):
+        return b""
+    s = dec_key.strip()
+    if len(s) == 16:
+        return s.encode("latin-1", errors="ignore")
+    if len(s) == 32 and re.fullmatch(r"[0-9a-fA-F]{32}", s):
+        return bytes.fromhex(s)
+    try:
+        import base64
+        raw = base64.b64decode(s, validate=True)
+        if len(raw) == 16:
+            return raw
+    except Exception:
+        pass
+    return b""
+
+
 async def _prepare_hls_manifest(
-    stream_url: str, headers_dict: dict, save_dir: str
+    stream_url: str, headers_dict: dict, save_dir: str, dec_key: str = ""
 ) -> tuple[str | None, list[str], str]:
     """
     Resolve HLS playlist & AES-128 key for ClassX hls-drm / edge-cache-token streams.
@@ -600,7 +619,12 @@ async def _prepare_hls_manifest(
                 except Exception:
                     continue
 
+            if not key_bytes and dec_key:
+                key_bytes = _decode_hls_key_bytes(dec_key)
+
             if not key_bytes:
+                key_line = next((ln.strip() for ln in manifest.splitlines() if ln.strip().startswith("#EXT-X-KEY:")), "")
+                LOGGER.warning(f"[HLS Key Tag] {key_line[:160]}")
                 return None, [], f"HLS key missing (HTTP {last_kst}) at {abs_key_url}"
 
             os.makedirs(save_dir, exist_ok=True)
@@ -656,7 +680,7 @@ async def _download_from_hits(
     last_err = ""
     hls_checked: list[tuple[str, dict, str, str]] = []
     for cand, h_dict, h_str, ref in verified_hits[:4]:
-        local_m3u8, tmp_hls_files, key_fatal = await _prepare_hls_manifest(cand, h_dict, save_dir)
+        local_m3u8, tmp_hls_files, key_fatal = await _prepare_hls_manifest(cand, h_dict, save_dir, dec_key=dec_key)
         if key_fatal:
             last_err = key_fatal
             LOGGER.warning(f"[HLS Key 404 Fast-Skip] {key_fatal[:140]}")
@@ -727,6 +751,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
 
         last_err = ""
         attempted_fast_urls: set[str] = set()
+        failed_key_dirs: set[str] = set()
 
         # Fast-path: probe each fallback entry's direct URL first before exhausting 32 mirror mutations on entry #0
         if len(raw_url_list) > 1:
@@ -736,6 +761,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     continue
                 c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
                 if "player.appx.co.in/" in c_url.lower() or "appx-play.classx.co.in/" in c_url.lower():
+                    continue
+                c_dir = urlparse(c_url).path.rsplit("/", 1)[0]
+                if c_dir and c_dir in failed_key_dirs:
                     continue
                 attempted_fast_urls.add(c_url)
                 h_profs = _build_classx_header_profiles(c_url, api_base=api_base, cookie=cookie)
@@ -748,6 +776,8 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     if downloaded:
                         return downloaded
                     last_err = err
+                    if "HLS key missing" in err and c_dir:
+                        failed_key_dirs.add(c_dir)
 
         for raw_url in raw_url_list:
             is_yt = ("youtube.com" in raw_url or "youtu.be" in raw_url)
@@ -766,7 +796,10 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 h_dict, h_str, ref = header_profiles[0]
                 verified_hits = [(clean_url, h_dict, h_str, ref)]
             else:
-                raw_candidates = [u for u in _generate_candidate_urls(clean_url, resolution=resolution) if u not in attempted_fast_urls]
+                raw_candidates = [
+                    u for u in _generate_candidate_urls(clean_url, resolution=resolution)
+                    if u not in attempted_fast_urls and urlparse(u).path.rsplit("/", 1)[0] not in failed_key_dirs
+                ]
                 if not raw_candidates:
                     continue
                 verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)
@@ -787,6 +820,11 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if downloaded:
                 return downloaded
             last_err = err
+            if "HLS key missing" in err:
+                for vh_u, _, _, _ in verified_hits:
+                    v_dir = urlparse(vh_u).path.rsplit("/", 1)[0]
+                    if v_dir:
+                        failed_key_dirs.add(v_dir)
 
         LOGGER.error(f"All downloaders failed for {video_name} | Last Error: {last_err}")
         return None

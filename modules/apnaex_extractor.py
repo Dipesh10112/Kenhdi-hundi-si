@@ -365,7 +365,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
             for item in link_list:
                 if not isinstance(item, dict):
                     continue
-                raw_key = item.get("key") or item.get("drm_key") or item.get("xor_key") or ""
+                raw_key = item.get("key") or item.get("drm_key") or item.get("xor_key") or item.get("hls_key") or item.get("k") or ""
                 dec_key = decrypt(raw_key) if raw_key else ""
                 if not dec_key and raw_key and isinstance(raw_key, str) and len(raw_key.strip()) >= 8:
                     dec_key = raw_key.strip()
@@ -391,8 +391,9 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                     dec_path = _try_decrypt_url(raw_path)
                     if not dec_path:
                         continue
-                    is_direct_xor_media = dec_path.lower().split("?")[0].endswith((".mp4", ".mkv", ".webm"))
-                    full_u = f"{dec_path}*{dec_key}" if (dec_key and is_direct_xor_media) else dec_path
+                    lower_clean = dec_path.lower().split("?")[0]
+                    supports_key = lower_clean.endswith((".mp4", ".mkv", ".webm", ".m3u8"))
+                    full_u = f"{dec_path}*{dec_key}" if (dec_key and supports_key) else dec_path
                     is_drm = _is_drm_stream_url(dec_path)
                     is_res_match = bool(pref_res and (_matches_resolution(item, pref_res) or _matches_resolution(dec_path, pref_res)))
                     if is_drm:
@@ -716,10 +717,9 @@ def _extract_cookie_header(video_data: dict) -> str:
     cv = str(merged.get("cookie_value") or "").strip()
     if not ck or not cv or ck.lower() in ("none", "null", "0") or cv.lower() in ("none", "null", "0"):
         return ""
-    if ":" in cv:
-        dec_cv = decrypt(cv)
-        if dec_cv:
-            cv = dec_cv.strip()
+    dec_cv = decrypt(cv)
+    if dec_cv:
+        cv = dec_cv.strip()
     return f"{ck}={cv}"
 
 
@@ -816,11 +816,14 @@ async def resolve_single_video_url(
                         p_dec = _try_decrypt_url(el.get("path") or el.get("url") or "")
                         b1_dec = _try_decrypt_url(el.get("backup_url1") or el.get("backupUrl1") or "")
                         b2_dec = _try_decrypt_url(el.get("backup_url2") or el.get("backupUrl2") or "")
+                        k_raw = str(el.get("key") or el.get("drm_key") or el.get("xor_key") or el.get("k") or "")
+                        k_tag = f"|key_len={len(k_raw)}" if k_raw else ""
                         enc_summary.append(
-                            f"{q_lbl}:{p_dec.split('?')[0][:75]}|b1={b1_dec.split('?')[0][:45]}|b2={b2_dec.split('?')[0][:45]}"
+                            f"{q_lbl}:{p_dec.split('?')[0][:75]}|b1={b1_dec.split('?')[0][:45]}|b2={b2_dec.split('?')[0][:45]}{k_tag}"
                         )
+                el0_keys = list(enc_list[0].keys()) if (enc_list and isinstance(enc_list[0], dict)) else []
                 LOGGER.info(
-                    f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} non_empty={diag_fields} items={enc_summary}"
+                    f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} el0_keys={el0_keys} all_keys={sorted(vid_data.keys())} non_empty={diag_fields} items={enc_summary}"
                 )
                 if extra_meta is not None:
                     if not extra_meta.get("cookie"):
