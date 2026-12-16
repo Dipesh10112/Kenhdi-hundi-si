@@ -513,6 +513,7 @@ def _cdn_host_rank(u: str) -> int:
 def _has_active_non_drm(urls: list[str]) -> bool:
     return any(
         "/uploadvideo" not in u.lower()
+        and "temporarily-parked." not in u.lower()
         and not _is_drm_stream_url(u)
         and not _is_web_player_url(u)
         for u in urls

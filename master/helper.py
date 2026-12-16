@@ -15,7 +15,7 @@ import shutil
 import ssl
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import aiohttp
 from PIL import Image, ImageStat
 from logger import LOGGER
@@ -509,6 +509,139 @@ async def _run_ffmpeg_hls(
     return False, err
 
 
+async def _prepare_hls_manifest(
+    stream_url: str, headers_dict: dict, save_dir: str
+) -> tuple[str | None, list[str], str]:
+    """
+    Resolve HLS playlist & AES-128 key for ClassX hls-drm / edge-cache-token streams.
+    - Inherits parent query token onto relative key/segment URIs when missing.
+    - Fast-fails immediately if the #EXT-X-KEY returns 404 across mirrors (avoids 200x ffmpeg retries).
+    Returns (local_m3u8_path_or_none, temp_files_to_cleanup, fatal_err_or_empty).
+    """
+    low_u = stream_url.lower()
+    if ".m3u8" not in low_u or not (
+        "edge-cache-token=" in low_u or "hls-drm" in low_u or "/drm/" in low_u or "drm-hls" in low_u
+    ):
+        return None, [], ""
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+    timeout = aiohttp.ClientTimeout(total=12, connect=6)
+    cleanup_files: list[str] = []
+
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout) as session:
+            async def _fetch_text(u: str) -> tuple[int, str]:
+                async with session.get(u, headers=headers_dict, allow_redirects=True) as r:
+                    return r.status, await r.text(errors="ignore")
+
+            st, manifest = await _fetch_text(stream_url)
+            if st != 200 or "#EXTM3U" not in manifest:
+                return None, [], ""
+
+            base_u = stream_url
+            base_q = urlparse(base_u).query
+            # Resolve master playlist -> first media variant playlist
+            if "#EXT-X-STREAM-INF" in manifest:
+                variant_u = ""
+                for ln in manifest.splitlines():
+                    s = ln.strip()
+                    if s and not s.startswith("#"):
+                        variant_u = urljoin(base_u, s)
+                        if base_q and "?" not in variant_u:
+                            variant_u = f"{variant_u}?{base_q}"
+                        break
+                if variant_u:
+                    vst, vtext = await _fetch_text(variant_u)
+                    if vst == 200 and "#EXTM3U" in vtext:
+                        base_u = variant_u
+                        base_q = urlparse(base_u).query or base_q
+                        manifest = vtext
+
+            key_match = re.search(r'#EXT-X-KEY:[^\n]*URI="([^"]+)"', manifest)
+            if not key_match:
+                return None, [], ""
+
+            raw_key_uri = key_match.group(1).strip()
+            abs_key_url = urljoin(base_u, raw_key_uri)
+            parsed_k = urlparse(abs_key_url)
+            key_cands = []
+            if base_q and not parsed_k.query:
+                key_cands.append(f"{abs_key_url}?{base_q}")
+            key_cands.append(abs_key_url)
+            if parsed_k.query:
+                key_cands.append(f"{parsed_k.scheme}://{parsed_k.netloc}{parsed_k.path}")
+            for alt_host in (
+                "https://transcoded-videos-legacy.classx.co.in",
+                "https://transcoded-videos-v2.classx.co.in",
+                "https://appx-transcoded-videos-mcdn.akamai.net.in",
+            ):
+                alt_u = f"{alt_host}{parsed_k.path}"
+                if base_q:
+                    key_cands.append(f"{alt_u}?{base_q}")
+                key_cands.append(alt_u)
+
+            key_bytes = b""
+            last_kst = 0
+            seen_kc = set()
+            for kc in key_cands:
+                if kc in seen_kc:
+                    continue
+                seen_kc.add(kc)
+                try:
+                    async with session.get(kc, headers=headers_dict, allow_redirects=True) as kr:
+                        last_kst = kr.status
+                        if kr.status == 200:
+                            data = await kr.read()
+                            if 8 <= len(data) <= 128:
+                                key_bytes = data
+                                break
+                except Exception:
+                    continue
+
+            if not key_bytes:
+                return None, [], f"HLS key missing (HTTP {last_kst}) at {abs_key_url}"
+
+            os.makedirs(save_dir, exist_ok=True)
+            tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}"
+            key_fname = f".hls_key_{tag}.bin"
+            key_path = os.path.join(save_dir, key_fname)
+            with open(key_path, "wb") as kf:
+                kf.write(key_bytes)
+            cleanup_files.append(key_path)
+
+            rewritten_lines = []
+            for ln in manifest.splitlines():
+                s = ln.strip()
+                if s.startswith("#EXT-X-KEY:") and 'URI="' in s:
+                    rewritten_lines.append(re.sub(r'URI="[^"]+"', f'URI="{key_fname}"', s, count=1))
+                elif s and not s.startswith("#"):
+                    seg_u = urljoin(base_u, s)
+                    if base_q and "edge-cache-token" in base_q.lower() and "edge-cache-token" not in seg_u.lower():
+                        sep = "&" if "?" in seg_u else "?"
+                        seg_u = f"{seg_u}{sep}{base_q}"
+                    rewritten_lines.append(seg_u)
+                else:
+                    rewritten_lines.append(ln)
+
+            m3u8_path = os.path.join(save_dir, f".hls_manifest_{tag}.m3u8")
+            with open(m3u8_path, "w", encoding="utf-8") as mf:
+                mf.write("\n".join(rewritten_lines) + "\n")
+            cleanup_files.append(m3u8_path)
+            LOGGER.info(f"[HLS Key Resolved] key={len(key_bytes)}B -> local manifest ready")
+            return m3u8_path, cleanup_files, ""
+    except Exception as he:
+        for p in cleanup_files:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        LOGGER.debug(f"HLS pre-resolve skipped: {he}")
+        return None, [], ""
+
+
 async def _download_from_hits(
     verified_hits: list[tuple[str, dict, str, str]],
     save_dir: str,
@@ -521,7 +654,33 @@ async def _download_from_hits(
 ) -> tuple[str | None, str]:
     """Run Stage 1 (yt-dlp 16x) then Stage 2 (ffmpeg HLS) across verified candidate hits."""
     last_err = ""
+    hls_checked: list[tuple[str, dict, str, str]] = []
     for cand, h_dict, h_str, ref in verified_hits[:4]:
+        local_m3u8, tmp_hls_files, key_fatal = await _prepare_hls_manifest(cand, h_dict, save_dir)
+        if key_fatal:
+            last_err = key_fatal
+            LOGGER.warning(f"[HLS Key 404 Fast-Skip] {key_fatal[:140]}")
+            continue
+        if local_m3u8:
+            try:
+                ok, err = await _run_ffmpeg_hls(
+                    local_m3u8, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
+                )
+                if ok:
+                    LOGGER.info(f"[ffmpeg-hls-resolved] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
+                    return output_path, ""
+                last_err = err
+                LOGGER.warning(f"[ffmpeg-hls-resolved] Failed on {cand[:85]} -> {err[-220:]}")
+            finally:
+                for p in tmp_hls_files:
+                    try:
+                        if os.path.exists(p):
+                            os.remove(p)
+                    except Exception:
+                        pass
+            continue
+
+        hls_checked.append((cand, h_dict, h_str, ref))
         found, err = await _run_fast_ytdlp(
             cand,
             save_dir,
@@ -541,7 +700,7 @@ async def _download_from_hits(
         LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[-220:]}")
 
     if not is_yt:
-        for cand, h_dict, h_str, ref in verified_hits[:4]:
+        for cand, h_dict, h_str, ref in hls_checked[:4]:
             ok, err = await _run_ffmpeg_hls(
                 cand, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
             )
