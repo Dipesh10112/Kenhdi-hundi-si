@@ -1126,21 +1126,41 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
                     if sname and sname.casefold() not in seen:
                         seen.add(sname.casefold())
                         names.append(sname)
-                if names:
-                    return names
 
-            root_entries = await _fetch_folder_entries(session, base, batch_id, headers, "-1")
-            for entry in _sort_bottom_to_top(root_entries):
-                if not isinstance(entry, dict):
-                    continue
-                mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
-                if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
-                    fname = " ".join(
-                        str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split()
+            if not names:
+                root_entries = await _fetch_folder_entries(session, base, batch_id, headers, "-1")
+                for entry in _sort_bottom_to_top(root_entries):
+                    if not isinstance(entry, dict):
+                        continue
+                    mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
+                    if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
+                        fname = " ".join(
+                            str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split()
+                        )
+                        if fname and fname.casefold() not in seen:
+                            seen.add(fname.casefold())
+                            names.append(fname)
+
+            # Also include any Test Series present inside the batch's Tests tab so users can toggle them specifically
+            ts_res = await fetch(
+                session,
+                f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}&start=-1",
+                headers,
+            )
+            ts_rows = ts_res.get("data", []) if isinstance(ts_res, dict) else []
+            if isinstance(ts_rows, list) and ts_rows:
+                for entry in _sort_bottom_to_top(ts_rows):
+                    if not isinstance(entry, dict):
+                        continue
+                    e_cid = str(entry.get("course_id") or entry.get("courseid") or entry.get("batch_id") or "").strip()
+                    if e_cid and e_cid not in ("0", "-1", "none", "null") and str(batch_id) and e_cid != str(batch_id).strip():
+                        continue
+                    ts_name = " ".join(
+                        str(entry.get("title") or entry.get("Title") or entry.get("name") or "").split()
                     )
-                    if fname and fname.casefold() not in seen:
-                        seen.add(fname.casefold())
-                        names.append(fname)
+                    if ts_name and ts_name.casefold() not in seen:
+                        seen.add(ts_name.casefold())
+                        names.append(ts_name)
     except Exception as e:
         LOGGER.warning(f"Could not fetch subjects for batch {batch_id}: {e}")
     return names

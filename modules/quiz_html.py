@@ -1109,7 +1109,7 @@ def build_quiz_html_content(
 
                 <div class="tg-cta">
                     <p>📢 <strong>Join our Official Telegram Channel</strong> for daily free tests for <strong>SSC, Defence, Banking, Railway</strong> &amp; other competitive exams! 🚀</p>
-                    <a href="https://t.me/Spartans_Prep" target="_blank" class="tg-btn">
+                    <a href="https://t.me/durov" target="_blank" class="tg-btn">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
                             <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69.01-.03.01-.14-.07-.19-.08-.05-.19-.02-.27 0-.12.03-1.98 1.25-5.58 3.68-.53.36-1.01.54-1.44.53-.47-.01-1.38-.27-2.06-.49-.83-.27-1.49-.41-1.43-.87.03-.23.36-.48.97-.75 3.79-1.65 6.32-2.73 7.58-3.26 3.61-1.5 4.36-1.77 4.85-1.78.11 0 .35.03.49.14.12.09.15.22.16.33.01.07.01.16 0 .28z"/>
                         </svg>
@@ -1912,7 +1912,7 @@ def build_quiz_html_content(
         function shareOnTelegram() {
             const testTitle = document.getElementById('test-title').innerText || 'Quiz';
             const msg = `🏆 *${testTitle}*\n👤 Student: ${s.name}\n🎯 Score: ${document.getElementById('a-score').innerText} | Accuracy: ${document.getElementById('a-acc').innerText}\n✅ Correct: ${document.getElementById('a-corr').innerText} | ❌ Wrong: ${document.getElementById('a-wrong').innerText}\n\nPowered by *GUTS QUIZ ENGINE* ✦`;
-            window.open(`https://t.me/share/url?url=https://t.me/Spartans_Prep&text=${encodeURIComponent(msg)}`, '_blank');
+            window.open(`https://t.me/share/url?url=https://t.me/durov&text=${encodeURIComponent(msg)}`, '_blank');
         }
 
         function downloadResponseCard() {
