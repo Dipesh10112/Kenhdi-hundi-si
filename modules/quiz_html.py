@@ -29,6 +29,8 @@ def _normalize_quiz_questions_for_template(
     for idx, q in enumerate(questions or [], start=1):
         if not isinstance(q, dict):
             continue
+        if str(q.get("deleted") or "0").strip() == "1":
+            continue
 
         q_html = _clean_quiz_html_fragment(
             q.get("question")
@@ -43,6 +45,14 @@ def _normalize_quiz_questions_for_template(
             or q.get("title")
             or f"Question {idx}"
         )
+        prefix_parts = []
+        for pre_key in ("directive", "question_heading"):
+            pre_html = _clean_quiz_html_fragment(q.get(pre_key) or "")
+            if pre_html and pre_html not in q_html:
+                prefix_parts.append(f'<div class="q-directive" style="margin-bottom:8px;opacity:0.9;">{pre_html}</div>')
+        if prefix_parts:
+            q_html = "".join(prefix_parts) + q_html
+
         for img_k in ("question_image", "image_link_1", "image_link_2", "image_link_3"):
             img_u = str(q.get(img_k) or "").strip()
             if img_u.startswith(("http://", "https://")):
@@ -75,11 +85,14 @@ def _normalize_quiz_questions_for_template(
             "negative_score": str(q.get("negative_marks") or q.get("negative_score") or "0"),
         }
 
-        q_subj = str(q.get("subject") or q.get("subject_name") or clean_subject or "").strip()
+        q_subj = str(
+            q.get("subject") or q.get("subject_title") or q.get("subject_name") or clean_subject or ""
+        ).strip()
         if q_subj:
             item_out["subject"] = q_subj
-        if q.get("topic"):
-            item_out["topic"] = str(q.get("topic")).strip()
+        q_topic = str(q.get("topic") or q.get("topic_title") or "").strip()
+        if q_topic:
+            item_out["topic"] = q_topic
         if q.get("section_id"):
             item_out["section_id"] = str(q.get("section_id")).strip()
         if q.get("section_name"):

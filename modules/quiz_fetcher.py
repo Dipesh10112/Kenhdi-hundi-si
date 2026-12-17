@@ -26,12 +26,18 @@ QUIZ_MATERIAL_TYPES = (
 QUIZ_JSON_URL_KEYS = (
     "test_questions_url",
     "test_questions_url_2",
+    "test_title_question",
+    "test_questions_json",
+    "question_paper_url",
+    "questions_file",
     "quiz_questions_url",
     "quiz_question_url",
     "questions_url",
     "test_question_url",
     "question_url",
+    "question_link",
     "question_json",
+    "test_question_json",
     "questions_json",
     "quiz_json",
     "json_url",
@@ -567,19 +573,39 @@ async def fetch_quiz_questions(
                 candidate_objs.extend([x for x in raw_data if isinstance(x, dict)])
             candidate_objs.append(res)
 
+            primary_qurl_keys = QUIZ_JSON_URL_KEYS + ("questions", "question_data", "test_solutions_link")
             for data_obj in candidate_objs:
-                for qurl_key in QUIZ_JSON_URL_KEYS + ("questions", "question_data", "test_solutions_link"):
+                candidate_urls: list[str] = []
+                for qurl_key in primary_qurl_keys:
                     raw_qu = data_obj.get(qurl_key)
                     if isinstance(raw_qu, str) and raw_qu.strip():
                         if qurl_key == "test_solutions_link" and ".json" not in raw_qu.lower():
                             continue
-                        qlist = await _fetch_questions_from_json_url(
-                            session, raw_qu, headers, quiz_meta_out=quiz_meta_out
-                        )
-                        if qlist:
-                            _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
-                            _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
-                            return qlist
+                        candidate_urls.append(raw_qu.strip())
+                # Fallback: scan any remaining string field pointing to a ClassX *question*.json CDN file
+                for k_name, raw_val in data_obj.items():
+                    if k_name in primary_qurl_keys or not isinstance(raw_val, str):
+                        continue
+                    v_str = raw_val.strip()
+                    if not v_str or k_name.lower() in ("thumbnail", "image", "banner", "logo", "pdf_url"):
+                        continue
+                    if not (v_str.startswith(("http://", "https://")) or (":" in v_str and len(v_str) >= 16)):
+                        continue
+                    dec_v = ext._try_decrypt_url(v_str)
+                    low_v = dec_v.lower()
+                    if dec_v.startswith(("http://", "https://")) and (
+                        "test_title_question" in low_v or (".json" in low_v and "question" in low_v)
+                    ):
+                        if dec_v not in candidate_urls:
+                            candidate_urls.append(dec_v)
+                for raw_qu in candidate_urls:
+                    qlist = await _fetch_questions_from_json_url(
+                        session, raw_qu, headers, quiz_meta_out=quiz_meta_out
+                    )
+                    if qlist:
+                        _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
+                        _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
+                        return qlist
 
     if diag_samples:
         LOGGER.warning(
