@@ -1099,7 +1099,7 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
     if not base.startswith("http"):
         base = f"https://{base}"
     clean_tok = str(token or "").replace("Bearer ", "").strip()
-    uid = str(userid or "").strip()
+    uid = str(userid or get_user_id(clean_tok) or "").strip()
     headers = {
         "User-Agent": "okhttp/4.9.1",
         "Client-Service": "Appx",
@@ -1141,17 +1141,28 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
                             seen.add(fname.casefold())
                             names.append(fname)
 
-            # Also include any Test Series present inside the batch's Tests tab so users can toggle them specifically
-            ts_res = await fetch(
-                session,
-                f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}&start=-1",
-                headers,
+            # Also include Test Series / Tests from the batch's Tests tab so they appear in Saved Batches & add_batch
+            import sys as _sys
+            from modules.quiz_fetcher import (
+                _extract_list_from_api_payload,
+                _extract_series_entries_from_obj,
             )
-            ts_rows = ts_res.get("data", []) if isinstance(ts_res, dict) else []
-            if isinstance(ts_rows, list) and ts_rows:
+
+            ts_added = 0
+            ts_endpoints = (
+                f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}&start=-1",
+                f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}",
+                f"{base}/get/test_series_by_course?courseid={batch_id}&userid={uid}&start=-1",
+                f"{base}/get/alltestseriesfrmcourse?courseid={batch_id}&start=-1",
+                f"{base}/get/course_test_series?course_id={batch_id}&start=-1",
+                f"{base}/get/get_test_series_by_course?course_id={batch_id}&start=-1",
+            )
+            for ts_ep in ts_endpoints:
+                ts_res = await fetch(session, ts_ep, headers)
+                ts_rows = _extract_list_from_api_payload(ts_res)
+                if not ts_rows:
+                    continue
                 for entry in _sort_bottom_to_top(ts_rows):
-                    if not isinstance(entry, dict):
-                        continue
                     e_cid = str(entry.get("course_id") or entry.get("courseid") or entry.get("batch_id") or "").strip()
                     if e_cid and e_cid not in ("0", "-1", "none", "null") and str(batch_id) and e_cid != str(batch_id).strip():
                         continue
@@ -1161,6 +1172,43 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
                     if ts_name and ts_name.casefold() not in seen:
                         seen.add(ts_name.casefold())
                         names.append(ts_name)
+                        ts_added += 1
+                if ts_added:
+                    break
+
+            if not ts_added:
+                has_linked_tests = False
+                for cid_ep in (
+                    f"{base}/get/course_by_id?id={batch_id}",
+                    f"{base}/get/coursedetails?id={batch_id}",
+                ):
+                    cres = await fetch(session, cid_ep, headers)
+                    if isinstance(cres, dict):
+                        c_obj = cres.get("data")
+                        if isinstance(c_obj, list) and c_obj:
+                            c_obj = c_obj[0]
+                        if isinstance(c_obj, dict):
+                            for _ts_id, meta in _extract_series_entries_from_obj(c_obj, _sys.modules[__name__]).items():
+                                has_linked_tests = True
+                                ts_t = " ".join(str(meta.get("title") or "").split())
+                                if ts_t and ts_t.casefold() not in seen:
+                                    seen.add(ts_t.casefold())
+                                    names.append(ts_t)
+                                    ts_added += 1
+                            break
+                if not ts_added:
+                    for direct_ep in (
+                        f"{base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
+                        f"{base}/get/get_live_test?course_id={batch_id}&start=-1",
+                        f"{base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
+                    ):
+                        dres = await fetch(session, direct_ep, headers)
+                        if _extract_list_from_api_payload(dres):
+                            has_linked_tests = True
+                            break
+                if has_linked_tests and not ts_added and "tests & quizzes" not in seen:
+                    seen.add("tests & quizzes")
+                    names.append("Tests & Quizzes")
     except Exception as e:
         LOGGER.warning(f"Could not fetch subjects for batch {batch_id}: {e}")
     return names
