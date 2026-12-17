@@ -39,11 +39,33 @@ QUIZ_JSON_URL_KEYS = (
 )
 
 
+_QUIZ_ENDPOINT_CACHE: dict[tuple[str, str], str] = {}
+
+
 def _get_extractor_mod():
     mod = sys.modules.get("modules.appx_master")
     if mod is None:
         import modules.appx_master as mod
     return mod
+
+
+async def _probe_fetch(ext, session, url: str, headers: dict):
+    """Fetch a speculative fallback endpoint while suppressing expected 404 route noise."""
+    sup_var = getattr(ext, "_SUPPRESS_404_LOG", None)
+    tok = sup_var.set(True) if sup_var is not None else None
+    try:
+        return await ext.fetch(session, url, headers)
+    finally:
+        if tok is not None and sup_var is not None:
+            sup_var.reset(tok)
+
+
+def _last_fetch_was_404(ext) -> bool:
+    st_var = getattr(ext, "_LAST_FETCH_STATUS", None)
+    try:
+        return bool(st_var is not None and int(st_var.get() or 0) == 404)
+    except Exception:
+        return False
 
 
 def _is_valid_quiz_ref_val(val) -> str:
@@ -410,10 +432,12 @@ async def fetch_quiz_questions(
     uid = str((headers or {}).get("User-ID") or (headers or {}).get("User-Id") or "").strip()
     quiz_endpoints = [
         (f"{api_base}/get/quizquestion?start=-1&quizid={quiz_id}", False),
+        (f"{api_base}/get/quizquestion?start=-1&quiz_id={quiz_id}", False),
         (f"{api_base}/get/quizquestion?start=0&quizid={quiz_id}", False),
         (f"{api_base}/get/quiztitlebyid?quiz_title_id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/quiz_title_by_id?id={quiz_id}", False),
         (f"{api_base}/get/quiz_title_by_id?quiz_id={quiz_id}", False),
+        (f"{api_base}/get/quiz_title_by_id?quiz_title_id={quiz_id}", False),
         (f"{api_base}/get/get_quiz_title_by_id?id={quiz_id}", False),
         (f"{api_base}/get/get_quiz_by_id?id={quiz_id}", False),
         (f"{api_base}/get/quiz_by_id?id={quiz_id}", False),
@@ -427,10 +451,10 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/get_quiz_questions?quiz_id={quiz_id}", False),
         (f"{api_base}/get/quiz_question_list?quiz_id={quiz_id}&course_id={batch_id}", False),
         (f"{api_base}/get/get_quiz_question_list?quiz_id={quiz_id}&course_id={batch_id}", False),
-        (f"{api_base}/get/test_question_list?quiz_id={quiz_id}&course_id={batch_id}", False),
-        (f"{api_base}/get/get_test_questions?quiz_id={quiz_id}&course_id={batch_id}", False),
         (f"{api_base}/get/livecoursequizbyid?courseid={batch_id}&quizid={quiz_id}", False),
         (f"{api_base}/get/livequizbyid?course_id={batch_id}&quiz_id={quiz_id}", False),
+        (f"{api_base}/get/test_question_list?quiz_id={quiz_id}&course_id={batch_id}", False),
+        (f"{api_base}/get/get_test_questions?quiz_id={quiz_id}&course_id={batch_id}", False),
     ]
     ts_id_ctx = _is_valid_quiz_ref_val(
         (item_data or {}).get("test_series_id") or (item_data or {}).get("testseries_id")
@@ -458,21 +482,36 @@ async def fetch_quiz_questions(
         test_endpoints.insert(0, (f"{api_base}/get/test_titlev2?testseriesid={ts_id_ctx}&id={quiz_id}" + (f"&userid={uid}" if uid else ""), False))
         test_endpoints.insert(1, (f"{api_base}/get/testquestionv2?testseriesid={ts_id_ctx}&testid={quiz_id}", False))
 
+    def _ep_sig(u: str) -> tuple[str, tuple[str, ...]]:
+        base_u, _, q_u = u.partition("?")
+        p = "/" + base_u.split("/", 3)[-1] if "://" in base_u else base_u
+        keys = tuple(sorted(kv.split("=", 1)[0] for kv in q_u.split("&") if kv))
+        return (p, keys)
+
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
+    ep_cache_key = (api_base.rstrip("/"), quiz_kind)
+    cached_ep_sig = _QUIZ_ENDPOINT_CACHE.get(ep_cache_key)
+    if cached_ep_sig:
+        ordered_endpoints = sorted(
+            ordered_endpoints,
+            key=lambda pair: 0 if _ep_sig(pair[0]) == cached_ep_sig else (1 if _ep_sig(pair[0])[0] == cached_ep_sig[0] else 2),
+        )
     diag_samples: list[str] = []
 
     for ep, strict_ctx in ordered_endpoints:
-        res = await ext.fetch(session, ep, headers)
-        if not res and headers_noauth:
-            res = await ext.fetch(session, ep, headers_noauth)
+        res = await _probe_fetch(ext, session, ep, headers)
+        if not res and headers_noauth and not _last_fetch_was_404(ext):
+            res = await _probe_fetch(ext, session, ep, headers_noauth)
         if strict_ctx and not _quiz_response_matches_context(
             res, batch_id, expected_title=expected_title, strict_title_check=True
         ):
             LOGGER.warning(f"[Quiz Context Mismatch Skipped] id={quiz_id} ep={ep} expected={expected_title!r}")
             continue
 
+        ep_sig = _ep_sig(ep)
         qlist = _extract_questions_list_from_payload(res)
         if qlist:
+            _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
             _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
             return qlist
 
@@ -496,6 +535,7 @@ async def fetch_quiz_questions(
                             session, raw_qu, headers, quiz_meta_out=quiz_meta_out
                         )
                         if qlist:
+                            _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
                             _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
                             return qlist
 
@@ -581,7 +621,7 @@ async def _fetch_first_valid_list(session, endpoints: list[str], headers: dict) 
     """Try endpoint variants in order and return the first non-empty list of dicts."""
     ext = _get_extractor_mod()
     for ep in endpoints:
-        res = await ext.fetch(session, ep, headers)
+        res = await _probe_fetch(ext, session, ep, headers)
         rows = _extract_list_from_api_payload(res)
         if rows:
             return rows
@@ -953,7 +993,7 @@ async def _scan_course_level_quizzes(
         for ep in group_eps:
             if stop_check and stop_check():
                 return
-            res = await ext.fetch(session, ep, headers)
+            res = await _probe_fetch(ext, session, ep, headers)
             data = res.get("data", []) if isinstance(res, dict) else []
             if not isinstance(data, list) or not data:
                 continue
