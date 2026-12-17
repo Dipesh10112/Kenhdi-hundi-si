@@ -36,7 +36,6 @@ from constant import msg
 from logger import LOGGER
 from master.database import db_instance
 from master.server import HttpxClient
-from modules import appxdata
 from modules.captions import (
     edit_progress_card,
     get_resolution_selector_keyboard,
@@ -2378,12 +2377,6 @@ async def collect_data(batch_id, api, token, userid=""):
         all_urls = await extract_batch_apnaex_logic(
             batch_id, api, clean_token, userid
         )
-
-        if not all_urls:
-            LOGGER.warning(
-                "ApnaEx logic returned no data. Falling back to legacy appxdata..."
-            )
-            all_urls = await appxdata.collect_data(batch_id, api, clean_token, userid)
 
         return all_urls
     except RateLimitError:

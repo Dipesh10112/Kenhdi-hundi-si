@@ -19,6 +19,4 @@ RUN python -m pip install --upgrade pip && \
 
 COPY . .
 
-RUN install -m 755 /app/appxdl /usr/local/bin/appxdl
-
 CMD ["python", "main.py"]
