@@ -661,40 +661,9 @@ async def add_batch(bot, m, api, app_name):
         # SUBJECT SELECTION (specific subjects or all)
         # ==========================================
         selected_subjects = []
-        try:
-            subject_headers = {
-                "User-Agent": "okhttp/4.9.1",
-                "Client-Service": "Appx",
-                "Auth-Key": "appxapi",
-                "source": "website",
-                "Authorization": clean_token,
-                "User-ID": str(userid or ""),
-            }
-            subject_response = await asyncio.to_thread(
-                requests.get,
-                f"{api.rstrip('/')}/get/allsubjectfrmlivecourseclass?courseid={bid}&start=-1",
-                headers=subject_headers,
-                timeout=25,
-                verify=False,
-            )
-            subject_payload = (
-                subject_response.json() if subject_response.status_code == 200 else {}
-            )
-            subject_rows = (
-                subject_payload.get("data", [])
-                if isinstance(subject_payload, dict)
-                else []
-            )
-            subject_names = [
-                str(x.get("subject_name") or x.get("name") or "").strip()
-                for x in subject_rows
-            ]
-            subject_names = [x for x in subject_names if x]
-        except Exception as subject_error:
-            LOGGER.warning(
-                f"Subject list could not be fetched; defaulting to all subjects: {subject_error}"
-            )
-            subject_names = []
+        subject_names = await apnaex_extractor.fetch_batch_subjects(
+            api, bid, clean_token, userid=str(userid or "")
+        )
 
         if subject_names:
             subject_text = "<b>📚 Select subjects to upload</b>\n\n"

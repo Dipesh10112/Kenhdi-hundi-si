@@ -1163,6 +1163,7 @@ async def _pick_best_video_frame(filename: str, raw_thumb: str) -> str | None:
 async def thumbnail_gen(thumb, filename, bot=None):
     ts = int(time.time() * 1000)
     raw_thumb = f"thumb_{ts}.jpg"
+    thumb_watermark = "GUTS MEDIA DOWNLOADER"
     try:
         thumb_str = str(thumb or "").strip()
         if thumb_str.startswith("tgfile:") and bot is not None:
@@ -1177,7 +1178,7 @@ async def thumbnail_gen(thumb, filename, bot=None):
                             os.remove(dl_path)
                         except Exception:
                             pass
-                    mark = await watermark_image(raw_thumb, "@AutoUploader")
+                    mark = await watermark_image(raw_thumb, thumb_watermark)
                     if mark != raw_thumb and os.path.exists(raw_thumb):
                         os.remove(raw_thumb)
                     _fit_tg_thumb(mark)
@@ -1186,7 +1187,7 @@ async def thumbnail_gen(thumb, filename, bot=None):
             LOGGER.warning("[Thumb Fallback] Telegram photo failed, using ffmpeg frame")
         elif thumb_str.lower().startswith(("http://", "https://")):
             if await _download_image_as_jpeg(thumb_str, raw_thumb):
-                mark = await watermark_image(raw_thumb, "@AutoUploader")
+                mark = await watermark_image(raw_thumb, thumb_watermark)
                 if mark != raw_thumb and os.path.exists(raw_thumb):
                     os.remove(raw_thumb)
                 _fit_tg_thumb(mark)
@@ -1194,7 +1195,7 @@ async def thumbnail_gen(thumb, filename, bot=None):
                 return mark
             LOGGER.warning(f"[Thumb Fallback] URL failed, using ffmpeg frame for {os.path.basename(filename)}")
         elif thumb_str and os.path.exists(thumb_str):
-            mark = await watermark_image(thumb_str, "@AutoUploader")
+            mark = await watermark_image(thumb_str, thumb_watermark)
             _fit_tg_thumb(mark)
             LOGGER.info("[Thumb Source] Local file")
             return mark

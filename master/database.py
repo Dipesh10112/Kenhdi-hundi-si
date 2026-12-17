@@ -283,6 +283,28 @@ class Database:
             },
         )
 
+    async def update_batch_subjects(self, course_id, selected_subjects: list[str] | None):
+        """Persist selected subject/topic names ([] means All Topics) for a saved batch."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        clean_list = []
+        seen = set()
+        for s in (selected_subjects or []):
+            val = " ".join(str(s).split())
+            if val and val.casefold() not in seen:
+                seen.add(val.casefold())
+                clean_list.append(val)
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "selected_subjects": clean_list,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
     async def soft_delete_batch_for_user(self, user_id: int, course_id) -> bool:
         """Hide/remove a saved batch for a non-admin user while keeping it for admins."""
         uid = int(user_id)

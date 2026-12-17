@@ -16,6 +16,7 @@ from config import Config
 from constant import msg
 from constant.buttom import get_contact_button
 from master.database import db_instance
+from modules.apnaex_extractor import fetch_batch_subjects
 from modules.appx_master import add_batch
 from modules.tasks import (
     start_live_stream_batch,
@@ -27,6 +28,7 @@ from modules.tasks import (
 from modules.scheduler import update_batch_schedule, get_next_run_time, is_schedule_off
 
 _CACHED_APPS: list[dict] = []
+_BATCH_SUBJECTS_CACHE: dict[tuple[str, str], list[str]] = {}
 
 
 def _get_contact_button() -> KB:
@@ -165,6 +167,174 @@ async def _prompt_custom_schedule(client, message, uid: int, cid: str):
     await message.edit_text(
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
+    )
+
+
+def _format_topics_label(selected_subjects) -> str:
+    """Format saved selected_subjects list into a concise summary string."""
+    items = [" ".join(str(x).split()) for x in (selected_subjects or []) if str(x).strip()]
+    if not items:
+        return "All Topics"
+    if len(items) <= 2:
+        return ", ".join(items)
+    return f"{', '.join(items[:2])} (+{len(items) - 2} more)"
+
+
+async def _get_or_fetch_batch_subjects(
+    uid: int, cid: str, batch_doc: dict, force_refresh: bool = False
+) -> list[str]:
+    """Load batch topics/subjects from cache or live AppX/ClassX API."""
+    cache_key = (str(uid), str(cid))
+    if not force_refresh and cache_key in _BATCH_SUBJECTS_CACHE:
+        return _BATCH_SUBJECTS_CACHE[cache_key]
+
+    api_base = str(batch_doc.get("api") or "").strip()
+    token = str(batch_doc.get("token") or "").replace("Bearer ", "").strip()
+    userid = str(batch_doc.get("userid") or _extract_userid_from_jwt(token))
+    names = await fetch_batch_subjects(api_base, batch_doc.get("course_id", cid), token, userid=userid)
+    if names:
+        _BATCH_SUBJECTS_CACHE[cache_key] = names
+    return names
+
+
+def _build_topics_selector_keyboard(
+    cid, subject_names: list[str], selected_subjects: list[str] | None, page: int = 0
+) -> KM:
+    """Build inline tap-to-toggle keyboard for saved batch topic/subject selection."""
+    selected_cf = {
+        " ".join(str(x).split()).casefold()
+        for x in (selected_subjects or [])
+        if str(x).strip()
+    }
+    all_active = not selected_cf
+    rows = [
+        [
+            KB(
+                "🌐 All Topics ✅" if all_active else "🌐 Select All Topics",
+                callback_data=f"set_subj:all:{cid}",
+            )
+        ]
+    ]
+
+    page_size = 8
+    total = len(subject_names)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * page_size
+    end = min(start + page_size, total)
+
+    for idx in range(start, end):
+        sname = subject_names[idx]
+        icon = "✅" if sname.casefold() in selected_cf else "⬜"
+        rows.append(
+            [KB(f"{icon} {sname[:48]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}")]
+        )
+
+    if total_pages > 1:
+        nav_row = []
+        if safe_page > 0:
+            nav_row.append(KB("⬅️ Prev", callback_data=f"set_subj:p:{safe_page - 1}:{cid}"))
+        nav_row.append(KB(f"📄 {safe_page + 1}/{total_pages}", callback_data="noop_subj"))
+        if safe_page < total_pages - 1:
+            nav_row.append(KB("Next ➡️", callback_data=f"set_subj:p:{safe_page + 1}:{cid}"))
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            KB("🔄 Refresh List", callback_data=f"set_subj:r:{cid}"),
+            KB("⌨️ Manual Input", callback_data=f"batch_action:subjects_custom:{cid}"),
+        ]
+    )
+    rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}")])
+    return KM(rows)
+
+
+def _format_topics_selector_text(
+    cid, batch_name: str, subject_names: list[str], selected_subjects: list[str] | None
+) -> str:
+    """Format header and status text for the saved batch topic/subject selector."""
+    clean_sel = [" ".join(str(x).split()) for x in (selected_subjects or []) if str(x).strip()]
+    cname = html.escape(str(batch_name or "Unknown"))
+    if not clean_sel:
+        status_line = "🌐 <b>All Topics</b> <i>(sabhi topics/subjects extract honge)</i>"
+    else:
+        joined = ", ".join(f"<code>{html.escape(s)}</code>" for s in clean_sel[:8])
+        more = f" <i>+{len(clean_sel) - 8} more</i>" if len(clean_sel) > 8 else ""
+        status_line = f"✅ <b>{len(clean_sel)} Selected:</b> {joined}{more}"
+
+    if not subject_names:
+        return (
+            f"<b>📚 Select Batch Topics / Subjects</b>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Name:</b> {cname}\n"
+            f"📌 <b>Current:</b> {status_line}\n\n"
+            f"⚠️ <i>Live topics list fetch nahi ho saki (token expired ya network error). "
+            f"Aap <b>Refresh List</b> dabaye ya <b>Manual Input</b> / <b>All Topics</b> use karein.</i>"
+        )
+
+    return (
+        f"<b>📚 Select Batch Topics / Subjects</b>\n\n"
+        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📚 <b>Name:</b> {cname}\n"
+        f"📌 <b>Current:</b> {status_line}\n\n"
+        f"<i>Niche kisi bhi topic par tap karke select/unselect karein — yeh Resume aur Auto-Upload dono par turant apply hoga:</i>"
+    )
+
+
+async def _prompt_custom_subjects(client, message, uid: int, cid: str, subject_names: list[str]):
+    """Listen for comma-separated topic numbers/names or 'all' for a saved batch."""
+    back_markup = KM([[KB("🔙 Back to Topics", callback_data=f"batch_action:subjects:{cid}")]])
+    try:
+        user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
+    except asyncio.TimeoutError:
+        try:
+            await message.edit_text(
+                "⏳ <b>Topic Input Timed Out!</b>\n\n<i>Dobara try karne ke liye neeche button dabaye.</i>",
+                reply_markup=back_markup,
+            )
+        except Exception:
+            pass
+        return
+    except Exception:
+        return
+
+    raw_text = (user_msg.text or "").strip() if user_msg else ""
+    try:
+        await user_msg.delete()
+    except Exception:
+        pass
+
+    query_ids = [cid, int(cid)] if str(cid).isdigit() else [cid]
+    b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _can_view_batch(uid, b):
+        await message.edit_text("❌ <b>Batch not found.</b>", reply_markup=_back_close_keyboard())
+        return
+
+    low = raw_text.lower()
+    new_sel: list[str] = []
+    if low not in ("all", "a", "*"):
+        tokens = [t.strip() for t in raw_text.split(",") if t.strip()]
+        if not tokens:
+            await message.edit_text("❌ <b>Empty selection.</b>", reply_markup=back_markup)
+            return
+        if subject_names and all(t.isdigit() for t in tokens):
+            for t in tokens:
+                idx = int(t) - 1
+                if 0 <= idx < len(subject_names) and subject_names[idx] not in new_sel:
+                    new_sel.append(subject_names[idx])
+        else:
+            by_cf = {s.casefold(): s for s in subject_names}
+            for t in tokens:
+                new_sel.append(by_cf.get(t.casefold(), t))
+        if not new_sel:
+            await message.edit_text("❌ <b>No valid topics matched.</b>", reply_markup=back_markup)
+            return
+
+    await db_instance.update_batch_subjects(cid, new_sel)
+    text = _format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, new_sel)
+    await message.edit_text(
+        text,
+        reply_markup=_build_topics_selector_keyboard(cid, subject_names, new_sel, page=0),
     )
 
 
@@ -487,6 +657,7 @@ async def cb_batch_manager(client, query):
         res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
         sched_val = str(b.get("time") or "").strip()
         sched_label = f"{sched_val} IST" if sched_val else "Not Set"
+        topics_label = html.escape(_format_topics_label(b.get("selected_subjects")))
 
         extra_note = ""
         if db_instance.is_admin(uid) and b.get("user_deleted"):
@@ -499,6 +670,7 @@ async def cb_batch_manager(client, query):
             f"👥 <b>Group ID:</b> <code>{gid}</code>\n"
             f"🎞 <b>Resolution:</b> {res_label}\n"
             f"⏰ <b>Auto-Upload:</b> <code>{sched_label}</code>\n"
+            f"🗂 <b>Topics:</b> <code>{topics_label}</code>\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
             f"{extra_note}"
         )
@@ -511,6 +683,9 @@ async def cb_batch_manager(client, query):
                 [
                     KB("🎞️ Resolution", callback_data=f"batch_action:resolution:{cid}"),
                     KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
+                ],
+                [
+                    KB("📚 Topics / Subjects", callback_data=f"batch_action:subjects:{cid}"),
                 ],
                 [
                     KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
@@ -599,6 +774,35 @@ async def cb_batch_manager(client, query):
                 reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:schedule:{cid}")]]),
             )
             asyncio.create_task(_prompt_custom_schedule(client, query.message, uid, cid))
+            return
+
+        if action == "subjects":
+            await query.message.edit_text(
+                f"⏳ <b>Loading topics/subjects for Batch <code>{cid}</code>...</b>"
+            )
+            subject_names = await _get_or_fetch_batch_subjects(uid, cid, b)
+            cur_sel = b.get("selected_subjects") or []
+            await query.message.edit_text(
+                _format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
+                reply_markup=_build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0),
+            )
+            return
+
+        if action == "subjects_custom":
+            subject_names = await _get_or_fetch_batch_subjects(uid, cid, b)
+            numbered = (
+                "\n".join(f"<code>{i + 1}.</code> {html.escape(s)}" for i, s in enumerate(subject_names[:40]))
+                if subject_names
+                else "<i>(Live list unavailable — exact topic names comma se separate karke bhejein)</i>"
+            )
+            await query.message.edit_text(
+                f"<b>⌨️ Custom Topics / Subjects Selection</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n\n"
+                f"{numbered}\n\n"
+                f"Numbers (e.g. <code>1,3</code>), exact names comma se separate karke bhejein, ya sab select karne ke liye <code>all</code> bhejein <i>(120s timeout)</i>:",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}")]]),
+            )
+            asyncio.create_task(_prompt_custom_subjects(client, query.message, uid, cid, subject_names))
             return
 
         if action == "delete":
@@ -714,6 +918,73 @@ async def cb_set_schedule(client, query):
     await query.message.edit_text(
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^(set_subj:|noop_subj$)"), group=-1)
+async def cb_set_subjects(client, query):
+    if not await _check_cb_auth(query):
+        return
+    if query.data == "noop_subj":
+        await query.answer()
+        return
+
+    parts = query.data.split(":")
+    sub_action = parts[1] if len(parts) > 1 else ""
+    cid = parts[-1]
+    uid = query.from_user.id
+
+    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
+    b = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
+    if not _can_view_batch(uid, b):
+        await query.answer("❌ Batch not found.", show_alert=True)
+        return
+
+    if sub_action == "r":
+        await query.answer("🔄 Refreshing topics list...", show_alert=False)
+        subject_names = await _get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        cur_sel = b.get("selected_subjects") or []
+        await query.message.edit_text(
+            _format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
+            reply_markup=_build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0),
+        )
+        return
+
+    subject_names = await _get_or_fetch_batch_subjects(uid, cid, b)
+    cur_sel = [" ".join(str(x).split()) for x in (b.get("selected_subjects") or []) if str(x).strip()]
+    safe_page = 0
+
+    if sub_action == "all":
+        cur_sel = []
+        await db_instance.update_batch_subjects(cid, cur_sel)
+        await query.answer("🌐 All Topics selected!", show_alert=False)
+    elif sub_action == "p" and len(parts) >= 4 and parts[2].isdigit():
+        safe_page = int(parts[2])
+        await query.answer()
+    elif sub_action == "t" and len(parts) >= 5 and parts[2].isdigit():
+        idx = int(parts[2])
+        safe_page = int(parts[3]) if parts[3].isdigit() else 0
+        if 0 <= idx < len(subject_names):
+            target_name = subject_names[idx]
+            target_cf = target_name.casefold()
+            existing_cfs = [s.casefold() for s in cur_sel]
+            if target_cf in existing_cfs:
+                cur_sel = [s for s in cur_sel if s.casefold() != target_cf]
+                toast = f"➖ Removed: {target_name[:30]}" if cur_sel else "🌐 All Topics active"
+            else:
+                cur_sel.append(target_name)
+                toast = f"✅ Added: {target_name[:32]}"
+            await db_instance.update_batch_subjects(cid, cur_sel)
+            await query.answer(toast, show_alert=False)
+        else:
+            await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
+            subject_names = await _get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+    else:
+        await query.answer()
+
+    await query.message.edit_text(
+        _format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
+        reply_markup=_build_topics_selector_keyboard(cid, subject_names, cur_sel, page=safe_page),
     )
 
 

@@ -718,6 +718,61 @@ async def fetch_batch_thumbnail(api_base: str, batch_id, token: str = "", userid
     return None
 
 
+async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid: str = "") -> list[str]:
+    """Fetch ordered top-level subjects (or root folders for folder-wise batches)."""
+    if not api_base or not batch_id:
+        return []
+    base = api_base.strip().rstrip("/")
+    if not base.startswith("http"):
+        base = f"https://{base}"
+    clean_tok = str(token or "").replace("Bearer ", "").strip()
+    uid = str(userid or "").strip()
+    headers = {
+        "User-Agent": "okhttp/4.9.1",
+        "Client-Service": "Appx",
+        "Auth-Key": "appxapi",
+        "source": "website",
+        "Authorization": clean_tok,
+        "User-ID": uid,
+    }
+    names: list[str] = []
+    seen: set[str] = set()
+    try:
+        async with aiohttp.ClientSession() as session:
+            subj_res = await fetch(
+                session,
+                f"{base}/get/allsubjectfrmlivecourseclass?courseid={batch_id}&start=-1",
+                headers,
+            )
+            subj_rows = subj_res.get("data", []) if isinstance(subj_res, dict) else []
+            if isinstance(subj_rows, list) and subj_rows:
+                for row in subj_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    sname = " ".join(str(row.get("subject_name") or row.get("name") or "").split())
+                    if sname and sname.casefold() not in seen:
+                        seen.add(sname.casefold())
+                        names.append(sname)
+                if names:
+                    return names
+
+            root_entries = await _fetch_folder_entries(session, base, batch_id, headers, "-1")
+            for entry in _sort_bottom_to_top(root_entries):
+                if not isinstance(entry, dict):
+                    continue
+                mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
+                if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
+                    fname = " ".join(
+                        str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split()
+                    )
+                    if fname and fname.casefold() not in seen:
+                        seen.add(fname.casefold())
+                        names.append(fname)
+    except Exception as e:
+        LOGGER.warning(f"Could not fetch subjects for batch {batch_id}: {e}")
+    return names
+
+
 def _extract_cookie_header(video_data: dict) -> str:
     """Extract optional signed CDN cookie (cookie_key=cookie_value) from ClassX video details."""
     if not isinstance(video_data, dict):
@@ -3924,6 +3979,7 @@ async def _crawl_folder_tree(
     stop_check=None,
     resolution: str = "best",
     folder_thumb: str = "",
+    selected_subjects=None,
 ):
     """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
     if stop_check and stop_check():
@@ -3964,7 +4020,13 @@ async def _crawl_folder_tree(
         )
     )
 
-    if files:
+    selected_norm = {
+        " ".join(str(x).split()).casefold()
+        for x in (selected_subjects or [])
+        if str(x).strip()
+    }
+
+    if files and (not selected_norm or (root_folder_name and " ".join(root_folder_name.split()).casefold() in selected_norm)):
         sub_trail = [f for f in folder_trail if f.lower() != root_folder_name.lower()]
         caption_chapter = " ▸ ".join(sub_trail) if sub_trail else root_folder_name
         primary_chap = _pick_smart_forum_chapter(
@@ -4003,6 +4065,8 @@ async def _crawl_folder_tree(
 
         cur_folder_thumb = extract_topic_thumbnail(folder) or folder_thumb
         if not root_folder_name:
+            if selected_norm and fname.casefold() not in selected_norm:
+                continue
             await _crawl_folder_tree(
                 session,
                 api_base,
@@ -4018,6 +4082,7 @@ async def _crawl_folder_tree(
                 stop_check,
                 resolution=resolution,
                 folder_thumb=cur_folder_thumb,
+                selected_subjects=selected_subjects,
             )
         else:
             primary_chap = _pick_smart_forum_chapter(root_folder_name, fname)
@@ -4209,6 +4274,7 @@ async def stream_batch_apnaex_logic(
                     stats,
                     stop_check,
                     resolution=resolution,
+                    selected_subjects=selected_subjects,
                 )
                 await _scan_course_level_quizzes(
                     session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects
