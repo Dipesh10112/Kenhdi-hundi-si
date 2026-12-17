@@ -954,6 +954,7 @@ async def _scan_course_level_quizzes(
         ts_test_rows = await _fetch_first_valid_list(
             session,
             [
+                f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id=-1&chapter_id=-1&concept_id=-1&userid={uid_q}&search=&start=-1",
                 f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id=-1&userid={uid_q}&start=-1",
                 f"{api_base}/get/test_titlev2?testseriesid={ts_id}&userid={uid_q}&start=-1",
                 f"{api_base}/get/test_titlev2?test_series_id={ts_id}&userid={uid_q}&start=-1",
@@ -987,6 +988,7 @@ async def _scan_course_level_quizzes(
                 sub_tests = await _fetch_first_valid_list(
                     session,
                     [
+                        f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id={sub_id}&chapter_id=-1&concept_id=-1&userid={uid_q}&search=&start=-1",
                         f"{api_base}/get/test_titlev2?testseriesid={ts_id}&subject_id={sub_id}&userid={uid_q}&start=-1",
                         f"{api_base}/get/test_title?testseriesid={ts_id}&subject_id={sub_id}&start=-1",
                     ],
