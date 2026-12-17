@@ -3,9 +3,7 @@ plugins/command.py - Core Commands, Immediate /stop Unlock, Full Recovery (/reup
 Keeps original A-Z AppX selector & login flow untouched.
 """
 import asyncio
-import base64
 import html
-import json
 import os
 import sys
 from datetime import datetime
@@ -15,12 +13,12 @@ from config import Config
 from constant import msg
 from constant.buttom import get_contact_button
 from master.database import db_instance
-from modules.tasks import (
-    start_live_stream_batch,
-    ACTIVE_BATCHES,
-    request_stop_batch,
-    delete_batch_data,
+from modules.saved_batches import (
+    handle_autoupload_command,
+    handle_delbatch_command,
+    handle_reupload_command,
 )
+from modules.tasks import request_stop_batch
 
 
 def _is_admin(user_id: int) -> bool:
@@ -32,20 +30,6 @@ def _is_admin(user_id: int) -> bool:
         if val and str(val).isdigit() and uid == int(val):
             return True
     return False
-
-
-def _extract_userid_from_jwt(token: str) -> str:
-    try:
-        parts = token.replace("Bearer ", "").strip().split(".")
-        if len(parts) >= 2:
-            payload = parts[1] + "=" * (-len(parts[1]) % 4)
-            data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", errors="ignore"))
-            for key in ("id", "user_id", "userid", "sub"):
-                if data.get(key):
-                    return str(data[key])
-    except Exception:
-        pass
-    return ""
 
 
 def _get_contact_button() -> KB:
@@ -157,12 +141,8 @@ async def stop_batch_cmd(client, message):
 
 
 # ==========================================
-# 3. FULL BATCH RECOVERY (/reupload) & COMPLETE DELETE (/delbatch)
+# 3. SAVED BATCH COMMANDS (/reupload, /delbatch, /autoupload) -> modules/saved_batches.py
 # ==========================================
-def _is_batch_visible(user_id: int, b: dict | None) -> bool:
-    return db_instance.is_batch_visible(user_id, b)
-
-
 @Client.on_message(filters.command(["reupload", "resend", "recover"]), group=-1)
 async def reupload_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
@@ -171,87 +151,7 @@ async def reupload_batch_cmd(client, message):
             reply_markup=KM([[get_contact_button()]]),
         )
         return
-
-    uid = message.from_user.id
-    parts = message.text.split()
-    if len(parts) < 2:
-        batches = await db_instance.get_visible_batches(uid, limit=50)
-        if not batches:
-            await message.reply_text("📭 <b>No saved batches found in database.</b>")
-            return
-
-        lines = [
-            "<b>♻️ Re-Upload / Recover Batch Lectures</b>\n",
-            "<i>Re-send all lectures (including already uploaded ones) to the same or a new group:</i>\n",
-        ]
-        for b in batches:
-            cid = b.get("course_id", "N/A")
-            cname = html.escape(str(b.get("select", "Unknown"))[:35])
-            gid = b.get("group_id", "N/A")
-            tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
-            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>){tag}")
-
-        lines.append("\n💡 <b>Send to a new group:</b>\n<code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code>")
-        lines.append("\n🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>")
-        await message.reply_text("\n".join(lines))
-        return
-
-    cid = parts[1].strip()
-    new_group_id = parts[2].strip() if len(parts) >= 3 else None
-
-    if cid in ACTIVE_BATCHES:
-        await message.reply_text(
-            f"⚠️ Batch <code>{cid}</code> is currently running!\nUse <code>/stop {cid}</code> first."
-        )
-        return
-
-    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
-    batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
-    if not _is_batch_visible(uid, batch_doc):
-        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
-        return
-
-    if new_group_id and new_group_id.lstrip("-").isdigit():
-        await db_instance.batches.update_many(
-            {"course_id": {"$in": query_ids}},
-            {"$set": {"group_id": int(new_group_id)}}
-        )
-        target_group = new_group_id
-    else:
-        target_group = batch_doc.get("group_id", "N/A")
-
-    api_base = batch_doc.get("api", "")
-    token = batch_doc.get("token", "").replace("Bearer ", "").strip()
-    userid = str(batch_doc.get("userid") or _extract_userid_from_jwt(token))
-
-    if not (api_base and token):
-        await message.reply_text(f"❌ <b>Missing API or Token for Batch <code>{cid}</code>.</b>")
-        return
-
-    course_name = html.escape(str(batch_doc.get("select", "Unknown")))
-    await db_instance.save_batch_status(
-        batch_doc.get("user_id", message.from_user.id), batch_doc["course_id"], "reuploading"
-    )
-
-    await message.reply_text(
-        f"♻️ <b>Full Re-Upload Started!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-        f"📚 <b>Batch:</b> {course_name}\n"
-        f"👥 <b>Target Group:</b> <code>{target_group}</code>\n"
-        f"⚡ <b>Mode:</b> Instant Log-Cache Forward + Live Fallback\n\n"
-        f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
-    )
-
-    asyncio.create_task(
-        start_live_stream_batch(
-            bot=client,
-            course_id=batch_doc["course_id"],
-            api_base=api_base,
-            token=token,
-            userid=userid,
-            force_reupload=True,
-        )
-    )
+    await handle_reupload_command(client, message)
 
 
 @Client.on_message(filters.command(["delbatch", "deletebatch"]) & filters.private, group=-1)
@@ -262,51 +162,7 @@ async def del_batch_cmd(client, message):
             reply_markup=KM([[get_contact_button()]]),
         )
         return
-
-    uid = message.from_user.id
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        batches = await db_instance.get_visible_batches(uid, limit=50)
-        lines = [
-            "⚠️ <b>Usage:</b> <code>/delbatch &lt;batch_id&gt;</code>\n",
-            "<i>Isse batch aapke saved batches se delete ho jayega (Admin ke liye permanent delete hoga).</i>\n",
-        ]
-        if batches:
-            lines.append("<b>📋 Saved Batches:</b>")
-            for b in batches:
-                cid = b.get("course_id", "N/A")
-                cname = html.escape(str(b.get("select", "Unknown"))[:35])
-                tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
-                lines.append(f"• <code>/delbatch {cid}</code> — <b>{cname}</b>{tag}")
-        return await message.reply_text("\n".join(lines))
-
-    batch_id = parts[1].strip()
-    query_ids = [batch_id, int(batch_id)] if batch_id.isdigit() else [batch_id]
-    batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
-    if not _is_batch_visible(uid, batch_doc):
-        return await message.reply_text(f"❌ <b>Batch ID <code>{batch_id}</code> not found in your saved batches.</b>")
-
-    if db_instance.is_admin(uid):
-        res = await delete_batch_data(batch_id, bot=client)
-        await message.reply_text(
-            f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
-            f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
-            f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
-            f"🪵 <b>Log Cache Cleared:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
-            f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>\n\n"
-            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se (DB records) hat gaya hai; Telegram Log Group ke messages/topics safe hain.</i>"
-        )
-    else:
-        request_stop_batch(batch_id)
-        from modules.scheduler import cancel_batch_scheduler
-        cancel_batch_scheduler(batch_id)
-        await db_instance.soft_delete_batch_for_user(uid, batch_id)
-        await message.reply_text(
-            f"🗑️ <b>Batch Deleted!</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
-            f"✅ <i>Yeh batch aapke saved batches, reupload aur sabhi user lists se hata diya gaya hai.</i>"
-        )
+    await handle_delbatch_command(client, message)
 
 
 @Client.on_message(filters.command(["autoupload", "schedule", "setschedule"]), group=-1)
@@ -317,69 +173,7 @@ async def auto_upload_cmd(client, message):
             reply_markup=KM([[get_contact_button()]]),
         )
         return
-
-    from plugins.callbacks import apply_schedule_and_format, get_schedule_selector_keyboard
-
-    uid = message.from_user.id
-    parts = message.text.split(maxsplit=2)
-
-    if len(parts) < 2 or not parts[1].strip():
-        batches = await db_instance.get_visible_batches(uid, limit=50)
-        if not batches:
-            await message.reply_text("📭 <b>No saved batches found in database.</b>")
-            return
-
-        lines = [
-            "<b>⏰ Daily Auto-Upload Scheduler</b>\n",
-            "<i>Pehle se uploaded batches par daily auto-scan & upload set/update karein:</i>\n",
-        ]
-        for b in batches:
-            cid = b.get("course_id", "N/A")
-            cname = html.escape(str(b.get("select", "Unknown"))[:32])
-            sched_val = str(b.get("time") or "").strip()
-            sched_badge = f"⏰ <code>{sched_val} IST</code>" if sched_val else "⚪ <i>Not Set</i>"
-            lines.append(f"• <code>{cid}</code> — <b>{cname}</b> ({sched_badge})")
-
-        lines.append(
-            "\n💡 <b>Usage:</b>\n"
-            "• <code>/autoupload &lt;batch_id&gt; 21:30</code> — Daily IST time set karein\n"
-            "• <code>/autoupload &lt;batch_id&gt; off</code> — Auto-upload band karein\n"
-            "• <code>/autoupload &lt;batch_id&gt;</code> — Preset buttons kholein"
-        )
-        await message.reply_text(
-            "\n".join(lines),
-            reply_markup=KM([[KB("📋 My Batches", callback_data="show_batch_list")]]),
-        )
-        return
-
-    cid = parts[1].strip()
-    query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
-    batch_doc = await db_instance.batches.find_one({"course_id": {"$in": query_ids}})
-    if not _is_batch_visible(uid, batch_doc):
-        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
-        return
-
-    cur_sched = str(batch_doc.get("time") or "").strip() or None
-    if len(parts) < 3 or not parts[2].strip():
-        cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
-        cname = html.escape(str(batch_doc.get("select", "Unknown")))
-        await message.reply_text(
-            f"<b>⏰ Set Daily Auto-Upload Schedule</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-            f"📚 <b>Name:</b> {cname}\n"
-            f"📌 <b>Current Schedule:</b> <code>{cur_label}</code>\n\n"
-            f"<i>Neeche se daily IST time select karein, Custom Time bhejein, ya command use karein:</i>\n"
-            f"<code>/autoupload {cid} 21:30</code>",
-            reply_markup=get_schedule_selector_keyboard(cid, current_time=cur_sched, include_back=True),
-        )
-        return
-
-    raw_time = parts[2].strip()
-    _, new_time, reply_text = await apply_schedule_and_format(client, cid, batch_doc, raw_time)
-    await message.reply_text(
-        reply_text,
-        reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
-    )
+    await handle_autoupload_command(client, message)
 
 
 # ==========================================
