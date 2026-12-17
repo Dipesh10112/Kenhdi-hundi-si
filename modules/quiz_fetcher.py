@@ -4,6 +4,7 @@ Handles quiz/test ID extraction across AppX/ClassX item schemas, JSON payload pa
 multi-endpoint question retrieval, and course-level quiz/test scanning.
 """
 import asyncio
+import json
 import re
 import sys
 
@@ -109,26 +110,62 @@ def _looks_like_question_dict(q: dict) -> bool:
     if not isinstance(q, dict):
         return False
     question_keys = (
-        "question", "question_title", "ques", "question_eng", "question_hindi",
-        "option_1", "option1", "opt1", "options", "option_a", "a",
+        "question", "question_title", "question_title_eng", "question_text",
+        "ques", "ques_eng", "ques_hindi", "question_eng", "question_hindi",
+        "option_1", "option1", "option1_text", "opt_1", "opt1", "options", "option_a", "a",
         "question_image", "image_link_1",
     )
     return any(q.get(k) not in (None, "", []) for k in question_keys)
 
 
 def _extract_questions_list_from_payload(payload) -> list[dict]:
-    """Extract question dicts from either a top-level JSON array or nested dict keys."""
+    """Extract question dicts from top-level arrays, JSON strings, nested dicts, or section lists."""
+    if isinstance(payload, str):
+        raw_s = payload.strip().lstrip("\ufeff")
+        if raw_s.startswith(("[", "{")):
+            try:
+                payload = json.loads(raw_s)
+            except Exception:
+                return []
+        else:
+            return []
     if isinstance(payload, list) and len(payload) > 0:
         qs = [q for q in payload if _looks_like_question_dict(q)]
         if qs:
             return qs
+        collected: list[dict] = []
+        for entry in payload:
+            if isinstance(entry, dict):
+                sub_qs = _extract_questions_list_from_payload(entry)
+                if sub_qs:
+                    sec_name = str(entry.get("section_name") or entry.get("subject_name") or "").strip()
+                    if sec_name:
+                        for sq in sub_qs:
+                            sq.setdefault("section_name", sec_name)
+                    collected.extend(sub_qs)
+        if collected:
+            return collected
     if isinstance(payload, dict):
-        for k in ("data", "questions", "question_list", "questions_list", "quiz_questions", "test_questions", "items"):
+        for k in (
+            "data", "questions", "question_list", "questions_list",
+            "quiz_questions", "test_questions", "items",
+            "sections", "section_list", "test_sections", "quiz_data", "test_data",
+        ):
             val = payload.get(k)
+            if isinstance(val, str):
+                raw_v = val.strip().lstrip("\ufeff")
+                if raw_v.startswith(("[", "{")):
+                    try:
+                        val = json.loads(raw_v)
+                    except Exception:
+                        val = None
             if isinstance(val, list) and len(val) > 0:
                 qs = [q for q in val if _looks_like_question_dict(q)]
                 if qs:
                     return qs
+                nested_list_qs = _extract_questions_list_from_payload(val)
+                if nested_list_qs:
+                    return nested_list_qs
             if isinstance(val, dict):
                 nested = _extract_questions_list_from_payload(val)
                 if nested:
@@ -164,8 +201,7 @@ def _quiz_response_matches_context(
         data_obj.get("course_id") or data_obj.get("courseid") or data_obj.get("batch_id") or ""
     ).strip()
     if resp_cid and resp_cid not in ("0", "-1", "none", "null") and batch_id:
-        if resp_cid != str(batch_id).strip():
-            return False
+        return resp_cid == str(batch_id).strip()
 
     if strict_title_check and expected_title:
         resp_title = str(
@@ -259,6 +295,7 @@ async def fetch_quiz_questions(
     ]
 
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
+    diag_samples: list[str] = []
 
     for ep, strict_ctx in ordered_endpoints:
         res = await ext.fetch(session, ep, headers)
@@ -274,8 +311,11 @@ async def fetch_quiz_questions(
         if qlist:
             return qlist
 
-        if isinstance(res, dict):
+        if isinstance(res, dict) and res:
             raw_data = res.get("data")
+            if len(diag_samples) < 3:
+                d_keys = list(raw_data.keys())[:8] if isinstance(raw_data, dict) else type(raw_data).__name__
+                diag_samples.append(f"{ep.split('?')[0].rsplit('/', 1)[-1]}:{d_keys}")
             candidate_objs = []
             if isinstance(raw_data, dict):
                 candidate_objs.append(raw_data)
@@ -290,6 +330,11 @@ async def fetch_quiz_questions(
                         qlist = await _fetch_questions_from_json_url(session, raw_qu, headers)
                         if qlist:
                             return qlist
+
+    if diag_samples:
+        LOGGER.warning(
+            f"[Quiz Questions Empty] id={quiz_id} kind={quiz_kind} title={expected_title!r} samples={diag_samples}"
+        )
     return []
 
 
@@ -339,6 +384,7 @@ async def _scan_course_level_quizzes(
             data = res.get("data", []) if isinstance(res, dict) else []
             if not isinstance(data, list) or not data:
                 continue
+            queued_from_ep = 0
             for t in ext._sort_bottom_to_top(data):
                 if stop_check and stop_check():
                     stats["stopped"] = True
@@ -388,6 +434,7 @@ async def _scan_course_level_quizzes(
                     session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
                 )
                 if not questions:
+                    LOGGER.warning(f"[Course Quiz Skipped] No questions found for id={qid} kind={qkind} title={title!r}")
                     continue
                 seen_qids.add(f"{qkind}:{qid}")
                 if not title:
@@ -403,6 +450,7 @@ async def _scan_course_level_quizzes(
                 v_kind_path = "quiz" if qkind == "quiz" else "test"
                 virtual_quiz_url = f"{api_base.rstrip('/')}/{v_kind_path}/{batch_id}/{qid}"
                 stats["scanned"] += 1
+                queued_from_ep += 1
                 await queue.put({
                     "url": virtual_quiz_url,
                     "name": quiz_label,
@@ -419,4 +467,5 @@ async def _scan_course_level_quizzes(
                     "token": token,
                     "userid": userid,
                 })
-            break
+            if queued_from_ep > 0:
+                break

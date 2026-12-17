@@ -22,16 +22,22 @@ def _normalize_quiz_questions_for_template(
 ) -> list[dict]:
     """Normalize AppX/ClassX question payloads into the exact schema expected by the CBT/Quiz web template."""
     normalized = []
-    clean_subject = "" if subject_name.strip().lower() in ("", "quizzes & tests", "general") else subject_name.strip()
+    clean_subject = str(subject_name or "").strip()
+    if clean_subject.lower() in ("", "quizzes & tests", "general"):
+        clean_subject = ""
 
-    for idx, q in enumerate(questions, start=1):
+    for idx, q in enumerate(questions or [], start=1):
         if not isinstance(q, dict):
             continue
 
         q_html = _clean_quiz_html_fragment(
             q.get("question")
             or q.get("question_title")
+            or q.get("question_title_eng")
+            or q.get("question_text")
             or q.get("ques")
+            or q.get("ques_eng")
+            or q.get("ques_hindi")
             or q.get("question_eng")
             or q.get("question_hindi")
             or q.get("title")
@@ -102,14 +108,14 @@ def _normalize_quiz_questions_for_template(
                     item_out[f"option_image_{opt_idx}"] = opt_img
         else:
             key_groups = [
-                ("option_1", "option1", "opt1", "a", "option_a"),
-                ("option_2", "option2", "opt2", "b", "option_b"),
-                ("option_3", "option3", "opt3", "c", "option_c"),
-                ("option_4", "option4", "opt4", "d", "option_d"),
-                ("option_5", "option5", "opt5", "e", "option_e"),
-                ("option_6", "option6", "opt6", "f", "option_f"),
-                ("option_7", "option7", "opt7", "g", "option_g"),
-                ("option_8", "option8", "opt8", "h", "option_h"),
+                ("option_1", "option1", "option1_text", "opt_1", "opt1", "a", "option_a"),
+                ("option_2", "option2", "option2_text", "opt_2", "opt2", "b", "option_b"),
+                ("option_3", "option3", "option3_text", "opt_3", "opt3", "c", "option_c"),
+                ("option_4", "option4", "option4_text", "opt_4", "opt4", "d", "option_d"),
+                ("option_5", "option5", "option5_text", "opt_5", "opt5", "e", "option_e"),
+                ("option_6", "option6", "option6_text", "opt_6", "opt6", "f", "option_f"),
+                ("option_7", "option7", "option7_text", "opt_7", "opt7", "g", "option_g"),
+                ("option_8", "option8", "option8_text", "opt_8", "opt8", "h", "option_h"),
             ]
             for opt_idx, opt_keys in enumerate(key_groups, start=1):
                 opt_val = ""
@@ -146,10 +152,15 @@ def build_quiz_html_content(
     quiz_id: str = "",
 ) -> str:
     """Builds a self-contained Liquid Glass Edition CBT Test & Quiz HTML file."""
-    safe_title = html.escape(quiz_title)
-    normalized_qs = _normalize_quiz_questions_for_template(questions, subject_name=subject_name, quiz_id=quiz_id)
+    safe_title = html.escape(str(quiz_title or "Quiz"))
+    normalized_qs = _normalize_quiz_questions_for_template(questions, subject_name=subject_name or "", quiz_id=quiz_id or "")
     total_seconds = (int(duration_minutes) * 60) if (duration_minutes and int(duration_minutes) > 0) else max(300, len(normalized_qs) * 60)
-    test_data_json = json.dumps(normalized_qs, ensure_ascii=False).replace("</", "<\\/")
+    test_data_json = (
+        json.dumps(normalized_qs, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
     template = r"""<!DOCTYPE html>
 <html lang="en" data-theme="light">

@@ -245,7 +245,7 @@ async def fetch(session, url, headers):
                         return {}
                     else:
                         try:
-                            return json.loads(content)
+                            return json.loads(content.lstrip("\ufeff \t\r\n"))
                         except json.JSONDecodeError:
                             try:
                                 soup = BeautifulSoup(content, 'html.parser')
@@ -1290,6 +1290,8 @@ async def resolve_single_video_url(
                             extra_meta["thumbnail"] = vid_thumb
                     if _extract_quiz_refs(vid_data) or any(vid_data.get(k) for k in QUIZ_JSON_URL_KEYS):
                         extra_meta.setdefault("quiz_items", []).append(vid_data)
+                    if extra_meta.get("_quiz_probe_only"):
+                        return ""
                 _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
                 if collected_urls:
                     break
@@ -1310,6 +1312,10 @@ async def resolve_single_video_url(
                         a_thumb = extract_video_thumbnail(ad)
                         if a_thumb:
                             extra_meta["thumbnail"] = a_thumb
+                    if extra_meta is not None and (
+                        _extract_quiz_refs(ad) or any(ad.get(k) for k in QUIZ_JSON_URL_KEYS)
+                    ):
+                        extra_meta.setdefault("quiz_items", []).append(ad)
                     _add_urls(extract_best_video_url(ad, preferred_resolution=preferred_resolution))
                     LOGGER.info(
                         f"[Android Fallback] id={video_id} total_urls={len(collected_urls)} has_non_drm={_has_active_non_drm(collected_urls)}"
@@ -1894,13 +1900,14 @@ async def _enqueue_content_items(
                 or _is_valid_quiz_ref_val(item.get("tests_count"))
             )
         ):
+            vid_meta["_quiz_probe_only"] = True
             await resolve_single_video_url(
                 session,
                 api_base,
                 batch_id,
                 video_id,
                 headers,
-                item_data=item,
+                item_data={"ytFlag": item.get("ytFlag", "0")},
                 preferred_resolution=resolution,
                 extra_meta=vid_meta,
             )
@@ -1935,7 +1942,9 @@ async def _enqueue_content_items(
                 questions = await fetch_quiz_questions(
                     session, api_base, batch_id, quiz_id, headers, item_data=quiz_source_item, quiz_kind=quiz_kind
                 )
-                if questions:
+                if not questions:
+                    LOGGER.warning(f"[Lecture Quiz Skipped] No questions found for id={quiz_id} kind={quiz_kind} title={title!r}")
+                else:
                     seen_qids.add(seen_key)
                     quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
                     dur_raw = quiz_source_item.get("time") or quiz_source_item.get("duration") or quiz_source_item.get("total_time") or item.get("time")
