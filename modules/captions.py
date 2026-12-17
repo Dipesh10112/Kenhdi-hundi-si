@@ -38,7 +38,7 @@ def _format_duration(seconds: float) -> str:
     h, rem = divmod(sec, 3600)
     m, s = divmod(rem, 60)
     if h > 0:
-        return f"{h:02d}h {m:02dm}m {s:02d}s"
+        return f"{h:02d}h {m:02d}m {s:02d}s"
     return f"{m:02d}m {s:02d}s"
 
 
