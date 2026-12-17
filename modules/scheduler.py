@@ -98,7 +98,7 @@ def cancel_batch_scheduler(course_id) -> bool:
 
 async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="", length=0, course_name="", group_id="", price=None):
     """Schedule a batch for daily incremental auto-update at its configured IST time."""
-    from modules.apnaex_extractor import RateLimitError
+    from modules.appx_master import RateLimitError
     from modules.tasks import ACTIVE_BATCHES, start_live_stream_batch
 
     key = str(course_id).strip()

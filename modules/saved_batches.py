@@ -16,7 +16,7 @@ import json
 from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as KM
 
 from master.database import db_instance
-from modules.apnaex_extractor import fetch_batch_subjects
+from modules.appx_master import fetch_batch_subjects
 from modules.scheduler import (
     cancel_batch_scheduler,
     get_next_run_time,

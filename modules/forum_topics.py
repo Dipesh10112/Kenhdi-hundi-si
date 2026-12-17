@@ -1,0 +1,357 @@
+"""
+modules/forum_topics.py - Telegram Forum Topic Routing, Headers, Thumbnails & Log Group Copy
+Handles forum capability detection, smart topic naming, thread creation/caching,
+topic header & thumbnail pinning, Log Group batch topic mirroring, and failed alerts.
+"""
+import asyncio
+import html
+import os
+import time
+
+from pyrogram.errors import FloodWait
+
+from config import Config
+from logger import LOGGER
+from master.database import db_instance
+from modules.appx_master import GENERIC_CONTAINER_NAMES
+from modules.captions import _format_scheduled_update_banner
+from modules.manager import create_topic
+from modules.thumbnails import _download_image_as_jpeg
+
+TOPIC_LOCKS: dict[str, asyncio.Lock] = {}
+TOPIC_MEM_CACHE: dict[str, int] = {}
+TOPIC_THUMB_LOCKS: dict[str, asyncio.Lock] = {}
+TOPIC_THUMB_POSTED: set[str] = set()
+TOPIC_HEADER_LOCKS: dict[str, asyncio.Lock] = {}
+TOPIC_HEADER_POSTED: set[str] = set()
+CHAT_IS_FORUM_CACHE: dict[int, bool] = {}
+CHANNEL_LAST_TOPIC: dict[str, str] = {}
+
+
+def _resolve_forum_topic_title(subject_name: str, topic_name: str, chapter_name: str = "") -> str:
+    clean_sub = " ".join(str(subject_name or "").split()).strip()
+    clean_chap = " ".join(str(chapter_name or "").split()).strip()
+    clean_topic = " ".join(str(topic_name or "").split()).split("▸")[0].strip()
+
+    if "strategy" in clean_sub.lower() and clean_sub:
+        return clean_sub[:120]
+
+    for candidate in (clean_chap, clean_topic):
+        if (
+            candidate
+            and candidate.lower() not in ("general", "none", "null", "n/a", "untitled")
+            and candidate.lower() not in GENERIC_CONTAINER_NAMES
+        ):
+            return candidate[:120]
+
+    if clean_sub and clean_sub.lower() not in ("general", "none", "null", "n/a"):
+        return clean_sub[:120]
+    return "General"
+
+
+async def _chat_supports_topics(bot, chat_id) -> bool:
+    """Return True if target chat is a Telegram Forum Supergroup, False for Channels / non-forum groups."""
+    if not chat_id:
+        return False
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    if cid in CHAT_IS_FORUM_CACHE:
+        return CHAT_IS_FORUM_CACHE[cid]
+    try:
+        chat = await bot.get_chat(cid)
+        is_forum = bool(getattr(chat, "is_forum", False))
+        CHAT_IS_FORUM_CACHE[cid] = is_forum
+        return is_forum
+    except Exception:
+        return False
+
+
+async def _ensure_topic_header_text(
+    bot,
+    chat_id,
+    course_name: str,
+    forum_title: str,
+    subject_name: str = "",
+    forum_id: int | None = None,
+    course_id="",
+    scheduled: bool = False,
+    scheduled_posted_keys: set[str] | None = None,
+) -> None:
+    """Post topic header (or Today's Classes Updated banner when scheduled=True) before new topic content."""
+    if not chat_id:
+        return
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return
+
+    clean_topic = " ".join(str(forum_title or "General").split()).strip()
+    clean_batch = " ".join(str(course_name or "Batch").split()).strip()
+    clean_sub = " ".join(str(subject_name or "").split()).strip()
+
+    if scheduled:
+        target_thread = int(forum_id) if (forum_id and int(forum_id) > 1) else None
+        banner_key = f"{cid}:{target_thread}" if target_thread else f"{cid}:channel:{course_id}"
+        posted_set = scheduled_posted_keys if scheduled_posted_keys is not None else set()
+        if banner_key in posted_set:
+            return
+        lock = TOPIC_HEADER_LOCKS.setdefault(f"sched:{banner_key}", asyncio.Lock())
+        async with lock:
+            if banner_key in posted_set:
+                return
+            kwargs = dict(chat_id=cid, text=_format_scheduled_update_banner())
+            if target_thread:
+                kwargs["message_thread_id"] = target_thread
+            try:
+                await bot.send_message(**kwargs)
+                posted_set.add(banner_key)
+            except Exception as he:
+                LOGGER.warning(f"Could not post scheduled update banner for '{clean_topic}': {he}")
+        return
+
+    if forum_id and int(forum_id) > 1:
+        cache_key = f"{cid}:{int(forum_id)}"
+        if cache_key in TOPIC_HEADER_POSTED:
+            return
+        lock = TOPIC_HEADER_LOCKS.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            if cache_key in TOPIC_HEADER_POSTED:
+                return
+            lines = [
+                f"📚 <b>Batch:</b> {html.escape(clean_batch)}",
+                f"📂 <b>Topic:</b> {html.escape(clean_topic)}",
+            ]
+            if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
+                lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
+            try:
+                await bot.send_message(
+                    chat_id=cid,
+                    text="\n".join(lines),
+                    message_thread_id=int(forum_id),
+                )
+                TOPIC_HEADER_POSTED.add(cache_key)
+            except Exception as he:
+                LOGGER.warning(f"Could not post forum topic header for '{clean_topic}': {he}")
+    else:
+        channel_key = f"{cid}:{course_id}"
+        norm_topic = clean_topic.lower()
+        lock = TOPIC_HEADER_LOCKS.setdefault(channel_key, asyncio.Lock())
+        async with lock:
+            if CHANNEL_LAST_TOPIC.get(channel_key) == norm_topic:
+                return
+            lines = [
+                f"📚 <b>Batch:</b> {html.escape(clean_batch)}",
+                f"📂 <b>Topic:</b> {html.escape(clean_topic)}",
+            ]
+            if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
+                lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
+            try:
+                await bot.send_message(chat_id=cid, text="\n".join(lines))
+                CHANNEL_LAST_TOPIC[channel_key] = norm_topic
+            except Exception as he:
+                LOGGER.warning(f"Could not post channel topic header for '{clean_topic}': {he}")
+
+
+async def _get_or_create_forum_topic(bot, chat_id, topic_title: str) -> int | None:
+    if not chat_id:
+        return None
+    cid = int(chat_id)
+    clean_title = " ".join(str(topic_title or "General").split())[:120]
+    cache_key = f"{cid}:{clean_title.lower()}"
+
+    if cache_key in TOPIC_MEM_CACHE:
+        return TOPIC_MEM_CACHE[cache_key]
+
+    lock = TOPIC_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        if cache_key in TOPIC_MEM_CACHE:
+            return TOPIC_MEM_CACHE[cache_key]
+
+        existing_id = await db_instance.get_topic(cid, clean_title)
+        if not existing_id:
+            existing_id = await db_instance.get_topic(str(cid), clean_title)
+
+        if existing_id and int(existing_id) > 1:
+            tid = int(existing_id)
+            TOPIC_MEM_CACHE[cache_key] = tid
+            TOPIC_THUMB_POSTED.add(f"{cid}:{tid}")
+            TOPIC_HEADER_POSTED.add(f"{cid}:{tid}")
+            return tid
+
+        for attempt in range(1, 4):
+            try:
+                created_id = await create_topic(bot, cid, clean_title)
+                if created_id and int(created_id) > 1:
+                    tid = int(created_id)
+                    TOPIC_MEM_CACHE[cache_key] = tid
+                    await db_instance.save_topic(cid, clean_title, tid)
+                    LOGGER.info(f"[Forum Topic Created] '{clean_title}' -> thread_id={tid}")
+                    return tid
+            except FloodWait as fw:
+                wait_s = int(getattr(fw, "value", 5)) + 1
+                LOGGER.warning(f"FloodWait creating topic '{clean_title}', sleeping {wait_s}s...")
+                await asyncio.sleep(wait_s)
+            except Exception as e:
+                LOGGER.error(f"Attempt {attempt} failed creating topic '{clean_title}': {e}")
+                await asyncio.sleep(2)
+
+    return None
+
+
+async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, course_id) -> bool:
+    """Post and pin the topic/batch thumbnail once in every chapter topic."""
+    clean_thumb = str(thumb or "").strip()
+    if clean_thumb.lower() in {"", "no", "none", "null", "off", "__off__", "without"}:
+        LOGGER.warning(
+            f"[Topic Thumbnail Skipped] Batch={course_id} | Topic={forum_id} | No thumbnail configured"
+        )
+        return False
+    if clean_thumb.lower().startswith("tgfile:"):
+        clean_thumb = clean_thumb[7:].strip()
+        if not clean_thumb:
+            return False
+
+    try:
+        cid = int(chat_id)
+        tid = int(forum_id)
+    except (TypeError, ValueError):
+        LOGGER.error(f"[Topic Thumbnail Failed] Invalid chat/topic ID: {chat_id}/{forum_id}")
+        return False
+
+    cache_key = f"{cid}:{tid}"
+    if cache_key in TOPIC_THUMB_POSTED:
+        return True
+
+    lock = TOPIC_THUMB_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        if cache_key in TOPIC_THUMB_POSTED:
+            return True
+        caption = (
+            f"📚 <b>{html.escape(str(course_name or 'Batch'))}</b>\n"
+            f"🆔 <code>{html.escape(str(course_id))}</code>"
+        )
+        try:
+            photo_message = None
+            try:
+                photo_message = await bot.send_photo(
+                    chat_id=cid,
+                    photo=clean_thumb,
+                    caption=caption,
+                    message_thread_id=tid,
+                )
+            except Exception:
+                if clean_thumb.lower().startswith(("http://", "https://")):
+                    os.makedirs("downloads", exist_ok=True)
+                    local_img = os.path.join("downloads", f"topic_thumb_{int(time.time() * 1000)}.jpg")
+                    try:
+                        if await _download_image_as_jpeg(clean_thumb, local_img):
+                            photo_message = await bot.send_photo(
+                                chat_id=cid,
+                                photo=local_img,
+                                caption=caption,
+                                message_thread_id=tid,
+                            )
+                    finally:
+                        try:
+                            if os.path.exists(local_img):
+                                os.remove(local_img)
+                        except Exception:
+                            pass
+                if not photo_message:
+                    raise
+
+            try:
+                await photo_message.pin(disable_notification=True)
+            except Exception as pin_error:
+                LOGGER.error(
+                    f"[Topic Thumbnail Pin Failed] Batch={course_id} | Topic={tid} | {pin_error}"
+                )
+                return False
+
+            TOPIC_THUMB_POSTED.add(cache_key)
+            LOGGER.info(
+                f"[Topic Thumbnail Pinned] Batch={course_id} | Group={cid} | Topic={tid} | Message={photo_message.id}"
+            )
+            return True
+        except Exception as send_error:
+            LOGGER.error(
+                f"[Topic Thumbnail Upload Failed] Batch={course_id} | Group={cid} | Topic={tid} | {send_error}"
+            )
+            return False
+
+
+async def _get_or_create_log_batch_topic(bot, course_name: str, course_id) -> int | None:
+    """Create or reuse a Batch-Name-wise Forum Topic inside LOG_GROUP_ID."""
+    log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+    if not log_chat:
+        return None
+    clean_name = " ".join(str(course_name or "").split()).strip()
+    if not clean_name or clean_name.lower() == "unknown":
+        topic_title = f"Batch {course_id}"[:120]
+    elif str(course_id) in clean_name:
+        topic_title = clean_name[:120]
+    else:
+        topic_title = f"{clean_name[:100]} [{course_id}]"
+    return await _get_or_create_forum_topic(bot, log_chat, topic_title)
+
+
+async def _copy_to_log_group(bot, prog, primary_url: str, log_forum_id: int | None = None, course_id=None):
+    """Copy uploaded document/media to LOG_CHANNEL inside the batch's forum topic."""
+    log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+    if not log_chat:
+        await db_instance.save_msg_id(primary_url, prog.id, course_id=course_id)
+        return
+    try:
+        copy_kwargs = {}
+        if log_forum_id and int(log_forum_id) > 1:
+            copy_kwargs["message_thread_id"] = int(log_forum_id)
+        log_msg = await prog.copy(int(log_chat), **copy_kwargs)
+        if log_msg:
+            await db_instance.save_msg_id(primary_url, log_msg.id, course_id=course_id)
+    except Exception:
+        if log_forum_id:
+            try:
+                log_msg = await prog.copy(int(log_chat))
+                if log_msg:
+                    await db_instance.save_msg_id(primary_url, log_msg.id, course_id=course_id)
+            except Exception:
+                pass
+
+
+async def _notify_failed_file(
+    bot,
+    course_id,
+    name,
+    reason="Invalid / Empty URL",
+    url_preview="",
+    silent_on_reupload: bool = False,
+    log_forum_id: int | None = None,
+):
+    if silent_on_reupload:
+        LOGGER.info(f"[Reupload Filtered Broken Link] Batch={course_id} | {name} | {reason}")
+        return
+
+    safe_name = html.escape(str(name)[:60])
+    safe_reason = html.escape(str(reason)[:150])
+    primary_preview = str(url_preview).split("||")[0] if url_preview else "N/A"
+    safe_url = html.escape(primary_preview[:85])
+
+    alert_text = (
+        f"⚠️ <b>File Skipped (After Auto-Retry)</b>\n"
+        f"🆔 <b>Batch ID:</b> <code>{course_id}</code>\n"
+        f"📄 <b>File:</b> <code>{safe_name}</code>\n"
+        f"❌ <b>Reason:</b> {safe_reason}\n"
+        f"🔗 <b>URL:</b> <code>{safe_url}</code>"
+    )
+    LOGGER.warning(f"[Skipped] Batch={course_id} | {name} | {reason} | URL={primary_preview[:85]}")
+    try:
+        log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+        if log_chat:
+            send_kwargs = {}
+            if log_forum_id and int(log_forum_id) > 1:
+                send_kwargs["message_thread_id"] = int(log_forum_id)
+            await bot.send_message(int(log_chat), alert_text, **send_kwargs)
+    except Exception:
+        pass
