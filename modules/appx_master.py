@@ -246,7 +246,7 @@ async def fetch(session, url, headers):
                     if response.status >= 500 and attempt == 0:
                         LOGGER.warning(f"Server {response.status} on {url}, retrying once...")
                     elif response.status != 200:
-                        if not (response.status == 404 and _SUPPRESS_404_LOG.get()):
+                        if not (response.status in (400, 404) and _SUPPRESS_404_LOG.get()):
                             LOGGER.error(f"Error fetching {url}: {response.status} | Response: {content[:200]}")
                         return {}
                     else:

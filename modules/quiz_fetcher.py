@@ -4,6 +4,7 @@ Handles quiz/test ID extraction across AppX/ClassX item schemas, JSON payload pa
 multi-endpoint question retrieval, and course-level quiz/test scanning.
 """
 import asyncio
+import base64
 import json
 import re
 import sys
@@ -63,7 +64,7 @@ async def _probe_fetch(ext, session, url: str, headers: dict):
 def _last_fetch_was_404(ext) -> bool:
     st_var = getattr(ext, "_LAST_FETCH_STATUS", None)
     try:
-        return bool(st_var is not None and int(st_var.get() or 0) == 404)
+        return bool(st_var is not None and int(st_var.get() or 0) in (400, 404))
     except Exception:
         return False
 
@@ -140,17 +141,43 @@ def _looks_like_question_dict(q: dict) -> bool:
     return any(q.get(k) not in (None, "", []) for k in question_keys)
 
 
+def _decode_embedded_json_str(raw_val: str):
+    """Try parsing plain JSON, AES-decrypted JSON, or base64-decoded JSON from an embedded string."""
+    s = str(raw_val or "").strip().lstrip("\ufeff")
+    if not s or s.startswith(("http://", "https://")):
+        return None
+    if s.startswith(("[", "{")):
+        try:
+            return json.loads(s)
+        except Exception:
+            pass
+    ext = sys.modules.get("modules.appx_master")
+    if ext is not None and hasattr(ext, "decrypt"):
+        try:
+            dec = ext.decrypt(s)
+            if dec:
+                dec_s = dec.strip().lstrip("\ufeff")
+                if dec_s.startswith(("[", "{")):
+                    return json.loads(dec_s)
+        except Exception:
+            pass
+    try:
+        if len(s) >= 8 and not any(ch.isspace() for ch in s):
+            b_dec = base64.b64decode(s, validate=True).decode("utf-8", errors="ignore").strip().lstrip("\ufeff")
+            if b_dec.startswith(("[", "{")):
+                return json.loads(b_dec)
+    except Exception:
+        pass
+    return None
+
+
 def _extract_questions_list_from_payload(payload) -> list[dict]:
-    """Extract question dicts from top-level arrays, JSON strings, nested dicts, or section lists."""
+    """Extract question dicts from arrays, embedded/encrypted JSON strings, nested dicts, or section lists."""
     if isinstance(payload, str):
-        raw_s = payload.strip().lstrip("\ufeff")
-        if raw_s.startswith(("[", "{")):
-            try:
-                payload = json.loads(raw_s)
-            except Exception:
-                return []
-        else:
+        parsed = _decode_embedded_json_str(payload)
+        if parsed is None:
             return []
+        payload = parsed
     if isinstance(payload, list) and len(payload) > 0:
         qs = [q for q in payload if _looks_like_question_dict(q)]
         if qs:
@@ -175,12 +202,7 @@ def _extract_questions_list_from_payload(payload) -> list[dict]:
         ):
             val = payload.get(k)
             if isinstance(val, str):
-                raw_v = val.strip().lstrip("\ufeff")
-                if raw_v.startswith(("[", "{")):
-                    try:
-                        val = json.loads(raw_v)
-                    except Exception:
-                        val = None
+                val = _decode_embedded_json_str(val)
             if isinstance(val, list) and len(val) > 0:
                 qs = [q for q in val if _looks_like_question_dict(q)]
                 if qs:
@@ -192,6 +214,11 @@ def _extract_questions_list_from_payload(payload) -> list[dict]:
                 nested = _extract_questions_list_from_payload(val)
                 if nested:
                     return nested
+                dict_vals = [v for v in val.values() if isinstance(v, (dict, list))]
+                if dict_vals:
+                    nested_vals = _extract_questions_list_from_payload(dict_vals)
+                    if nested_vals:
+                        return nested_vals
     return []
 
 
@@ -468,19 +495,25 @@ async def fetch_quiz_questions(
         (f"{api_base}/get/testquestionbytestid?testid={quiz_id}&courseid={batch_id}", False),
         (f"{api_base}/get/test_titlev2?test_id={quiz_id}&course_id={batch_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/test_titlev2?id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
+        (f"{api_base}/get/testquestion?start=-1&testid={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
         (f"{api_base}/get/testquestion?start=-1&testid={quiz_id}", False),
+        (f"{api_base}/get/testquestion?testid={quiz_id}", False),
         (f"{api_base}/get/test_question?start=-1&testid={quiz_id}", False),
+        (f"{api_base}/get/test_question?test_id={quiz_id}", False),
         (f"{api_base}/get/testquestionv2?testid={quiz_id}&courseid={batch_id}", False),
         (f"{api_base}/get/test_questionv2?test_id={quiz_id}&course_id={batch_id}", False),
+        (f"{api_base}/get/testquestionv2?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_by_id?id={quiz_id}" + (f"&userid={uid}" if uid else ""), False),
+        (f"{api_base}/get/get_test_questions_by_id?test_id={quiz_id}", False),
         (f"{api_base}/get/test_question_list?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_questions?test_id={quiz_id}", False),
         (f"{api_base}/get/test_questions?test_id={quiz_id}", False),
         (f"{api_base}/get/get_test_title_by_id?id={quiz_id}", quiz_kind == "quiz"),
     ]
     if ts_id_ctx:
-        test_endpoints.insert(0, (f"{api_base}/get/test_titlev2?testseriesid={ts_id_ctx}&id={quiz_id}" + (f"&userid={uid}" if uid else ""), False))
-        test_endpoints.insert(1, (f"{api_base}/get/testquestionv2?testseriesid={ts_id_ctx}&testid={quiz_id}", False))
+        test_endpoints.insert(0, (f"{api_base}/get/test_title_by_id?id={quiz_id}&testseriesid={ts_id_ctx}" + (f"&userid={uid}" if uid else ""), False))
+        test_endpoints.insert(1, (f"{api_base}/get/test_titlev2?testseriesid={ts_id_ctx}&id={quiz_id}" + (f"&userid={uid}" if uid else ""), False))
+        test_endpoints.insert(2, (f"{api_base}/get/testquestionv2?testseriesid={ts_id_ctx}&testid={quiz_id}", False))
 
     def _ep_sig(u: str) -> tuple[str, tuple[str, ...]]:
         base_u, _, q_u = u.partition("?")
@@ -518,8 +551,15 @@ async def fetch_quiz_questions(
         if isinstance(res, dict) and res:
             raw_data = res.get("data")
             if len(diag_samples) < 3:
-                d_keys = list(raw_data.keys())[:8] if isinstance(raw_data, dict) else type(raw_data).__name__
-                diag_samples.append(f"{ep.split('?')[0].rsplit('/', 1)[-1]}:{d_keys}")
+                if isinstance(raw_data, dict):
+                    d_keys = list(raw_data.keys())[:8]
+                    q_extra = ""
+                    if "questions" in raw_data:
+                        qv = raw_data.get("questions")
+                        q_extra = f"|q={type(qv).__name__}:{repr(qv)[:90]}"
+                    diag_samples.append(f"{ep.split('?')[0].rsplit('/', 1)[-1]}:{d_keys}{q_extra}")
+                else:
+                    diag_samples.append(f"{ep.split('?')[0].rsplit('/', 1)[-1]}:{type(raw_data).__name__}")
             candidate_objs = []
             if isinstance(raw_data, dict):
                 candidate_objs.append(raw_data)
@@ -528,9 +568,11 @@ async def fetch_quiz_questions(
             candidate_objs.append(res)
 
             for data_obj in candidate_objs:
-                for qurl_key in QUIZ_JSON_URL_KEYS:
+                for qurl_key in QUIZ_JSON_URL_KEYS + ("questions", "question_data", "test_solutions_link"):
                     raw_qu = data_obj.get(qurl_key)
                     if isinstance(raw_qu, str) and raw_qu.strip():
+                        if qurl_key == "test_solutions_link" and ".json" not in raw_qu.lower():
+                            continue
                         qlist = await _fetch_questions_from_json_url(
                             session, raw_qu, headers, quiz_meta_out=quiz_meta_out
                         )
@@ -997,11 +1039,21 @@ async def _scan_course_level_quizzes(
             data = res.get("data", []) if isinstance(res, dict) else []
             if not isinstance(data, list) or not data:
                 continue
+            strict_ep_scope = "test_title_list" in ep
             queued_from_ep = 0
             for t in ext._sort_bottom_to_top(data):
                 if stop_check and stop_check():
                     stats["stopped"] = True
                     return
+                if not isinstance(t, dict):
+                    continue
+                t_cid = str(t.get("course_id") or t.get("courseid") or t.get("batch_id") or "").strip()
+                t_ts = _is_valid_quiz_ref_val(t.get("test_series_id") or t.get("testseries_id"))
+                if strict_ep_scope and not (t_cid and t_cid == str(batch_id).strip()):
+                    if not (t_ts and t_ts in discovered_series):
+                        continue
+                elif t_ts and discovered_series and t_ts not in discovered_series and not (t_cid and t_cid == str(batch_id).strip()):
+                    continue
                 queued_from_ep += await _emit_course_test_entry(
                     session, api_base, batch_id, headers, token, userid, queue, stats,
                     t, default_kind=default_kind, selected_norm=selected_norm,
