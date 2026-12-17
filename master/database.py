@@ -496,6 +496,8 @@ class Database:
         chat_id,
         forum_id: int | None = None,
         group_msg_id: int | None = None,
+        title_key: str = "",
+        file_seq_id: int | None = None,
     ):
         clean_u = str(url).split("?")[0].strip()
         fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
@@ -508,11 +510,51 @@ class Database:
         }
         if group_msg_id is not None and int(group_msg_id) > 0:
             set_doc["group_msg_id"] = int(group_msg_id)
+        if title_key:
+            set_doc["title_key"] = str(title_key).strip()
+        if file_seq_id is not None and int(file_seq_id) > 0:
+            set_doc["file_seq_id"] = int(file_seq_id)
         await self.uploaded_files.update_one(
             {"course_id": course_id, "url_key": clean_u},
             {"$set": set_doc},
             upsert=True,
         )
+
+    async def find_uploaded_files_by_title(
+        self,
+        course_id,
+        chat_id,
+        forum_id: int,
+        title_key: str,
+    ) -> list[dict]:
+        """Find previously uploaded records in the same topic sharing normalized title_key."""
+        if not title_key:
+            return []
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+        query = {
+            "course_id": {"$in": query_ids},
+            "chat_id": str(chat_id),
+            "forum_id": fid,
+            "title_key": str(title_key).strip(),
+        }
+        return await self.uploaded_files.find(query).sort("group_msg_id", 1).to_list(length=100)
+
+    async def update_uploaded_file_seq(
+        self,
+        doc_id,
+        file_seq_id: int,
+        title_key: str = "",
+    ):
+        """Update stored file_seq_id (and optional title_key) after in-place caption edit."""
+        if not doc_id:
+            return
+        set_doc = {"file_seq_id": int(file_seq_id)}
+        if title_key:
+            set_doc["title_key"] = str(title_key).strip()
+        await self.uploaded_files.update_one({"_id": doc_id}, {"$set": set_doc})
 
     async def get_topic_files_after_msg(
         self,

@@ -155,6 +155,19 @@ def _build_folder_path(subject_name: str, topic_name: str, chapter_name: str = "
     return " ▸ ".join(segments)
 
 
+def _build_item_title_key(name: str, file_type: str = "video") -> str:
+    """Normalize (file_type, item_title) for per-topic duplicate & ID-reorder matching."""
+    clean_title = " ".join(str(name or "").split()).strip()
+    for ext_suffix in (".pdf", ".mp4", ".mkv", ".html"):
+        if clean_title.lower().endswith(ext_suffix):
+            clean_title = clean_title[: -len(ext_suffix)].rstrip()
+            break
+    if not clean_title:
+        return ""
+    ftype = str(file_type or "video").strip().lower()
+    return f"{ftype}:{clean_title.casefold()}"
+
+
 def _format_item_captions(
     style_key: str,
     name: str,

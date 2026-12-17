@@ -31,6 +31,7 @@ from modules.captions import (  # noqa: F401
     IST,
     USER_HANDLE_CACHE,
     _build_folder_path,
+    _build_item_title_key,
     _format_caption_date,
     _format_duration,
     _format_item_captions,
@@ -265,6 +266,7 @@ async def process_single_item(
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
     folder_path = _build_folder_path(subjectname, topicname, chapter_name, forum_title)
     seq_num = counters.get("processed", 0) or (counters.get("video", 0) + counters.get("pdf", 0) + 1)
+    title_key = _build_item_title_key(raw_name, file_type)
     owner_uid = (
         url_data.get("user_id")
         or ACTIVE_BATCHES.get(str(course_id).strip(), {}).get("user_id")
@@ -346,12 +348,14 @@ async def process_single_item(
 
         success = False
         if use_log_cache or url_data.get("_force_log_forward"):
+            log_lookup_url = url_data.get("_log_cache_url") or primary_url
+            doc_caption = quiz_caption if file_type == "quiz_html" else pdf_caption
             success = await logdb.check_and_send_from_db(
                 bot,
-                primary_url,
+                log_lookup_url,
                 int(chat_id),
                 video_caption,
-                pdf_caption,
+                doc_caption,
                 counters["pdf"],
                 counters["video"],
                 target_thread_id,
@@ -362,7 +366,13 @@ async def process_single_item(
             if copied_mid:
                 url_data["_uploaded_msg_id"] = int(copied_mid)
             await db_instance.mark_file_uploaded(
-                course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=copied_mid
+                course_id,
+                primary_url,
+                chat_id,
+                forum_id=target_thread_id,
+                group_msg_id=copied_mid,
+                title_key=title_key,
+                file_seq_id=seq_num,
             )
             if file_type in ("pdf", "quiz_html"):
                 counters["pdf"] += 1
@@ -393,7 +403,13 @@ async def process_single_item(
                 url_data["_uploaded_msg_id"] = int(sent_msg.id)
                 await db_instance.save_msg_id(primary_url, sent_msg.id, course_id=course_id)
                 await db_instance.mark_file_uploaded(
-                    course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=sent_msg.id
+                    course_id,
+                    primary_url,
+                    chat_id,
+                    forum_id=target_thread_id,
+                    group_msg_id=sent_msg.id,
+                    title_key=title_key,
+                    file_seq_id=seq_num,
                 )
                 counters["video"] += 1
                 await asyncio.sleep(1.0)
@@ -445,7 +461,13 @@ async def process_single_item(
                     if sent_msg:
                         url_data["_uploaded_msg_id"] = int(sent_msg.id)
                         await db_instance.mark_file_uploaded(
-                            course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=sent_msg.id
+                            course_id,
+                            primary_url,
+                            chat_id,
+                            forum_id=target_thread_id,
+                            group_msg_id=sent_msg.id,
+                            title_key=title_key,
+                            file_seq_id=seq_num,
                         )
                         counters["video"] += 1
                         return True
@@ -519,7 +541,13 @@ async def process_single_item(
 
                     url_data["_uploaded_msg_id"] = int(prog.id)
                     await db_instance.mark_file_uploaded(
-                        course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=prog.id
+                        course_id,
+                        primary_url,
+                        chat_id,
+                        forum_id=target_thread_id,
+                        group_msg_id=prog.id,
+                        title_key=title_key,
+                        file_seq_id=seq_num,
                     )
                     counters["pdf"] += 1
                     await asyncio.sleep(0.8)
@@ -582,7 +610,13 @@ async def process_single_item(
 
                 url_data["_uploaded_msg_id"] = int(prog.id)
                 await db_instance.mark_file_uploaded(
-                    course_id, primary_url, chat_id, forum_id=target_thread_id, group_msg_id=prog.id
+                    course_id,
+                    primary_url,
+                    chat_id,
+                    forum_id=target_thread_id,
+                    group_msg_id=prog.id,
+                    title_key=title_key,
+                    file_seq_id=seq_num,
                 )
                 counters["pdf"] += 1
                 await asyncio.sleep(0.8)
@@ -825,10 +859,98 @@ async def start_live_stream_batch(
         last_render_ts[0] = time.time()
         return new_msg
 
+    async def _delete_stale_topic_docs(docs: list[dict]) -> str:
+        """Delete stale/duplicate Telegram topic messages and remove their DB upload records."""
+        if not docs:
+            return ""
+        del_mids = []
+        seen_mids = set()
+        first_url_key = ""
+        for d in docs:
+            if not first_url_key and d.get("url_key"):
+                first_url_key = str(d["url_key"])
+            gmid_raw = d.get("group_msg_id")
+            if gmid_raw and str(gmid_raw).isdigit() and int(gmid_raw) > 0:
+                gmid = int(gmid_raw)
+                if gmid not in seen_mids:
+                    seen_mids.add(gmid)
+                    del_mids.append(gmid)
+        for idx in range(0, len(del_mids), 100):
+            chunk = del_mids[idx : idx + 100]
+            try:
+                await bot.delete_messages(int(chat_id), chunk)
+            except Exception as de:
+                LOGGER.warning(f"Could not delete duplicate/stale messages {chunk}: {de}")
+        doc_ids = [d["_id"] for d in docs if "_id" in d]
+        if doc_ids:
+            await db_instance.unmark_uploaded_files_by_ids(doc_ids)
+        return first_url_key
+
+    async def _sync_existing_caption_id(
+        item_doc: dict,
+        existing_doc: dict,
+        seq_num: int,
+        title_key: str,
+        forum_title: str,
+    ) -> bool:
+        """Edit an existing message's ID caption in-place when its sequence ID shifted (no delete/copy)."""
+        ex_gmid = int(existing_doc.get("group_msg_id") or 0)
+        ex_seq = int(existing_doc.get("file_seq_id") or 0)
+        if ex_gmid <= 0 or ex_seq <= 0 or ex_seq == seq_num:
+            return True
+        clean_u = str(item_doc.get("url", "")).split("||")[0].split("?")[0].strip().lower()
+        if "youtu.be" in clean_u or "youtube.com" in clean_u:
+            return True
+
+        subj = item_doc.get("subjectName", "General")
+        topc = item_doc.get("topicName", "General")
+        chap = item_doc.get("chapterName", "")
+        raw_ts = item_doc.get("timestamp", "")
+        ts_str = await _maybe_await(helper.convert_timestamp(raw_ts)) if raw_ts else "N/A"
+        display_topic = forum_title if forum_title and forum_title != "General" else topc
+        folder_path = _build_folder_path(subj, topc, chap, forum_title)
+        owner_uid = (
+            item_doc.get("user_id")
+            or ACTIVE_BATCHES.get(str(course_id).strip(), {}).get("user_id")
+            or getattr(Config, "ADMIN_ID", "")
+        )
+        user_handle = await _resolve_user_handle(bot, owner_uid)
+        v_cap, p_cap, q_cap = _format_item_captions(
+            str(item_doc.get("caption_style") or "1"),
+            item_doc.get("name", "Untitled"),
+            course_name,
+            subj,
+            display_topic,
+            ts_str,
+            credit,
+            file_seq_id=seq_num,
+            question_count=item_doc.get("question_count", 0),
+            raw_ts=raw_ts,
+            user_handle=user_handle,
+            folder_path=folder_path,
+        )
+        ftype = str(item_doc.get("type") or "video").lower()
+        new_cap = q_cap if ftype == "quiz_html" else (p_cap if ftype == "pdf" else v_cap)
+        try:
+            await bot.edit_message_caption(chat_id=int(chat_id), message_id=ex_gmid, caption=new_cap)
+        except Exception as ee:
+            err_up = str(ee).upper()
+            if "MESSAGE_NOT_MODIFIED" not in err_up:
+                LOGGER.warning(f"In-place ID caption edit failed (msg={ex_gmid}): {ee}")
+                if "MESSAGE_ID_INVALID" in err_up or "MESSAGE_DELETE_FORBIDDEN" in err_up or "NOT FOUND" in err_up:
+                    return False
+                return True
+        if "_id" in existing_doc:
+            await db_instance.update_uploaded_file_seq(existing_doc["_id"], seq_num, title_key=title_key)
+        LOGGER.info(f"[ID-Wise Caption Updated] Batch={course_id} | msg={ex_gmid} | {ex_seq:03d} -> {seq_num:03d}")
+        return True
+
     async def consumer():
         nonlocal status_msg
         topic_last_kept_msg_id: dict[int, int] = {}
         reordered_url_keys: set[str] = set()
+        reordered_title_map: dict[tuple[int, str], str] = {}
+        seen_topic_title_keys: set[tuple[int, str]] = set()
         while True:
             item = await queue.get()
             if item is None or is_batch_stopped(batch_key):
@@ -848,14 +970,102 @@ async def start_live_stream_batch(
             is_forum_chat = await _chat_supports_topics(bot, chat_id)
             forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title) if is_forum_chat else None
 
+            topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
             clean_url_key = str(item.get("url", "")).split("||")[0].split("?")[0].strip()
+            item_title_key = _build_item_title_key(item.get("name", ""), item.get("type", "video"))
+            next_seq_num = counters["processed"] + 1
+            title_pair = (topic_scope_id, item_title_key)
+            first_seen_title = bool(item_title_key and title_pair not in seen_topic_title_keys)
+            if item_title_key:
+                seen_topic_title_keys.add(title_pair)
+
             existing_up = None
-            is_reordered_item = bool(clean_url_key and clean_url_key in reordered_url_keys)
+            is_reordered_item = bool(
+                (clean_url_key and clean_url_key in reordered_url_keys)
+                or (item_title_key and title_pair in reordered_title_map)
+            )
             if is_reordered_item:
                 item["_force_log_forward"] = True
-                reordered_url_keys.discard(clean_url_key)
-            elif not force_reupload and clean_url_key:
-                existing_up = await db_instance.get_uploaded_file(course_id, clean_url_key)
+                if clean_url_key and clean_url_key in reordered_url_keys:
+                    reordered_url_keys.discard(clean_url_key)
+                else:
+                    old_log_u = reordered_title_map.get(title_pair, "")
+                    if old_log_u:
+                        item["_log_cache_url"] = old_log_u
+                reordered_title_map.pop(title_pair, None)
+            else:
+                if clean_url_key:
+                    existing_up = await db_instance.get_uploaded_file(course_id, clean_url_key)
+
+                # Look for duplicates / same file in the same topic (by title_key or URL)
+                title_matches = []
+                if first_seen_title:
+                    title_matches = await db_instance.find_uploaded_files_by_title(
+                        course_id, chat_id, topic_scope_id, item_title_key
+                    )
+
+                same_topic_docs = []
+                seen_doc_keys = set()
+                for cand_doc in list(title_matches) + ([existing_up] if existing_up else []):
+                    if not isinstance(cand_doc, dict):
+                        continue
+                    c_chat = str(cand_doc.get("chat_id") or chat_id)
+                    c_fid = int(cand_doc.get("forum_id") or 0)
+                    if c_chat != str(chat_id) or c_fid != topic_scope_id:
+                        continue
+                    dk = cand_doc.get("_id") or (cand_doc.get("url_key"), cand_doc.get("group_msg_id"))
+                    if dk not in seen_doc_keys:
+                        seen_doc_keys.add(dk)
+                        same_topic_docs.append(cand_doc)
+                same_topic_docs.sort(key=lambda d: int(d.get("group_msg_id") or 0))
+
+                if force_reupload:
+                    if same_topic_docs:
+                        await _delete_stale_topic_docs(same_topic_docs)
+                        LOGGER.info(
+                            f"[Reupload Dedup] Batch={course_id} | Topic={topic_scope_id} | Removed {len(same_topic_docs)} old msg(s) for '{item.get('name', '')[:40]}'"
+                        )
+                    existing_up = None
+                elif existing_up is None and same_topic_docs:
+                    # Same file found in topic under a different URL -> delete old & re-upload ID-wise (no duplicate!)
+                    await _delete_stale_topic_docs(same_topic_docs)
+                    LOGGER.info(
+                        f"[Topic Duplicate Replace] Batch={course_id} | Topic={topic_scope_id} | Replaced {len(same_topic_docs)} stale copy(s) for '{item.get('name', '')[:40]}'"
+                    )
+                elif existing_up is not None:
+                    ex_gmid = int(existing_up.get("group_msg_id") or 0)
+                    ex_fid = int(existing_up.get("forum_id") or 0)
+                    last_kept = topic_last_kept_msg_id.get(topic_scope_id, 0)
+                    out_of_order = bool(ex_fid == topic_scope_id and ex_gmid > 0 and last_kept > 0 and ex_gmid < last_kept)
+                    if out_of_order:
+                        old_u = await _delete_stale_topic_docs(same_topic_docs or [existing_up])
+                        item["_force_log_forward"] = True
+                        if old_u:
+                            item["_log_cache_url"] = old_u
+                        LOGGER.info(
+                            f"[Resume Sequence Fix] Batch={course_id} | Topic={topic_scope_id} | Deleted out-of-order msg(s) (gmid={ex_gmid} < {last_kept}) for '{item.get('name', '')[:40]}'"
+                        )
+                        existing_up = None
+                    else:
+                        if len(same_topic_docs) > 1:
+                            ex_id = existing_up.get("_id")
+                            extras = [d for d in same_topic_docs if d.get("_id") != ex_id]
+                            if not extras:
+                                extras = same_topic_docs[:-1]
+                            if extras:
+                                await _delete_stale_topic_docs(extras)
+                                LOGGER.info(
+                                    f"[Resume Dedup] Batch={course_id} | Topic={topic_scope_id} | Deleted {len(extras)} duplicate copy(s) for '{item.get('name', '')[:40]}'"
+                                )
+                        synced = await _sync_existing_caption_id(
+                            item, existing_up, next_seq_num, item_title_key, forum_title
+                        )
+                        if not synced:
+                            old_u = await _delete_stale_topic_docs([existing_up])
+                            item["_force_log_forward"] = True
+                            if old_u:
+                                item["_log_cache_url"] = old_u
+                            existing_up = None
 
             already_done = bool(not force_reupload and not is_reordered_item and existing_up)
 
@@ -960,6 +1170,8 @@ async def start_live_stream_batch(
                         for d in later_docs:
                             if d.get("url_key"):
                                 reordered_url_keys.add(d["url_key"])
+                            if d.get("title_key") and d.get("url_key"):
+                                reordered_title_map[(topic_scope_id, d["title_key"])] = d["url_key"]
                         LOGGER.info(
                             f"[Topic Sequence Reorder] Batch={course_id} | Topic={topic_scope_id} | "
                             f"Deleted & queued {len(later_docs)} item(s) for log-forward after msg {new_mid}"
