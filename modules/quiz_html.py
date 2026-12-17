@@ -577,7 +577,7 @@ def build_quiz_html_content(
         .agree-label input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
 
         /* ============ 2. WORKSPACE ============ */
-        #app-container { height: 100vh; display: flex; flex-direction: column; overflow: hidden; position: relative; z-index: 1; padding: 0.65rem; gap: 0.65rem; }
+        #app-container { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; position: relative; padding: 0.65rem; gap: 0.65rem; }
 
         .app-header {
             height: 60px;
@@ -621,6 +621,8 @@ def build_quiz_html_content(
             min-width: 0;
             overflow: hidden;
             border-radius: var(--radius-lg);
+            position: relative;
+            z-index: 1;
         }
 
         .section-bar {
@@ -992,24 +994,42 @@ def build_quiz_html_content(
             #test-title { max-width: 40vw; font-size: 0.86rem; }
         }
         @media (max-width: 768px) {
-            #app-container { padding: 0.45rem; gap: 0.45rem; }
+            #app-container { height: 100vh; height: 100dvh; padding: 0.45rem; gap: 0.45rem; }
+            .app-header {
+                height: auto;
+                min-height: 52px;
+                border-radius: 18px;
+                padding: 0.5rem 0.7rem;
+                flex-wrap: wrap;
+                gap: 0.45rem;
+            }
+            .hdr-left { flex: 1 1 0; min-width: 0; gap: 0.5rem; }
+            #test-title { max-width: none; width: 100%; font-size: 0.85rem; }
+            .timer-pill { order: 3; width: 100%; justify-content: center; padding: 0.28rem 0.8rem; font-size: 0.84rem; }
+            .hdr-controls { order: 2; gap: 0.3rem; }
+            .q-pane { border-radius: 18px; }
+            .section-bar { padding: 0.55rem 0.85rem; }
             .sidebar {
                 position: fixed;
                 top: 0.45rem;
                 bottom: 0.45rem;
                 right: -105%;
-                width: 84%;
+                width: 85%;
                 max-width: 320px;
-                z-index: 50;
+                z-index: 70;
                 transition: right 0.32s var(--spring);
                 background: var(--glass-solid);
+                backdrop-filter: none;
+                -webkit-backdrop-filter: none;
             }
             .sidebar.show-mobile { right: 0.45rem; }
-            #mobile-pal-btn, #mobile-close-btn { display: inline-flex; }
-            .q-scroll { padding: 1rem 0.85rem 1.4rem; }
-            .q-box { padding: 1.05rem 1rem; }
-            .bottom-bar { padding: 0.65rem 0.75rem; }
-            .bottom-bar button { font-size: 0.76rem; padding: 0.48rem 0.75rem; }
+            #mobile-pal-btn, #mobile-close-btn { display: inline-flex; flex-shrink: 0; }
+            .q-scroll { padding: 0.9rem 0.75rem 1.25rem; }
+            .q-box { padding: 0.95rem 0.9rem; }
+            .bottom-bar { padding: 0.6rem 0.7rem; gap: 0.45rem; }
+            .bottom-bar button { font-size: 0.78rem; padding: 0.5rem 0.75rem; }
+            #test-actions .bottom-bar-group { flex: 1 1 100%; display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.4rem; }
+            #test-actions > .btn-primary { width: 100%; }
             .hide-sm { display: none !important; }
         }
     </style>

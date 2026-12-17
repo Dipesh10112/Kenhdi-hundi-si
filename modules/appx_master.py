@@ -1520,12 +1520,15 @@ from modules.quiz_fetcher import (  # noqa: F401
     QUIZ_JSON_URL_KEYS,
     QUIZ_MATERIAL_TYPES,
     _extract_questions_list_from_payload,
+    _extract_quiz_duration_minutes,
     _extract_quiz_id,
     _extract_quiz_ref,
     _extract_quiz_refs,
     _fetch_questions_from_json_url,
     _is_valid_quiz_ref_val,
+    _is_video_payload,
     _looks_like_question_dict,
+    _parse_duration_minutes,
     _quiz_response_matches_context,
     _scan_course_level_quizzes,
     fetch_quiz_questions,
@@ -1939,16 +1942,27 @@ async def _enqueue_content_items(
             seen_qids = stats.setdefault("_seen_quiz_ids", set())
             seen_key = f"{quiz_kind}:{quiz_id}"
             if seen_key not in seen_qids:
+                quiz_meta: dict = {}
                 questions = await fetch_quiz_questions(
-                    session, api_base, batch_id, quiz_id, headers, item_data=quiz_source_item, quiz_kind=quiz_kind
+                    session,
+                    api_base,
+                    batch_id,
+                    quiz_id,
+                    headers,
+                    item_data=quiz_source_item,
+                    quiz_kind=quiz_kind,
+                    quiz_meta_out=quiz_meta,
                 )
                 if not questions:
                     LOGGER.warning(f"[Lecture Quiz Skipped] No questions found for id={quiz_id} kind={quiz_kind} title={title!r}")
                 else:
                     seen_qids.add(seen_key)
                     quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
-                    dur_raw = quiz_source_item.get("time") or quiz_source_item.get("duration") or quiz_source_item.get("total_time") or item.get("time")
-                    dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
+                    dur_mins = quiz_meta.get("duration_minutes") or _extract_quiz_duration_minutes(
+                        quiz_source_item,
+                        is_video_obj=_is_video_payload(quiz_source_item),
+                        question_count=len(questions),
+                    )
                     html_content = build_quiz_html_content(
                         quiz_label, clean_subject, item_trail, questions, duration_minutes=dur_mins, quiz_id=quiz_id
                     )

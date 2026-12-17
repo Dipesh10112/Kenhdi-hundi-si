@@ -173,7 +173,9 @@ def _extract_questions_list_from_payload(payload) -> list[dict]:
     return []
 
 
-async def _fetch_questions_from_json_url(session, raw_url: str, headers: dict) -> list[dict]:
+async def _fetch_questions_from_json_url(
+    session, raw_url: str, headers: dict, quiz_meta_out: dict | None = None
+) -> list[dict]:
     """Fetch ClassX external quiz JSON URL (tries with API headers then clean browser headers)."""
     ext = _get_extractor_mod()
     dec_url = ext._try_decrypt_url(str(raw_url or "").strip())
@@ -183,8 +185,158 @@ async def _fetch_questions_from_json_url(session, raw_url: str, headers: dict) -
         res = await ext.fetch(session, dec_url, hdr)
         qlist = _extract_questions_list_from_payload(res)
         if qlist:
+            _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
             return qlist
     return []
+
+
+def _is_video_payload(obj: dict) -> bool:
+    """Return True if an AppX payload describes a video lecture (whose time/duration is video seconds)."""
+    if not isinstance(obj, dict):
+        return False
+    mtype = str(obj.get("material_type") or obj.get("contentType") or obj.get("type") or "").upper()
+    if mtype == "VIDEO" or obj.get("ytFlag") == 1:
+        return True
+    if mtype in QUIZ_MATERIAL_TYPES:
+        return False
+    video_markers = (
+        "video_player_url", "hls_stream_type", "encrypted_links",
+        "download_url_higher_version", "recording_hls", "yt_url",
+    )
+    if any(obj.get(k) not in (None, "", "0", 0, False, []) for k in video_markers):
+        return True
+    flink = str(obj.get("file_link") or obj.get("download_link") or "").lower()
+    if any(ext in flink for ext in (".m3u8", ".mp4", ".mpd", ".mkv")):
+        return True
+    return False
+
+
+def _parse_duration_minutes(raw_val, unit_hint: str = "", question_count: int = 0) -> int | None:
+    """Parse ClassX quiz/test duration into clean minutes (never Unix timestamps or video seconds)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    sval = str(raw_val).strip()
+    if not sval or sval.lower() in ("0", "none", "null", "false", "undefined", "na", "n/a", "-1"):
+        return None
+
+    # HH:MM:SS or MM:SS
+    m_hms = re.match(r"^(\d{1,3}):(\d{1,2})(?::(\d{1,2}))?$", sval)
+    if m_hms:
+        p1, p2, p3 = int(m_hms.group(1)), int(m_hms.group(2)), m_hms.group(3)
+        if p3 is not None:
+            total_sec = p1 * 3600 + p2 * 60 + int(p3)
+        else:
+            total_sec = p1 * 60 + p2
+        return max(1, round(total_sec / 60)) if total_sec > 0 else None
+
+    # Text with units: "1 hr 30 min", "45 mins", "900 sec"
+    lower = sval.lower()
+    if any(u in lower for u in ("hr", "hour", "min", "sec", "h", "m", "s")) and not re.fullmatch(r"[\d.]+", lower):
+        hrs = 0.0
+        mins = 0.0
+        secs = 0.0
+        for num_s, unit_s in re.findall(r"(\d+(?:\.\d+)?)\s*([a-z]+)", lower):
+            val = float(num_s)
+            if unit_s.startswith(("hr", "hour", "h")):
+                hrs += val
+            elif unit_s.startswith("sec") or unit_s == "s":
+                secs += val
+            elif unit_s.startswith("min") or unit_s == "m":
+                mins += val
+        tot_m = hrs * 60.0 + mins + (secs / 60.0)
+        if 0 < tot_m <= 720:
+            return max(1, int(round(tot_m)))
+        return None
+
+    # Pure number (int / float string)
+    try:
+        num = float(sval)
+    except ValueError:
+        return None
+
+    if num <= 0 or num > 43200:
+        # <= 0 is unset; > 43200 (12h in sec) is a timestamp or ID, never a quiz duration
+        return None
+
+    if unit_hint == "seconds":
+        return max(1, int(round(num / 60.0)))
+    if unit_hint == "minutes":
+        if num > 600:
+            return None
+        return max(1, int(round(num)))
+
+    # Generic keys ("time", "duration", "total_time"):
+    # ClassX quizzes/tests use minutes (5..240), while >= 300 with few questions or > 300 is seconds (e.g. 600, 1800, 3600).
+    if num > 300 or (num >= 300 and question_count and question_count <= 40):
+        mins_conv = int(round(num / 60.0))
+        return mins_conv if 1 <= mins_conv <= 360 else None
+
+    return max(1, int(round(num)))
+
+
+def _extract_quiz_duration_minutes(
+    obj, is_video_obj: bool | None = None, question_count: int = 0
+) -> int | None:
+    """Safely extract quiz duration in minutes from an AppX quiz/test dict without picking up video length."""
+    if not isinstance(obj, dict):
+        return None
+    if is_video_obj is None:
+        is_video_obj = _is_video_payload(obj)
+
+    # Quiz-specific duration keys are safe even on video-linked objects
+    quiz_sec_keys = ("quiz_time_in_sec", "test_time_in_sec", "duration_seconds", "time_in_seconds", "time_in_sec", "total_seconds")
+    quiz_min_keys = ("duration_minutes", "time_in_minutes", "time_in_min", "quiz_duration", "test_duration", "quiz_time", "test_time", "exam_duration")
+    generic_keys = ("total_time", "duration", "time")
+
+    for k in quiz_sec_keys:
+        parsed = _parse_duration_minutes(obj.get(k), unit_hint="seconds", question_count=question_count)
+        if parsed is not None:
+            return parsed
+
+    for k in quiz_min_keys:
+        parsed = _parse_duration_minutes(obj.get(k), unit_hint="minutes" if "minute" in k or "min" in k else "", question_count=question_count)
+        if parsed is not None:
+            return parsed
+
+    if not is_video_obj:
+        for k in generic_keys:
+            parsed = _parse_duration_minutes(obj.get(k), unit_hint="", question_count=question_count)
+            if parsed is not None:
+                return parsed
+
+    return None
+
+
+def _capture_quiz_metadata(payload, quiz_meta_out: dict | None, question_count: int = 0) -> None:
+    """Record quiz duration & default marks from a quiz/test endpoint payload into quiz_meta_out."""
+    if quiz_meta_out is None or not isinstance(payload, dict):
+        return
+    objs = []
+    raw_data = payload.get("data")
+    if isinstance(raw_data, dict):
+        objs.append(raw_data)
+    elif isinstance(raw_data, list):
+        objs.extend([x for x in raw_data if isinstance(x, dict) and not _looks_like_question_dict(x)])
+    objs.append(payload)
+
+    for obj in objs:
+        if "duration_minutes" not in quiz_meta_out:
+            dm = _extract_quiz_duration_minutes(obj, question_count=question_count)
+            if dm is not None:
+                quiz_meta_out["duration_minutes"] = dm
+        for mk in ("positive_marks", "correct_score", "marks_per_question"):
+            if "positive_marks" not in quiz_meta_out and obj.get(mk) not in (None, "", "0"):
+                quiz_meta_out["positive_marks"] = str(obj.get(mk)).strip()
+        for nk in ("negative_marks", "negative_score"):
+            if "negative_marks" not in quiz_meta_out and obj.get(nk) not in (None, ""):
+                quiz_meta_out["negative_marks"] = str(obj.get(nk)).strip()
+    if "duration_minutes" not in quiz_meta_out and isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict):
+        q0 = raw_data[0]
+        for qk in ("quiz_time", "test_time", "exam_duration", "total_time", "duration_minutes", "time_in_minutes"):
+            dm = _parse_duration_minutes(q0.get(qk), unit_hint="minutes" if "minute" in qk else "", question_count=question_count)
+            if dm is not None:
+                quiz_meta_out["duration_minutes"] = dm
+                break
 
 
 def _quiz_response_matches_context(
@@ -223,6 +375,7 @@ async def fetch_quiz_questions(
     headers: dict,
     item_data: dict | None = None,
     quiz_kind: str = "auto",
+    quiz_meta_out: dict | None = None,
 ) -> list[dict]:
     """Fetch quiz questions & answers from inline fields, quiz endpoints, or course-scoped test endpoints."""
     ext = _get_extractor_mod()
@@ -233,13 +386,15 @@ async def fetch_quiz_questions(
         ).strip()
         inline_q = _extract_questions_list_from_payload(item_data)
         if inline_q:
+            _capture_quiz_metadata(item_data, quiz_meta_out, question_count=len(inline_q))
             return inline_q
 
         for qurl_key in QUIZ_JSON_URL_KEYS:
             raw_qu = item_data.get(qurl_key)
             if isinstance(raw_qu, str) and raw_qu.strip():
-                qlist = await _fetch_questions_from_json_url(session, raw_qu, headers)
+                qlist = await _fetch_questions_from_json_url(session, raw_qu, headers, quiz_meta_out=quiz_meta_out)
                 if qlist:
+                    _capture_quiz_metadata(item_data, quiz_meta_out, question_count=len(qlist))
                     return qlist
 
     if quiz_kind not in ("quiz", "test"):
@@ -309,6 +464,7 @@ async def fetch_quiz_questions(
 
         qlist = _extract_questions_list_from_payload(res)
         if qlist:
+            _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
             return qlist
 
         if isinstance(res, dict) and res:
@@ -327,8 +483,11 @@ async def fetch_quiz_questions(
                 for qurl_key in QUIZ_JSON_URL_KEYS:
                     raw_qu = data_obj.get(qurl_key)
                     if isinstance(raw_qu, str) and raw_qu.strip():
-                        qlist = await _fetch_questions_from_json_url(session, raw_qu, headers)
+                        qlist = await _fetch_questions_from_json_url(
+                            session, raw_qu, headers, quiz_meta_out=quiz_meta_out
+                        )
                         if qlist:
+                            _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
                             return qlist
 
     if diag_samples:
@@ -430,8 +589,9 @@ async def _scan_course_level_quizzes(
                         qkind = "test"
                 if not qid or f"{qkind}:{qid}" in seen_qids:
                     continue
+                quiz_meta: dict = {}
                 questions = await fetch_quiz_questions(
-                    session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind
+                    session, api_base, batch_id, qid, headers, item_data=t, quiz_kind=qkind, quiz_meta_out=quiz_meta
                 )
                 if not questions:
                     LOGGER.warning(f"[Course Quiz Skipped] No questions found for id={qid} kind={qkind} title={title!r}")
@@ -442,8 +602,9 @@ async def _scan_course_level_quizzes(
                 quiz_label = f"{title} - Quiz" if "quiz" not in title.lower() else title
                 subj_label = t_subj or "Quizzes & Tests"
                 chap_label = t_topic or ("Tests & Quizzes" if not t_subj else t_subj)
-                dur_raw = t.get("time") or t.get("duration") or t.get("total_time")
-                dur_mins = int(str(dur_raw).strip()) if (dur_raw is not None and str(dur_raw).strip().isdigit()) else None
+                dur_mins = quiz_meta.get("duration_minutes") or _extract_quiz_duration_minutes(
+                    t, is_video_obj=False, question_count=len(questions)
+                )
                 html_content = build_quiz_html_content(
                     quiz_label, subj_label, chap_label, questions, duration_minutes=dur_mins, quiz_id=qid
                 )
