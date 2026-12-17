@@ -137,7 +137,8 @@ def _build_classx_header_profiles(
         or "drm-hls" in stream_url.lower()
         or "hls-drm" in stream_url.lower()
     )
-    if is_drm_stream:
+    is_appx_player_cdn = is_drm_stream or "static-mgv." in stream_url.lower()
+    if is_appx_player_cdn:
         _add_web_profile("https://appx-play.akamai.net.in")
         _add_web_profile("https://appx-play.classx.co.in")
 
@@ -155,7 +156,7 @@ def _build_classx_header_profiles(
             _add_web_profile(f"https://{host}")
 
     _add_web_profile("https://web.classx.co.in")
-    if not is_drm_stream:
+    if not is_appx_player_cdn:
         _add_web_profile("https://appx-play.akamai.net.in")
 
     mobile_dict = {
@@ -336,7 +337,8 @@ async def _verify_working_candidate_urls(
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             for c_idx, cand in enumerate(candidate_urls):
                 is_direct_media = cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm", ".ts"))
-                profiles_to_try = header_profiles if c_idx < 2 else [header_profiles[0], header_profiles[-1]] if len(header_profiles) > 1 else header_profiles
+                try_all_profiles = c_idx < 2 or "static-mgv." in cand.lower() or "urlprefix=" in cand.lower()
+                profiles_to_try = header_profiles if try_all_profiles else [header_profiles[0], header_profiles[-1]] if len(header_profiles) > 1 else header_profiles
                 for p_idx, (h_dict, h_str, ref) in enumerate(profiles_to_try):
                     probe_headers = {**h_dict, "Range": "bytes=0-512"} if is_direct_media else dict(h_dict)
                     try:
@@ -352,8 +354,8 @@ async def _verify_working_candidate_urls(
                             if resp.status in (401, 403):
                                 non_404_status = last_status
                                 continue
-                            # Google-Edge-Cache returns 404 on wrong Referer; try remaining profiles on top candidates.
-                            if c_idx < 2:
+                            # Google-Edge-Cache / static-mgv returns 404 on wrong Referer; try remaining profiles.
+                            if try_all_profiles:
                                 continue
                             break
                     except Exception as e:
@@ -774,6 +776,10 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
         attempted_fast_urls: set[str] = set()
         failed_key_dirs: set[str] = set()
 
+        def _hls_root_dir(u: str) -> str:
+            d = urlparse(u).path.rsplit("/", 1)[0]
+            return re.sub(r"/(?:1080p|720p|480p|360p|240p|144p)$", "", d, flags=re.I)
+
         # Fast-path: probe each fallback entry's direct URL first before exhausting 32 mirror mutations on entry #0
         if len(raw_url_list) > 1:
             for raw_url in raw_url_list:
@@ -783,7 +789,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
                 if "player.appx.co.in/" in c_url.lower() or "appx-play.classx.co.in/" in c_url.lower():
                     continue
-                c_dir = urlparse(c_url).path.rsplit("/", 1)[0]
+                c_dir = _hls_root_dir(c_url)
                 if c_dir and c_dir in failed_key_dirs:
                     continue
                 attempted_fast_urls.add(c_url)
@@ -821,7 +827,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             else:
                 raw_candidates = [
                     u for u in _generate_candidate_urls(clean_url, resolution=resolution)
-                    if u not in probed_candidates and urlparse(u).path.rsplit("/", 1)[0] not in failed_key_dirs
+                    if u not in probed_candidates and _hls_root_dir(u) not in failed_key_dirs
                 ]
                 probed_candidates.update(raw_candidates)
                 if not raw_candidates:
@@ -846,7 +852,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             last_err = err
             if "HLS key missing" in err:
                 for vh_u, _, _, _ in verified_hits:
-                    v_dir = urlparse(vh_u).path.rsplit("/", 1)[0]
+                    v_dir = _hls_root_dir(vh_u)
                     if v_dir:
                         failed_key_dirs.add(v_dir)
 

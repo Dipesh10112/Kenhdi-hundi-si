@@ -883,7 +883,7 @@ def _is_drm_stream_url(u: str) -> bool:
 
 
 def _cdn_host_rank(u: str) -> int:
-    """Rank live Akamai/CloudFront/v2/v3 mirrors ahead of legacy hosts and HTML web-player wrappers."""
+    """Rank live Akamai/CloudFront/v2/v3/static-mgv mirrors ahead of dead/legacy hosts."""
     lu = u.lower()
     if _is_web_player_url(u):
         return 9
@@ -892,12 +892,15 @@ def _cdn_host_rank(u: str) -> int:
         or "cloudfront.net" in lu
         or "transcoded-videos-v2.classx.co.in" in lu
         or "transcoded-videos-v3.classx.co.in" in lu
+        or "static-mgv." in lu
     ):
         return 0
     if "transcoded-videos-v1.classx.co.in" in lu:
         return 1
     if "transcoded-videos-legacy" in lu:
         return 3
+    if "migrationvideos." in lu or "vod.teachx." in lu or "vod.kaxa." in lu:
+        return 4
     if "transcoded-recordings.classx.co.in" in lu or "transcoded-videos.classx.co.in" in lu:
         return 2
     return 1
@@ -1157,6 +1160,8 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
 
             ts_added = 0
             ts_endpoints = (
+                f"{base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid}&folder_wise_course=1&start=-1",
+                f"{base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid}&folder_wise_course=0&start=-1",
                 f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}&start=-1",
                 f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}",
                 f"{base}/get/test_series_by_course?courseid={batch_id}&userid={uid}&start=-1",
@@ -1200,6 +1205,19 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
                                 for _ts_id, meta in _extract_series_entries_from_obj(c_obj, _sys.modules[__name__]).items():
                                     has_linked_tests = True
                                     ts_t = " ".join(str(meta.get("title") or "").split())
+                                    if not ts_t and _ts_id:
+                                        ts_info = await fetch(
+                                            session,
+                                            f"{base}/Test_Series/test_series_by_id?id={_ts_id}&client_api_url={base}/",
+                                            headers,
+                                        )
+                                        ts_obj = ts_info.get("data") if isinstance(ts_info, dict) else None
+                                        if isinstance(ts_obj, list) and ts_obj:
+                                            ts_obj = ts_obj[0]
+                                        if isinstance(ts_obj, dict):
+                                            ts_t = " ".join(
+                                                str(ts_obj.get("title") or ts_obj.get("Title") or ts_obj.get("name") or "").split()
+                                            )
                                     if ts_t and ts_t.casefold() not in seen:
                                         seen.add(ts_t.casefold())
                                         names.append(ts_t)
@@ -1277,8 +1295,22 @@ async def resolve_single_video_url(
                     extra_meta["thumbnail"] = item_thumb
         _add_urls(extract_best_video_url(item_data, preferred_resolution=preferred_resolution))
 
-    # Only short-circuit from item_data if we already have an active non-DRM stream
-    if _has_active_non_drm(collected_urls):
+    # Only short-circuit from item_data if we already have a reliable active non-DRM stream
+    # (Skip short-circuit when encrypted_links is empty and list API only exposed dead migrationvideos/vod.teachx links)
+    has_list_enc = bool(isinstance(item_data, dict) and item_data.get("encrypted_links"))
+    first_low = collected_urls[0].lower() if collected_urls else ""
+    only_legacy_mp4 = bool(
+        collected_urls
+        and not has_list_enc
+        and (
+            any(h in first_low for h in ("migrationvideos.", "vod.teachx.", "vod.kaxa."))
+            or (
+                "static-mgv." in first_low
+                and str(preferred_resolution or "best").lower().rstrip("p").strip().isdigit()
+            )
+        )
+    )
+    if _has_active_non_drm(collected_urls) and not only_legacy_mp4:
         res_str = "||".join(collected_urls[:8])
         has_thumb = bool(extra_meta and extra_meta.get("thumbnail"))
         if not has_thumb and isinstance(item_data, dict):

@@ -619,7 +619,7 @@ def _extract_list_from_api_payload(payload) -> list[dict]:
     if isinstance(payload, list):
         return [x for x in payload if isinstance(x, dict)]
     if isinstance(payload, dict):
-        for k in ("data", "tests", "test_list", "test_series", "testseries", "quizzes", "quiz_list", "subjects", "items", "list"):
+        for k in ("data", "test_titles", "quiz_titles", "tests", "test_list", "test_series", "testseries", "quizzes", "quiz_list", "subjects", "items", "list"):
             val = payload.get(k)
             if isinstance(val, list):
                 return [x for x in val if isinstance(x, dict)]
@@ -899,6 +899,8 @@ async def _scan_course_level_quizzes(
         (
             False,
             [
+                f"{api_base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid_q}&folder_wise_course=1&start=-1",
+                f"{api_base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid_q}&folder_wise_course=0&start=-1",
                 f"{api_base}/get/testseriesbycourse?courseid={batch_id}&userid={uid_q}&start=-1",
                 f"{api_base}/get/testseriesbycourse?courseid={batch_id}&userid={uid_q}",
                 f"{api_base}/get/testseriesbycourse?course_id={batch_id}&userid={uid_q}&start=-1",
@@ -959,6 +961,27 @@ async def _scan_course_level_quizzes(
                         if ts_thumb and not existing_meta.get("thumb"):
                             existing_meta["thumb"] = ts_thumb
 
+    # Resolve missing series titles/thumbnails via /Test_Series/test_series_by_id
+    for ts_id, ts_meta in list(discovered_series.items()):
+        if not ts_meta.get("title"):
+            ts_info = await _probe_fetch(
+                ext,
+                session,
+                f"{api_base}/Test_Series/test_series_by_id?id={ts_id}&client_api_url={api_base}/",
+                headers,
+            )
+            ts_obj = ts_info.get("data") if isinstance(ts_info, dict) else None
+            if isinstance(ts_obj, list) and ts_obj:
+                ts_obj = ts_obj[0]
+            if isinstance(ts_obj, dict):
+                resolved_t = " ".join(
+                    str(ts_obj.get("title") or ts_obj.get("Title") or ts_obj.get("name") or "").split()
+                )
+                if resolved_t:
+                    ts_meta["title"] = resolved_t
+                if not ts_meta.get("thumb"):
+                    ts_meta["thumb"] = ext.extract_topic_thumbnail(ts_obj) or ""
+
     if discovered_series:
         LOGGER.info(
             f"[Course Test Series Found] Batch={batch_id} | Count={len(discovered_series)} | Titles={[m.get('title') or k for k, m in discovered_series.items()]}"
@@ -972,9 +995,11 @@ async def _scan_course_level_quizzes(
             return
         ts_title = ts_meta.get("title", "")
         ts_thumb = ts_meta.get("thumb", "")
-        if selected_norm and not allow_all_tests and ts_title:
+        if selected_norm and not allow_all_tests:
             ts_cf = ts_title.casefold()
-            if ts_cf not in selected_norm and not any(s in ts_cf for s in selected_norm):
+            id_match = str(ts_id).casefold() in selected_norm
+            title_match = bool(ts_cf and (ts_cf in selected_norm or any(s in ts_cf for s in selected_norm)))
+            if ts_cf and not title_match and not id_match:
                 LOGGER.info(f"[Course Test Series Skipped] Unselected series '{ts_title}' (id={ts_id})")
                 continue
         ts_test_rows = await _fetch_first_valid_list(
@@ -994,16 +1019,25 @@ async def _scan_course_level_quizzes(
             headers,
         )
         if not ts_test_rows:
-            ts_subjects = await _fetch_first_valid_list(
-                session,
-                [
-                    f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}&start=-1",
-                    f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}",
-                    f"{api_base}/get/test_subjects?testseriesid={ts_id}",
-                    f"{api_base}/get/test_subjects?test_series_id={ts_id}",
-                ],
-                headers,
+            struct_res = await _probe_fetch(
+                ext, session, f"{api_base}/Test_Series/get_test_series_structure?testseries_id={ts_id}", headers
             )
+            ts_subjects = []
+            if isinstance(struct_res, dict) and isinstance(struct_res.get("data"), dict):
+                s_list = struct_res["data"].get("subjects")
+                if isinstance(s_list, list):
+                    ts_subjects = [x for x in s_list if isinstance(x, dict)]
+            if not ts_subjects:
+                ts_subjects = await _fetch_first_valid_list(
+                    session,
+                    [
+                        f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}&start=-1",
+                        f"{api_base}/get/allsubjectfrmtestseries?testseriesid={ts_id}",
+                        f"{api_base}/get/test_subjects?testseriesid={ts_id}",
+                        f"{api_base}/get/test_subjects?test_series_id={ts_id}",
+                    ],
+                    headers,
+                )
             for sub in ts_subjects:
                 if stop_check and stop_check():
                     stats["stopped"] = True
@@ -1064,8 +1098,8 @@ async def _scan_course_level_quizzes(
             if stop_check and stop_check():
                 return
             res = await _probe_fetch(ext, session, ep, headers)
-            data = res.get("data", []) if isinstance(res, dict) else []
-            if not isinstance(data, list) or not data:
+            data = _extract_list_from_api_payload(res)
+            if not data:
                 continue
             strict_ep_scope = "test_title_list" in ep
             queued_from_ep = 0
