@@ -28,7 +28,9 @@ from pyrogram.handlers import MessageHandler
 from listener import Client
 from config import Config
 from logger import LOGGER
+from master.database import db_instance
 from modules.scheduler import start_daily_schedulers
+from upload_appxapis import sync_appxapis_to_db
 
 from flask import Flask
 
@@ -117,6 +119,7 @@ async def main():
         # Startup auto-recovery disabled to prevent 429 rate limits on restart; use /reupload <batch_id> manually
         tasks.append(asyncio.create_task(keep_alive_ping()))
         tasks.append(asyncio.create_task(start_daily_schedulers(bot)))
+        tasks.append(asyncio.create_task(sync_appxapis_to_db(db_instance.client)))
         print("KEEP-ALIVE & DAILY SCHEDULERS STARTED", flush=True)
 
         await asyncio.Event().wait()

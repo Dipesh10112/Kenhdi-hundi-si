@@ -122,6 +122,12 @@ async def _load_apps(force: bool = False) -> list[dict]:
         except Exception as e:
             print(f"Fallback DB scan error: {e}")
 
+    try:
+        from upload_appxapis import load_repo_appxapis
+        apps.extend(load_repo_appxapis())
+    except Exception as e:
+        print(f"Repo appxapis.json fallback error: {e}")
+
     unique = {}
     for a in apps:
         if a.get("name") and a.get("api"):
