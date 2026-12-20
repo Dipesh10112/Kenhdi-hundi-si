@@ -32,6 +32,7 @@ from modules.captions import (  # noqa: F401
     USER_HANDLE_CACHE,
     _build_folder_path,
     _build_item_title_key,
+    _format_batch_topics_index_messages,
     _format_caption_date,
     _format_duration,
     _format_item_captions,
@@ -54,10 +55,12 @@ from modules.forum_topics import (  # noqa: F401
     TOPIC_MEM_CACHE,
     TOPIC_THUMB_LOCKS,
     TOPIC_THUMB_POSTED,
+    _build_telegram_topic_link,
     _chat_supports_topics,
     _copy_to_log_group,
     _ensure_topic_header_text,
     _ensure_topic_thumbnail,
+    _get_chat_username,
     _get_or_create_forum_topic,
     _get_or_create_log_batch_topic,
     _notify_failed_file,
@@ -81,6 +84,59 @@ GLOBAL_STOP: bool = False
 
 def is_batch_stopped(course_id) -> bool:
     return GLOBAL_STOP or STOP_FLAGS.get(str(course_id), False)
+
+
+async def _record_batch_topic_safe(
+    course_id,
+    chat_id,
+    topic_name: str,
+    forum_id: int | None = None,
+    first_msg_id: int | None = None,
+):
+    if hasattr(db_instance, "record_batch_topic_entry"):
+        try:
+            await db_instance.record_batch_topic_entry(
+                course_id,
+                chat_id,
+                topic_name,
+                forum_id=forum_id,
+                first_msg_id=first_msg_id,
+            )
+        except Exception as rec_err:
+            LOGGER.warning(f"Could not record batch topic entry '{topic_name}': {rec_err}")
+
+
+async def _build_topic_links_for_batch(bot, course_id, chat_id) -> list[dict]:
+    if not chat_id or not hasattr(db_instance, "get_batch_topic_entries"):
+        return []
+    try:
+        entries = await db_instance.get_batch_topic_entries(course_id, chat_id)
+    except Exception as ge:
+        LOGGER.warning(f"Could not load batch topic entries: {ge}")
+        return []
+    if not entries:
+        return []
+    chat_username = await _get_chat_username(bot, chat_id)
+    links = []
+    for ent in entries:
+        tname = str(ent.get("topic_name") or "General").strip() or "General"
+        fid = int(ent.get("forum_id") or 0)
+        fmid = int(ent.get("first_msg_id") or 0)
+        url = _build_telegram_topic_link(
+            chat_id,
+            first_msg_id=fmid,
+            forum_id=fid,
+            chat_username=chat_username,
+        )
+        links.append(
+            {
+                "topic_name": tname,
+                "url": url,
+                "forum_id": fid,
+                "first_msg_id": fmid,
+            }
+        )
+    return links
 
 
 def request_stop_batch(course_id=None) -> list[str]:
@@ -329,11 +385,19 @@ async def process_single_item(
         if not force_reupload and await db_instance.is_file_uploaded(course_id, primary_url):
             return True
 
+        thumb_ids: list[int] = []
         if target_thread_id and not scheduled:
             await _ensure_topic_thumbnail(
-                bot, chat_id, target_thread_id, topic_thumb, course_name, course_id
+                bot,
+                chat_id,
+                target_thread_id,
+                topic_thumb,
+                course_name,
+                course_id,
+                out_msg_id=thumb_ids,
             )
 
+        hdr_ids: list[int] = []
         await _ensure_topic_header_text(
             bot,
             chat_id,
@@ -344,7 +408,17 @@ async def process_single_item(
             course_id=course_id,
             scheduled=scheduled,
             scheduled_posted_keys=scheduled_posted_keys,
+            out_msg_id=hdr_ids,
         )
+        first_topic_mid = min([int(m) for m in (thumb_ids + hdr_ids) if m and int(m) > 0], default=0)
+        if first_topic_mid > 0 or (target_thread_id and int(target_thread_id) > 1):
+            await _record_batch_topic_safe(
+                course_id,
+                chat_id,
+                forum_title,
+                forum_id=target_thread_id or 0,
+                first_msg_id=first_topic_mid,
+            )
 
         success = False
         if use_log_cache or url_data.get("_force_log_forward"):
@@ -1100,6 +1174,13 @@ async def start_live_stream_batch(
                     topic_last_kept_msg_id[topic_scope_id] = max(
                         topic_last_kept_msg_id.get(topic_scope_id, 0), ex_gmid
                     )
+                await _record_batch_topic_safe(
+                    course_id,
+                    chat_id,
+                    forum_title,
+                    forum_id=topic_scope_id,
+                    first_msg_id=ex_gmid if (ex_gmid > 0 and ex_fid == topic_scope_id) else 0,
+                )
 
             try:
                 await process_single_item(
@@ -1142,6 +1223,13 @@ async def start_live_stream_batch(
                         }
                     )
                 new_mid = int(item.get("_uploaded_msg_id") or 0)
+                await _record_batch_topic_safe(
+                    course_id,
+                    chat_id,
+                    forum_title,
+                    forum_id=topic_scope_id,
+                    first_msg_id=new_mid,
+                )
                 has_log_group = bool(
                     getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
                 )
@@ -1233,6 +1321,7 @@ async def start_live_stream_batch(
     elif not stats["rate_limited"]:
         final_status = "partial_failed" if (counters["failed"] > 0 and not force_reupload) else "completed"
         await db_instance.save_batch_status(user_id, course_id, final_status)
+        topic_links = await _build_topic_links_for_batch(bot, course_id, chat_id) if chat_id else []
         if not scheduled:
             try:
                 summary_msg = msg.LAST_BATCH_COMPLETED.format(course_id, course_name, counters["pdf"], counters["video"])
@@ -1249,15 +1338,36 @@ async def start_live_stream_batch(
                 )
             except Exception:
                 pass
+            if topic_links and chat_id:
+                for idx_chunk in _format_batch_topics_index_messages(course_name, course_id, topic_links):
+                    try:
+                        await bot.send_message(
+                            int(chat_id),
+                            idx_chunk,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception as idx_err:
+                        LOGGER.warning(f"Could not post batch topics index: {idx_err}")
         elif chat_id:
             if scheduled_added_items:
                 try:
+                    summary_text = _format_scheduled_classes_summary_banner(
+                        scheduled_added_items,
+                        failed_count=counters["failed"],
+                        topic_links=topic_links,
+                    )
                     await bot.send_message(
                         int(chat_id),
-                        _format_scheduled_classes_summary_banner(
-                            scheduled_added_items, failed_count=counters["failed"]
-                        ),
+                        summary_text,
+                        disable_web_page_preview=True,
                     )
+                    if topic_links and "Batch Topics (" not in summary_text:
+                        for idx_chunk in _format_batch_topics_index_messages(course_name, course_id, topic_links):
+                            await bot.send_message(
+                                int(chat_id),
+                                idx_chunk,
+                                disable_web_page_preview=True,
+                            )
                 except Exception as sum_err:
                     LOGGER.warning(f"Could not post scheduled summary banner: {sum_err}")
             elif counters["failed"] > 0:

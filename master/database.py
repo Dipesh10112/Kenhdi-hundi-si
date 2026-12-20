@@ -17,6 +17,7 @@ class Database:
         self.db = self.client[db_name]
         self.batches = self.db.batches
         self.topics = self.db.topics
+        self.batch_topics = self.db.batch_topics
         self.uploaded_files = self.db.uploaded_files
         self.msg_logs = self.db.msg_logs
         self.authorized_users = self.db.authorized_users
@@ -421,6 +422,7 @@ class Database:
         if target_chat:
             t_res = await self.topics.delete_many({"chat_id": target_chat})
             t_deleted = t_res.deleted_count
+        bt_res = await self.batch_topics.delete_many({"course_id": {"$in": query_ids}})
 
         log_chat = str(
             getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", "") or ""
@@ -431,6 +433,7 @@ class Database:
             "files_cleared": f_res.deleted_count,
             "msg_logs_cleared": m_res.deleted_count,
             "topics_cleared": t_deleted,
+            "batch_topics_cleared": bt_res.deleted_count,
             "chat_id": target_chat,
             "log_chat": log_chat,
             "log_topic_ids": [],
@@ -472,6 +475,75 @@ class Database:
                 }
             },
             upsert=True,
+        )
+
+    async def record_batch_topic_entry(
+        self,
+        course_id,
+        chat_id,
+        topic_name: str,
+        forum_id: int | None = None,
+        first_msg_id: int | None = None,
+    ):
+        """Record a batch's topic/section and preserve its earliest Telegram message ID."""
+        if not chat_id or course_id is None:
+            return
+        cid_str = str(course_id).strip()
+        chat_str = str(chat_id).strip()
+        clean_name = " ".join(str(topic_name or "General").split()).strip() or "General"
+        topic_key = clean_name.lower()
+
+        try:
+            fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+        except (TypeError, ValueError):
+            fid = 0
+        try:
+            fmid = int(first_msg_id) if (first_msg_id and int(first_msg_id) > 0) else 0
+        except (TypeError, ValueError):
+            fmid = 0
+
+        existing = await self.batch_topics.find_one(
+            {"course_id": cid_str, "chat_id": chat_str, "topic_key": topic_key}
+        )
+        if not existing:
+            order = await self.batch_topics.count_documents(
+                {"course_id": cid_str, "chat_id": chat_str}
+            ) + 1
+            await self.batch_topics.insert_one(
+                {
+                    "course_id": cid_str,
+                    "chat_id": chat_str,
+                    "topic_key": topic_key,
+                    "topic_name": clean_name,
+                    "forum_id": fid,
+                    "first_msg_id": fmid,
+                    "order": order,
+                }
+            )
+            return
+
+        updates = {}
+        ex_fid = int(existing.get("forum_id") or 0)
+        ex_mid = int(existing.get("first_msg_id") or 0)
+        if fid > 1 and ex_fid <= 1:
+            updates["forum_id"] = fid
+        if fmid > 0 and (ex_mid <= 0 or fmid < ex_mid):
+            updates["first_msg_id"] = fmid
+        if clean_name and not existing.get("topic_name"):
+            updates["topic_name"] = clean_name
+        if updates:
+            await self.batch_topics.update_one({"_id": existing["_id"]}, {"$set": updates})
+
+    async def get_batch_topic_entries(self, course_id, chat_id) -> list[dict]:
+        """Return all recorded topics/sections for a batch in creation order."""
+        if not chat_id or course_id is None:
+            return []
+        return await (
+            self.batch_topics.find(
+                {"course_id": str(course_id).strip(), "chat_id": str(chat_id).strip()}
+            )
+            .sort([("order", 1), ("_id", 1)])
+            .to_list(length=500)
         )
 
     # ==========================================

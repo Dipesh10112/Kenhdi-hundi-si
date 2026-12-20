@@ -731,7 +731,7 @@ async def handle_reupload_command(client, message):
             lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>){tag}")
 
         lines.append("\n💡 <b>Send to a new group:</b>\n<code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code>")
-        lines.append("\n🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>")
+        lines.append("\n🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>")
         await message.reply_text("\n".join(lines))
         return
 
@@ -778,7 +778,7 @@ async def handle_reupload_command(client, message):
         f"📚 <b>Batch:</b> {course_name}\n"
         f"👥 <b>Target Group:</b> <code>{target_group}</code>\n"
         f"⚡ <b>Mode:</b> Instant Log-Cache Forward + Live Fallback\n\n"
-        f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
+        f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
     )
 
     asyncio.create_task(

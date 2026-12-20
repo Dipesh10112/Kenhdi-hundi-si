@@ -2849,18 +2849,17 @@ async def add_batch(bot, m, api, app_name):
 
         await editable1.edit_text(msg.CREDIT_OPTIONS)
         input4 = await bot.listen(chat_id=chat_id, timeout=300)
-        credit_filename = input4.text.strip() if (input4 and input4.text) else "no"
+        raw_credit_html = str(getattr(getattr(input4, "text", None), "html", "") or "") if input4 else ""
+        if "<a href=" in raw_credit_html.lower():
+            credit_filename = raw_credit_html.strip()
+        else:
+            credit_filename = input4.text.strip() if (input4 and input4.text) else "no"
         await _safe_delete(input4)
 
         credit = None
         file_credit = None
-        if credit_filename.lower() != "no":
-            if "|" in credit_filename:
-                parts = credit_filename.split("|")
-                credit = parts[0].strip()
-                file_credit = parts[1].strip() if len(parts) > 1 else None
-            else:
-                credit = credit_filename
+        if credit_filename.lower() not in ("", "no", "none", "null"):
+            credit = credit_filename
 
         thumb_kb = KM(
             [
@@ -3041,6 +3040,15 @@ async def add_batch(bot, m, api, app_name):
         for sm in sent_messages:
             await _safe_delete(sm)
 
+        from modules.captions import _parse_credit_and_link
+        _c_name, _c_url = _parse_credit_and_link(credit or "")
+        if _c_name and _c_url:
+            credit_display = f'<a href="{html.escape(_c_url, quote=True)}">{html.escape(_c_name)}</a>'
+        elif _c_name:
+            credit_display = html.escape(_c_name)
+        else:
+            credit_display = "Default (GUTS UPLOADER)"
+
         res_label = "Best (Auto)" if resolution == "best" else f"{resolution}p"
         await editable1.edit_text(
             msg.CONFIRM_CONFIG.format(
@@ -3050,7 +3058,7 @@ async def add_batch(bot, m, api, app_name):
                 group_id,
                 res_label,
                 time or "Not Set",
-                credit or "None",
+                credit_display,
             )
         )
 

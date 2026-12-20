@@ -5,6 +5,7 @@ live progress cards, and progress bars lives here.
 """
 import html
 import os
+import re
 import time
 from datetime import datetime
 
@@ -168,6 +169,75 @@ def _build_item_title_key(name: str, file_type: str = "video") -> str:
     return f"{ftype}:{clean_title.casefold()}"
 
 
+def _normalize_credit_url(raw_url: str) -> str:
+    """Normalize a user-supplied link or @username into a clickable http(s)/tg URL."""
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    low = u.lower()
+    if low.startswith(("http://", "https://", "tg://")):
+        return u
+    if low.startswith(("t.me/", "telegram.me/")):
+        return f"https://{u}"
+    if u.startswith("@") and len(u) > 1 and " " not in u:
+        return f"https://t.me/{u[1:]}"
+    return ""
+
+
+def _parse_credit_and_link(credit: str) -> tuple[str, str]:
+    """Parse custom credit text into (display_name, optional_url). Returns ('', '') if unset."""
+    raw = str(credit or "").strip()
+    if not raw or raw.lower() in ("no", "none", "null"):
+        return "", ""
+
+    # 1. HTML anchor: <a href="url">name</a>
+    m_html = re.search(r'<a\s+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', raw, re.I | re.S)
+    if m_html:
+        url = _normalize_credit_url(html.unescape(m_html.group(1)))
+        name = " ".join(html.unescape(re.sub(r"<[^>]+>", "", m_html.group(2))).split()).strip()
+        if name or url:
+            return name or url, url
+
+    # 2. Markdown link: [name](url)
+    m_md = re.search(r"\[([^\]]+)\]\(([^)]+)\)", raw)
+    if m_md:
+        name = " ".join(m_md.group(1).split()).strip()
+        url = _normalize_credit_url(m_md.group(2))
+        if name or url:
+            return name or url, url
+
+    # 3. Pipe separated: "Name | https://..." or "Name | @username" (also reversed)
+    if "|" in raw:
+        left, _, right = raw.partition("|")
+        left_s, right_s = left.strip(), right.strip()
+        right_url = _normalize_credit_url(right_s)
+        left_url = _normalize_credit_url(left_s)
+        if right_url:
+            name = left_s or (f"@{right_s.lstrip('@')}" if right_s.startswith("@") else right_url.rstrip("/").rsplit("/", 1)[-1])
+            return name, right_url
+        if left_url and right_s:
+            return right_s, left_url
+        if left_s:
+            return left_s, left_url
+
+    # 4. Inline or standalone URL: "Name https://..." or "https://t.me/..."
+    m_url = re.search(r"(https?://\S+|tg://\S+|(?:t\.me|telegram\.me)/\S+)", raw, re.I)
+    if m_url:
+        url = _normalize_credit_url(m_url.group(1))
+        name = (raw[: m_url.start()] + " " + raw[m_url.end() :]).strip(" \t\r\n-|:")
+        if not name:
+            slug = url.rstrip("/").rsplit("/", 1)[-1]
+            name = f"@{slug}" if "t.me/" in url.lower() and slug else (slug or url)
+        return name, url
+
+    # 5. Standalone @username
+    if raw.startswith("@") and len(raw) > 1 and " " not in raw:
+        return raw, _normalize_credit_url(raw)
+
+    # 6. Plain name without link
+    return raw, ""
+
+
 def _format_item_captions(
     style_key: str,
     name: str,
@@ -203,23 +273,26 @@ def _format_item_captions(
         if not profile_url:
             profile_url = str(getattr(Config, "USERLINK", "") or "").strip()
 
-    uploader = (
-        str(credit).strip()
-        if credit and str(credit).strip().lower() not in ("", "no", "none", "null")
-        else DEV_BRAND
-    )
-    safe_brand = html.escape(DEV_BRAND)
-    safe_uploader = html.escape(uploader[:50])
-
-    if profile_url:
-        safe_url = html.escape(profile_url, quote=True)
-        uploader_link = f'<a href="{safe_url}">{safe_uploader}</a>'
-        brand_link = f'<a href="{safe_url}">{safe_brand}</a>'
+    custom_name, custom_url = _parse_credit_and_link(credit)
+    if custom_name:
+        safe_uploader = html.escape(custom_name[:60])
+        if custom_url:
+            safe_custom_url = html.escape(custom_url, quote=True)
+            uploader_link = f'<a href="{safe_custom_url}">{safe_uploader}</a>'
+        else:
+            uploader_link = safe_uploader
+        downloaded_by_html = uploader_link
     else:
-        uploader_link = safe_uploader
-        brand_link = safe_brand
-
-    downloaded_by_html = brand_link
+        safe_brand = html.escape(DEV_BRAND)
+        safe_uploader = safe_brand
+        if profile_url:
+            safe_url = html.escape(profile_url, quote=True)
+            uploader_link = f'<a href="{safe_url}">{safe_brand}</a>'
+            brand_link = f'<a href="{safe_url}">{safe_brand}</a>'
+        else:
+            uploader_link = safe_brand
+            brand_link = safe_brand
+        downloaded_by_html = brand_link
 
     fmt_ctx = {
         "file_id": html.escape(file_id_str),
@@ -263,8 +336,61 @@ def _format_no_classes_today_banner() -> str:
     )
 
 
-def _format_scheduled_classes_summary_banner(added_items: list[dict], failed_count: int = 0) -> str:
-    """Build the General-topic summary listing only newly uploaded file names after a scheduled scan."""
+def _build_topic_link_lines(topic_links: list[dict]) -> list[str]:
+    """Build numbered clickable Telegram HTML lines pointing to each topic/section's first message."""
+    lines = []
+    for idx, entry in enumerate(topic_links or [], 1):
+        tname = html.escape(str(entry.get("topic_name") or "General").strip() or "General")
+        turl = str(entry.get("url") or "").strip()
+        if turl:
+            lines.append(f'{idx}. 📂 <a href="{html.escape(turl, quote=True)}">{tname}</a>')
+        else:
+            lines.append(f"{idx}. 📂 <b>{tname}</b>")
+    return lines
+
+
+def _format_batch_topics_index_messages(
+    course_name: str,
+    course_id,
+    topic_links: list[dict],
+    heading: str = "📂 Batch Topics Index",
+) -> list[str]:
+    """Format chunked Telegram HTML messages listing all batch topics and links to their first message."""
+    link_lines = _build_topic_link_lines(topic_links)
+    if not link_lines:
+        return []
+
+    safe_course = html.escape(str(course_name or "Batch"))
+    safe_cid = html.escape(str(course_id or ""))
+    header = (
+        f"<blockquote><b>{html.escape(heading)} ({len(link_lines)})</b></blockquote>\n"
+        f"📚 <b>Batch:</b> {safe_course} (<code>{safe_cid}</code>)\n\n"
+    )
+    cont_header = (
+        f"<blockquote><b>{html.escape(heading)} (Cont.)</b></blockquote>\n"
+        f"📚 <b>Batch:</b> {safe_course} (<code>{safe_cid}</code>)\n\n"
+    )
+
+    chunks: list[str] = []
+    current = header
+    for line in link_lines:
+        candidate = f"{current}{line}\n"
+        if len(candidate) > 3800 and current not in (header, cont_header):
+            chunks.append(current.rstrip())
+            current = f"{cont_header}{line}\n"
+        else:
+            current = candidate
+    if current.strip():
+        chunks.append(current.rstrip())
+    return chunks
+
+
+def _format_scheduled_classes_summary_banner(
+    added_items: list[dict],
+    failed_count: int = 0,
+    topic_links: list[dict] | None = None,
+) -> str:
+    """Build the General-topic summary listing newly uploaded files and batch topic first-message links."""
     now_ist = datetime.now(IST)
     date_str = f"{now_ist.strftime('%A')}, {now_ist.day} {now_ist.strftime('%B %Y • %I:%M %p')}"
     lines = []
@@ -282,9 +408,21 @@ def _format_scheduled_classes_summary_banner(added_items: list[dict], failed_cou
     if failed_count > 0:
         lines.append(f"\n⚠️ <b>Skipped:</b> {failed_count}")
     body = "\n".join(lines)
+
+    topic_block = ""
+    if topic_links:
+        t_lines = _build_topic_link_lines(topic_links)
+        if t_lines:
+            candidate_block = (
+                f"\n\n📂 <b>Batch Topics ({len(t_lines)}):</b>\n"
+                + "\n".join(t_lines)
+            )
+            if len(body) + len(candidate_block) + len(date_str) + 120 <= 3900:
+                topic_block = candidate_block
+
     return (
         f"<blockquote><b>📢 Today's New Updates ({len(added_items)})</b></blockquote>\n\n"
-        f"{body}\n\n"
+        f"{body}{topic_block}\n\n"
         "_________________________\n\n"
         f"<blockquote>📅 <i>{date_str}</i></blockquote>"
     )

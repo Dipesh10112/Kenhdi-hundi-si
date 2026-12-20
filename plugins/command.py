@@ -57,9 +57,9 @@ async def start_msg(client, message):
         denied_text = (
             f"🚫 <b>Access Denied!</b>\n\n"
             f"Hello <b>{user_name}</b> (<code>{user_id}</code>),\n"
-            f"You are <b>not authorized</b> to use <b>GUTS MEDIA DOWNLOADER</b>.\n\n"
+            f"You are <b>not authorized</b> to use <b>LEO MEDIA DOWNLOADER</b>.\n\n"
             f"📩 <i>Tap the button below to contact the admin and request access (share your User ID: <code>{user_id}</code>).</i>\n\n"
-            f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
+            f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
         )
         await check_msg.edit_text(
             denied_text,
@@ -92,7 +92,7 @@ async def start_msg(client, message):
 async def help_msg(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text(
-            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
             reply_markup=KM([[_get_contact_button()]]),
         )
         return
@@ -108,7 +108,7 @@ async def help_msg(client, message):
 async def stop_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text(
-            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
             reply_markup=KM([[get_contact_button()]]),
         )
         return
@@ -123,7 +123,7 @@ async def stop_batch_cmd(client, message):
             f"🛑 <b>Stop Signal Bhej Diya Gaya Hai!</b>\n\n"
             f"📌 <b>Stopped Batch:</b> <code>{cid}</code>\n"
             f"🔓 <b>Active Lock Released:</b> Ab aap turant <code>/reupload {cid}</code> chala sakte hain ya app select karke <b>Resume</b> kar sakte hain.\n\n"
-            f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
+            f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
         )
     else:
         stopped = request_stop_batch(None)
@@ -134,7 +134,7 @@ async def stop_batch_cmd(client, message):
             await message.reply_text(
                 f"🛑 <b>All Running Batches Stopped & Unlocked!</b>\n\n"
                 f"📌 <b>Batches:</b> {stopped_list}\n\n"
-                f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
+                f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
             )
         else:
             await message.reply_text("ℹ️ <b>Abhi koi batch running nahi hai.</b>")
@@ -147,7 +147,7 @@ async def stop_batch_cmd(client, message):
 async def reupload_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text(
-            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
             reply_markup=KM([[get_contact_button()]]),
         )
         return
@@ -158,7 +158,7 @@ async def reupload_batch_cmd(client, message):
 async def del_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text(
-            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
             reply_markup=KM([[get_contact_button()]]),
         )
         return
@@ -169,7 +169,7 @@ async def del_batch_cmd(client, message):
 async def auto_upload_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text(
-            "🚫 <b>You are not authorized to use GUTS MEDIA DOWNLOADER.</b>",
+            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
             reply_markup=KM([[get_contact_button()]]),
         )
         return
@@ -215,14 +215,14 @@ async def add_user_cmd(client, message):
         f"✅ <b>User Authorized Successfully!</b>\n\n"
         f"👤 <b>User ID:</b> <code>{target_id}</code>\n"
         f"⏳ <b>Validity:</b> {validity_txt}\n\n"
-        f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
+        f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
     )
 
     try:
         await client.send_message(
             target_id,
             f"🎉 <b>Access Granted!</b>\n\n"
-            f"You are now authorized to use <b>GUTS MEDIA DOWNLOADER</b>.\n"
+            f"You are now authorized to use <b>LEO MEDIA DOWNLOADER</b>.\n"
             f"⏳ <b>Validity:</b> {validity_txt}\n\n"
             f"Send <code>/start</code> to begin!"
         )
@@ -276,7 +276,7 @@ async def list_users_cmd(client, message):
             exp_str = "Lifetime ♾️"
         lines.append(f"{idx}. <code>{uid}</code> — ⏳ <i>{exp_str}</i>")
 
-    lines.append("\n🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>")
+    lines.append("\n🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>")
     await message.reply_text("\n".join(lines))
 
 
@@ -304,5 +304,5 @@ async def get_chat_id(client, message):
 async def restart_handler(client, message):
     if not message.from_user or not _is_admin(message.from_user.id):
         return
-    await message.reply_text("🔄 <b>Restarting GUTS MEDIA DOWNLOADER...</b>")
+    await message.reply_text("🔄 <b>Restarting LEO MEDIA DOWNLOADER...</b>")
     os.execl(sys.executable, sys.executable, *sys.argv)

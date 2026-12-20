@@ -1,7 +1,7 @@
 """
 modules/thumbnails.py - Video Thumbnail, Frame Picker & Watermark Utilities
 Handles Telegram thumbnail sizing (<=320x320 JPEG, <200KB), URL/TG photo download,
-smart non-black video frame seeking, and GUTS MEDIA DOWNLOADER watermarking.
+smart non-black video frame seeking, and LEO MEDIA DOWNLOADER watermarking.
 """
 import asyncio
 import os
@@ -16,7 +16,7 @@ from PIL import Image, ImageStat
 
 from logger import LOGGER
 
-THUMB_WATERMARK = "GUTS MEDIA DOWNLOADER"
+THUMB_WATERMARK = "LEO MEDIA DOWNLOADER"
 
 
 async def _get_video_duration_sec(video_path: str) -> int:

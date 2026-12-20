@@ -2,7 +2,7 @@
 constant/msg.py - All Bot UI Messages, Prompts & Caption Templates
 """
 
-START_MSG = """<b>⚡ Welcome to GUTS MEDIA DOWNLOADER!</b>
+START_MSG = """<b>⚡ Welcome to LEO MEDIA DOWNLOADER!</b>
 
 An automated, high-speed AppX & ClassX course archiver built for clean Telegram Forum Topic organization.
 
@@ -14,10 +14,10 @@ An automated, high-speed AppX & ClassX course archiver built for clean Telegram 
 
 👇 <i>Tap <b>Select AppX / ClassX App</b> below to get started!</i>
 
-🛠 <i>Developer: <b>GUTS MEDIA DOWNLOADER</b></i>"""
+🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""
 
 
-HELP_MSG = """<b>📖 GUTS MEDIA DOWNLOADER — HELP & COMMANDS</b>
+HELP_MSG = """<b>📖 LEO MEDIA DOWNLOADER — HELP & COMMANDS</b>
 
 <b>🚀 How It Works (Smart Automated Flow):</b>
 1. Tap <b>📚 Select AppX / ClassX App</b> and choose your coaching platform (A–Z).
@@ -44,17 +44,17 @@ HELP_MSG = """<b>📖 GUTS MEDIA DOWNLOADER — HELP & COMMANDS</b>
 • <code>/users</code> — List all authorized users
 • <code>/restart</code> — Restart the bot
 
-🛠 <i>Developer: <b>GUTS MEDIA DOWNLOADER</b></i>"""
+🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""
 
 
 LEGAL_DISCLAIMER = """<b>⚖️ LEGAL DISCLAIMER</b>
 
-<b>GUTS MEDIA DOWNLOADER</b> is an automation utility designed strictly for personal educational backup and offline study of courses you have legitimately purchased or enrolled in.
+<b>LEO MEDIA DOWNLOADER</b> is an automation utility designed strictly for personal educational backup and offline study of courses you have legitimately purchased or enrolled in.
 
 • We do not host, pirate, or distribute copyrighted content.
 • Users are solely responsible for complying with the Terms of Service of their respective educational platforms.
 
-🛠 <i>Developer: <b>GUTS MEDIA DOWNLOADER</b></i>"""
+🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""
 
 
 # ==========================================
@@ -98,9 +98,14 @@ INVALID_TIME_FORMAT = """❌ <b>Invalid Time Format!</b>
 
 Please use <code>HH:MM</code> (e.g. <code>21:00</code>) or send <code>no</code>."""
 
-CREDIT_OPTIONS = """<b>🏷 Watermark / Credit Name (Optional)</b>
+CREDIT_OPTIONS = """<b>🏷 Credit Name &amp; Link (Optional)</b>
 
-Send your custom credit/channel name (e.g. <code>@MyChannel</code>), or send <code>no</code> to use default:"""
+Send your custom credit name with an optional link (replaces <b>GUTS UPLOADER</b> in file captions):
+• <code>My Name | https://t.me/MyChannel</code> <i>(Name + Link)</i>
+• <code>My Name | @MyChannel</code> <i>(Name + Username link)</i>
+• <code>My Name</code> or <code>@MyChannel</code> <i>(Name only — ya text par Telegram link laga kar bhejein)</i>
+
+Send <code>no</code> to use default <b>GUTS UPLOADER</b>:"""
 
 THUMBNAIL_OPTIONS = """<b>🖼 Video Thumbnail Settings</b>
 

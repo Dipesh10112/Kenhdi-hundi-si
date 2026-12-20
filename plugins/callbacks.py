@@ -45,7 +45,7 @@ async def _check_cb_auth(query) -> bool:
     try:
         await query.message.edit_text(
             f"🚫 <b>Access Denied!</b>\n\n"
-            f"Your User ID (<code>{query.from_user.id}</code>) is not authorized to use <b>GUTS MEDIA DOWNLOADER</b>.",
+            f"Your User ID (<code>{query.from_user.id}</code>) is not authorized to use <b>LEO MEDIA DOWNLOADER</b>.",
             reply_markup=KM([[_get_contact_button()]]),
         )
     except Exception:
@@ -208,12 +208,12 @@ async def cb_main_menu(client, query):
         running_count = len(ACTIVE_BATCHES)
 
         stats_text = (
-            f"<b>📊 GUTS MEDIA DOWNLOADER — STATS</b>\n\n"
+            f"<b>📊 LEO MEDIA DOWNLOADER — STATS</b>\n\n"
             f"📚 <b>Saved Batches:</b> <code>{total_batches}</code>\n"
             f"⚡ <b>Active Live Streams:</b> <code>{running_count}</code>\n"
             f"📦 <b>Total Files Uploaded:</b> <code>{total_uploaded}</code>\n"
             f"👥 <b>Authorized Users:</b> <code>{total_users}</code>\n\n"
-            f"🛠 <i>Developer: GUTS MEDIA DOWNLOADER</i>"
+            f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
         )
         await query.message.edit_text(stats_text, reply_markup=_back_close_keyboard())
 

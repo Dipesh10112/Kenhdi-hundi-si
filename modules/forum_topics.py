@@ -25,7 +25,65 @@ TOPIC_THUMB_POSTED: set[str] = set()
 TOPIC_HEADER_LOCKS: dict[str, asyncio.Lock] = {}
 TOPIC_HEADER_POSTED: set[str] = set()
 CHAT_IS_FORUM_CACHE: dict[int, bool] = {}
+CHAT_USERNAME_CACHE: dict[int, str] = {}
 CHANNEL_LAST_TOPIC: dict[str, str] = {}
+TOPIC_THUMB_MSG_IDS: dict[str, int] = {}
+
+
+async def _get_chat_username(bot, chat_id) -> str:
+    """Resolve and cache a chat/channel public @username (empty string if private)."""
+    if not chat_id or not bot:
+        return ""
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return ""
+    if cid in CHAT_USERNAME_CACHE:
+        return CHAT_USERNAME_CACHE[cid]
+    uname = ""
+    try:
+        chat_obj = await bot.get_chat(cid)
+        uname = str(getattr(chat_obj, "username", "") or "").lstrip("@").strip()
+    except Exception:
+        uname = ""
+    CHAT_USERNAME_CACHE[cid] = uname
+    return uname
+
+
+def _build_telegram_topic_link(
+    chat_id,
+    first_msg_id: int = 0,
+    forum_id: int = 0,
+    chat_username: str = "",
+) -> str:
+    """Build a direct Telegram link to a topic/section's first message (Forum Supergroup & Channel safe)."""
+    uname = str(chat_username or "").lstrip("@").strip()
+    try:
+        fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+    except (TypeError, ValueError):
+        fid = 0
+    try:
+        mid = int(first_msg_id) if (first_msg_id and int(first_msg_id) > 0) else 0
+    except (TypeError, ValueError):
+        mid = 0
+
+    base = ""
+    if uname:
+        base = f"https://t.me/{uname}"
+    else:
+        chat_str = str(chat_id or "").strip()
+        if chat_str.startswith("-100") and len(chat_str) > 4:
+            base = f"https://t.me/c/{chat_str[4:]}"
+
+    if not base:
+        return ""
+    if fid > 1 and mid > 0:
+        return f"{base}/{fid}/{mid}"
+    if mid > 0:
+        return f"{base}/{mid}"
+    if fid > 1:
+        return f"{base}/{fid}"
+    return ""
 
 
 def _resolve_forum_topic_title(subject_name: str, topic_name: str, chapter_name: str = "") -> str:
@@ -78,6 +136,7 @@ async def _ensure_topic_header_text(
     course_id="",
     scheduled: bool = False,
     scheduled_posted_keys: set[str] | None = None,
+    out_msg_id: list[int] | None = None,
 ) -> None:
     """Post topic header (or Today's Classes Updated banner when scheduled=True) before new topic content."""
     if not chat_id:
@@ -105,8 +164,10 @@ async def _ensure_topic_header_text(
             if target_thread:
                 kwargs["message_thread_id"] = target_thread
             try:
-                await bot.send_message(**kwargs)
+                sent = await bot.send_message(**kwargs)
                 posted_set.add(banner_key)
+                if out_msg_id is not None and getattr(sent, "id", None):
+                    out_msg_id.append(int(sent.id))
             except Exception as he:
                 LOGGER.warning(f"Could not post scheduled update banner for '{clean_topic}': {he}")
         return
@@ -126,12 +187,14 @@ async def _ensure_topic_header_text(
             if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
                 lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
             try:
-                await bot.send_message(
+                sent = await bot.send_message(
                     chat_id=cid,
                     text="\n".join(lines),
                     message_thread_id=int(forum_id),
                 )
                 TOPIC_HEADER_POSTED.add(cache_key)
+                if out_msg_id is not None and getattr(sent, "id", None):
+                    out_msg_id.append(int(sent.id))
             except Exception as he:
                 LOGGER.warning(f"Could not post forum topic header for '{clean_topic}': {he}")
     else:
@@ -148,8 +211,10 @@ async def _ensure_topic_header_text(
             if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
                 lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
             try:
-                await bot.send_message(chat_id=cid, text="\n".join(lines))
+                sent = await bot.send_message(chat_id=cid, text="\n".join(lines))
                 CHANNEL_LAST_TOPIC[channel_key] = norm_topic
+                if out_msg_id is not None and getattr(sent, "id", None):
+                    out_msg_id.append(int(sent.id))
             except Exception as he:
                 LOGGER.warning(f"Could not post channel topic header for '{clean_topic}': {he}")
 
@@ -200,7 +265,15 @@ async def _get_or_create_forum_topic(bot, chat_id, topic_title: str) -> int | No
     return None
 
 
-async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, course_id) -> bool:
+async def _ensure_topic_thumbnail(
+    bot,
+    chat_id,
+    forum_id,
+    thumb,
+    course_name,
+    course_id,
+    out_msg_id: list[int] | None = None,
+) -> bool:
     """Post and pin the topic/batch thumbnail once in every chapter topic."""
     clean_thumb = str(thumb or "").strip()
     if clean_thumb.lower() in {"", "no", "none", "null", "off", "__off__", "without"}:
@@ -261,6 +334,11 @@ async def _ensure_topic_thumbnail(bot, chat_id, forum_id, thumb, course_name, co
                             pass
                 if not photo_message:
                     raise
+
+            if getattr(photo_message, "id", None):
+                TOPIC_THUMB_MSG_IDS[cache_key] = int(photo_message.id)
+                if out_msg_id is not None:
+                    out_msg_id.append(int(photo_message.id))
 
             try:
                 await photo_message.pin(disable_notification=True)

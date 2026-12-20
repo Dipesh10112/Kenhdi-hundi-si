@@ -1064,14 +1064,14 @@ def build_quiz_html_content(
         <div class="inst-card liquid-glass">
             <div class="inst-header">
                 <div class="flex items-center gap-3">
-                    <div class="brand-orb">G</div>
+                    <div class="brand-orb">L</div>
                     <div>
                         <div class="inst-title">__SAFE_TITLE__</div>
                         <div class="inst-sub">Competitive Exam CBT &amp; Interactive Practice Portal</div>
                     </div>
                 </div>
                 <div class="flex items-center gap-2">
-                    <span class="engine-badge">✦ GUTS QUIZ ENGINE</span>
+                    <span class="engine-badge">✦ LEO MEDIA DOWNLOADER</span>
                     <button class="icon-btn" onclick="cycleTheme()" id="inst-theme-btn">☀️ Light Glass</button>
                 </div>
             </div>
@@ -1171,7 +1171,7 @@ def build_quiz_html_content(
             <div class="q-pane liquid-glass">
                 <div class="section-bar">
                     <div id="section-tabs"></div>
-                    <span class="engine-badge hide-sm">✦ GUTS QUIZ ENGINE</span>
+                    <span class="engine-badge hide-sm">✦ LEO MEDIA DOWNLOADER</span>
                 </div>
 
                 <div id="quiz-header" class="hidden">
@@ -1924,7 +1924,7 @@ def build_quiz_html_content(
 
         function shareOnTelegram() {
             const testTitle = document.getElementById('test-title').innerText || 'Quiz';
-            const msg = `🏆 *${testTitle}*\n👤 Student: ${s.name}\n🎯 Score: ${document.getElementById('a-score').innerText} | Accuracy: ${document.getElementById('a-acc').innerText}\n✅ Correct: ${document.getElementById('a-corr').innerText} | ❌ Wrong: ${document.getElementById('a-wrong').innerText}\n\nPowered by *GUTS QUIZ ENGINE* ✦`;
+            const msg = `🏆 *${testTitle}*\n👤 Student: ${s.name}\n🎯 Score: ${document.getElementById('a-score').innerText} | Accuracy: ${document.getElementById('a-acc').innerText}\n✅ Correct: ${document.getElementById('a-corr').innerText} | ❌ Wrong: ${document.getElementById('a-wrong').innerText}\n\nPowered by *LEO MEDIA DOWNLOADER* ✦`;
             window.open(`https://t.me/share/url?url=https://t.me/durov&text=${encodeURIComponent(msg)}`, '_blank');
         }
 
