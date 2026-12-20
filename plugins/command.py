@@ -11,7 +11,7 @@ from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
 from constant import msg
-from constant.buttom import get_contact_button
+from constant.buttom import get_contact_button, get_start_menu_keyboard
 from listener import cancel_waiters, has_active_waiters
 from master.database import db_instance
 from modules.saved_batches import (
@@ -23,6 +23,8 @@ from modules.shortener import (
     build_verification_prompt,
     format_hours_label,
     format_ist_datetime,
+    parse_shortener_site_input,
+    render_shortener_admin_panel,
 )
 from modules.tasks import stop_and_cleanup_batch
 
@@ -40,22 +42,6 @@ def _is_admin(user_id: int) -> bool:
 
 def _get_contact_button() -> KB:
     return get_contact_button()
-
-
-def _start_menu_keyboard() -> KM:
-    return KM(
-        [
-            [KB("📚 Select AppX / ClassX App", callback_data="appxlist")],
-            [
-                KB("📋 My Batches", callback_data="show_batch_list"),
-                KB("❓ Help & Commands", callback_data="help"),
-            ],
-            [
-                KB("📊 Bot Stats", callback_data="stats"),
-                KB("⚖️ Legal Disclaimer", callback_data="legal"),
-            ],
-        ]
-    )
 
 
 async def _require_verified_or_prompt(client, message, edit_msg=None, extra_notice: str = "") -> bool:
@@ -116,7 +102,7 @@ async def start_msg(client, message):
                 f"⏳ <b>Access Granted For:</b> <code>{hrs_lbl}</code>\n"
                 f"🕒 <b>Valid Till:</b> <code>{exp_lbl}</code>\n\n"
                 f"{msg.START_MSG}",
-                reply_markup=_start_menu_keyboard(),
+                reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
                 disable_web_page_preview=True,
             )
             return
@@ -131,7 +117,7 @@ async def start_msg(client, message):
         if await db_instance.is_user_authorized(user_id):
             await check_msg.edit_text(
                 msg.START_MSG,
-                reply_markup=_start_menu_keyboard(),
+                reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
                 disable_web_page_preview=True,
             )
             return
@@ -145,7 +131,7 @@ async def start_msg(client, message):
 
     await check_msg.edit_text(
         msg.START_MSG,
-        reply_markup=_start_menu_keyboard(),
+        reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
         disable_web_page_preview=True,
     )
 
@@ -357,43 +343,50 @@ async def shortener_config_cmd(client, message):
     if not message.from_user or not _is_admin(message.from_user.id):
         return
 
-    parts = (message.text or "").split()
+    raw = (message.text or "").strip()
+    parts = raw.split(maxsplit=2)
+    notice = ""
+
     if len(parts) >= 2:
         sub = parts[1].strip().lower()
         if sub in ("on", "enable", "true", "1"):
             cfg = await db_instance.update_shortener_config(enabled=True)
-            await message.reply_text(
-                f"✅ <b>URL Shortener Verification Enabled!</b>\n⏳ Validity: <code>{format_hours_label(cfg['expire_hours'])}</code>"
-            )
-            return
-        if sub in ("off", "disable", "false", "0"):
-            await db_instance.update_shortener_config(enabled=False)
-            await message.reply_text("🚫 <b>URL Shortener Verification Disabled!</b>\n<i>Ab sirf Admin aur /adduser users access kar payenge.</i>")
-            return
-        if sub in ("hours", "hour", "time") and len(parts) >= 3:
+            notice = f"✅ <b>Shortener Enabled ({format_hours_label(cfg['expire_hours'])})</b>"
+        elif sub in ("off", "disable", "false", "0"):
+            cfg = await db_instance.update_shortener_config(enabled=False)
+            notice = "🚫 <b>Shortener Disabled!</b>"
+        elif sub in ("hours", "hour", "time") and len(parts) >= 3:
             try:
                 hrs = float(parts[2].strip())
+                if hrs <= 0:
+                    raise ValueError()
                 cfg = await db_instance.update_shortener_config(expire_hours=hrs)
-                await message.reply_text(
-                    f"⏱️ <b>Verification Validity Updated:</b> <code>{format_hours_label(cfg['expire_hours'])}</code>"
-                )
+                notice = f"⏱️ <b>Validity updated to {format_hours_label(cfg['expire_hours'])}!</b>"
             except ValueError:
                 await message.reply_text("❌ <b>Invalid hours.</b> Example: <code>/shortener hours 4</code>")
-            return
+                return
+        elif sub in ("set", "site", "url") and len(parts) >= 3:
+            new_url, new_key = parse_shortener_site_input(parts[2])
+            if not new_url:
+                await message.reply_text("❌ <b>Invalid URL/API format.</b>")
+                return
+            cfg = await db_instance.update_shortener_config(api_url=new_url, api_key=new_key or None)
+            notice = f"✅ <b>Shortener updated to <code>{html.escape(new_url)}</code>!</b>"
+        elif "." in parts[1]:
+            rest = raw.split(maxsplit=1)[1]
+            new_url, new_key = parse_shortener_site_input(rest)
+            if new_url:
+                cfg = await db_instance.update_shortener_config(api_url=new_url, api_key=new_key or None)
+                notice = f"✅ <b>Shortener updated to <code>{html.escape(new_url)}</code>!</b>"
+            else:
+                cfg = await db_instance.get_shortener_config()
+        else:
+            cfg = await db_instance.get_shortener_config()
+    else:
+        cfg = await db_instance.get_shortener_config()
 
-    cfg = await db_instance.get_shortener_config()
-    key = str(cfg.get("api_key") or "")
-    masked = f"{key[:6]}...{key[-4:]}" if len(key) > 10 else "N/A"
-    await message.reply_text(
-        f"🔐 <b>URL Shortener Verification Settings</b>\n\n"
-        f"📡 <b>Status:</b> {'🟢 ON' if cfg['enabled'] else '🔴 OFF'}\n"
-        f"🌐 <b>API URL:</b> <code>{html.escape(cfg['api_url'])}</code>\n"
-        f"🔑 <b>API Key:</b> <code>{html.escape(masked)}</code>\n"
-        f"⏳ <b>Access Validity:</b> <code>{format_hours_label(cfg['expire_hours'])}</code>\n\n"
-        f"<b>Usage:</b>\n"
-        f"• <code>/shortener on</code> / <code>/shortener off</code>\n"
-        f"• <code>/shortener hours 4</code>"
-    )
+    text, kb = render_shortener_admin_panel(cfg, notice=notice)
+    await message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
 
 
 # ==========================================

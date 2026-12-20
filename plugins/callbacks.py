@@ -14,7 +14,7 @@ from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
 from constant import msg
-from constant.buttom import get_contact_button
+from constant.buttom import get_contact_button, get_start_menu_keyboard
 from master.database import db_instance
 from modules.appx_master import add_batch
 from modules.saved_batches import (
@@ -26,7 +26,7 @@ from modules.saved_batches import (
     handle_set_schedule,
     handle_set_subjects,
 )
-from modules.shortener import build_verification_prompt
+from modules.shortener import build_verification_prompt, handle_shortener_callback
 from modules.tasks import ACTIVE_BATCHES
 
 _CACHED_APPS: list[dict] = []
@@ -207,23 +207,19 @@ async def cb_main_menu(client, query):
     if not await _check_cb_auth(query, client):
         return
 
+    if data == "stats" and not db_instance.is_admin(query.from_user.id):
+        await query.answer("🚫 Bot Stats sirf Admin ke liye hai!", show_alert=True)
+        return
+
     await query.answer()
 
     if data == "home":
-        buttons = KM(
-            [
-                [KB("📚 Select AppX / ClassX App", callback_data="appxlist")],
-                [
-                    KB("📋 My Batches", callback_data="show_batch_list"),
-                    KB("❓ Help & Commands", callback_data="help"),
-                ],
-                [
-                    KB("📊 Bot Stats", callback_data="stats"),
-                    KB("⚖️ Legal Disclaimer", callback_data="legal"),
-                ],
-            ]
+        is_adm = db_instance.is_admin(query.from_user.id)
+        await query.message.edit_text(
+            msg.START_MSG,
+            reply_markup=get_start_menu_keyboard(is_admin=is_adm),
+            disable_web_page_preview=True,
         )
-        await query.message.edit_text(msg.START_MSG, reply_markup=buttons, disable_web_page_preview=True)
 
     elif data == "help":
         await query.message.edit_text(msg.HELP_MSG, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)
@@ -373,3 +369,8 @@ async def cb_set_subjects(client, query):
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)
 async def cb_caption_style(client, query):
     await query.answer("✅ Fixed default caption format is active.", show_alert=False)
+
+
+@Client.on_callback_query(filters.regex(r"^shortener_cb:"), group=-1)
+async def cb_shortener_admin(client, query):
+    await handle_shortener_callback(client, query)

@@ -67,6 +67,26 @@ def home():
     return keyboard
 
 
+def get_start_menu_keyboard(is_admin: bool = False) -> KM:
+    """Role-aware main menu keyboard (Bot Stats & Shortener Settings visible to Admin only)."""
+    rows = [
+        [KB("📚 Select AppX / ClassX App", callback_data="appxlist")],
+        [
+            KB("📋 My Batches", callback_data="show_batch_list"),
+            KB("❓ Help & Commands", callback_data="help"),
+        ],
+    ]
+    if is_admin:
+        rows.append(
+            [
+                KB("📊 Bot Stats", callback_data="stats"),
+                KB("🔐 URL Shortener", callback_data="shortener_cb:panel"),
+            ]
+        )
+    rows.append([KB("⚖️ Legal Disclaimer", callback_data="legal")])
+    return KM(rows)
+
+
 def yt_keyboard(watchurl, downloadurl):
     """YouTube video action keyboard."""
     keyboard = KM([
