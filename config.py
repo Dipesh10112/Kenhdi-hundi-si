@@ -9,6 +9,13 @@ def _int(name, default=0):
         return default
 
 
+def _float(name, default=0.0):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 class Config(object):
     # --- Secrets: Set in  Render ke Environment tab ---
     BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -24,6 +31,12 @@ class Config(object):
     LOG_CHANNEL = LOG_GROUP_ID
     USERLINK = os.environ.get("USERLINK", "https://t.me/dddddiuhdd")
     TUTORIAL_VIDEO = os.environ.get("TUTORIAL_VIDEO", "https://t.me/testing_extractor6554bot")
+
+    # --- URL Shortener Verification (4-Hour Access Pass) ---
+    SHORTENER_ENABLED = os.environ.get("SHORTENER_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+    SHORTENER_URL = os.environ.get("SHORTENER_URL", "https://vplink.in/api").strip()
+    SHORTENER_API = os.environ.get("SHORTENER_API", "534f3188e7f69e101b774c41f7021d24d56d39d9").strip()
+    VERIFY_EXPIRE_HOURS = _float("VERIFY_EXPIRE_HOURS", 4.0)
 
 
 # Clear error for missing values, so that the cause of a crash is visible in the logs

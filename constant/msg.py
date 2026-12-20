@@ -43,6 +43,7 @@ HELP_MSG = """<b>📖 LEO MEDIA DOWNLOADER — HELP & COMMANDS</b>
 • <code>/adduser &lt;user_id&gt; [days]</code> — Authorize a user (0 or blank = Lifetime)
 • <code>/deluser &lt;user_id&gt;</code> — Revoke user access
 • <code>/users</code> — List all authorized users
+• <code>/shortener</code> — View/toggle URL shortener verification &amp; hours
 • <code>/restart</code> — Restart the bot
 
 🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""

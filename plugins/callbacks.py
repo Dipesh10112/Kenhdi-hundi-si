@@ -26,6 +26,7 @@ from modules.saved_batches import (
     handle_set_schedule,
     handle_set_subjects,
 )
+from modules.shortener import build_verification_prompt
 from modules.tasks import ACTIVE_BATCHES
 
 _CACHED_APPS: list[dict] = []
@@ -35,17 +36,47 @@ def _get_contact_button() -> KB:
     return get_contact_button()
 
 
-async def _check_cb_auth(query) -> bool:
+async def _check_cb_auth(query, client=None) -> bool:
     if not query.from_user:
         return False
-    if await db_instance.is_user_authorized(query.from_user.id):
+    uid = query.from_user.id
+    if await db_instance.is_user_authorized(uid):
         return True
+
+    cfg = await db_instance.get_shortener_config()
+    if cfg.get("enabled"):
+        await query.answer("🔐 Verification required / expired! Please verify again.", show_alert=True)
+        uname = query.from_user.first_name or "User"
+        bot_cli = client or getattr(query, "_client", None)
+        prompt_text, prompt_kb = await build_verification_prompt(
+            bot_cli,
+            uid,
+            user_name=uname,
+            extra_notice="⌛ <b>Aapka access expire ho gaya hai ya verified nahi hai!</b>",
+        )
+        try:
+            await query.message.edit_text(
+                prompt_text,
+                reply_markup=prompt_kb,
+                disable_web_page_preview=True,
+            )
+            return False
+        except Exception:
+            try:
+                await query.message.reply_text(
+                    prompt_text,
+                    reply_markup=prompt_kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+        return False
 
     await query.answer("🚫 Access Denied! Contact Admin for authorization.", show_alert=True)
     try:
         await query.message.edit_text(
             f"🚫 <b>Access Denied!</b>\n\n"
-            f"Your User ID (<code>{query.from_user.id}</code>) is not authorized to use <b>LEO MEDIA DOWNLOADER</b>.",
+            f"Your User ID (<code>{uid}</code>) is not authorized to use <b>LEO MEDIA DOWNLOADER</b>.",
             reply_markup=KM([[_get_contact_button()]]),
         )
     except Exception:
@@ -173,7 +204,7 @@ async def cb_main_menu(client, query):
             pass
         return
 
-    if not await _check_cb_auth(query):
+    if not await _check_cb_auth(query, client):
         return
 
     await query.answer()
@@ -223,7 +254,7 @@ async def cb_main_menu(client, query):
 # ==========================================
 @Client.on_callback_query(filters.regex(r"^(appxlist|cb_appxlist|alpha_action|page_action|appx_action)"), group=-1)
 async def cb_appx_router(client, query):
-    if not await _check_cb_auth(query):
+    if not await _check_cb_auth(query, client):
         return
 
     data = query.data
@@ -313,28 +344,28 @@ async def cb_appx_router(client, query):
 # ==========================================
 @Client.on_callback_query(filters.regex(r"^(show_batch_list|manage_batch:|batch_action:|confirm_del:)"), group=-1)
 async def cb_batch_manager(client, query):
-    if not await _check_cb_auth(query):
+    if not await _check_cb_auth(query, client):
         return
     await handle_batch_manager(client, query)
 
 
 @Client.on_callback_query(filters.regex(r"^set_res:"), group=-1)
 async def cb_set_resolution(client, query):
-    if not await _check_cb_auth(query):
+    if not await _check_cb_auth(query, client):
         return
     await handle_set_resolution(query)
 
 
 @Client.on_callback_query(filters.regex(r"^set_sched:"), group=-1)
 async def cb_set_schedule(client, query):
-    if not await _check_cb_auth(query):
+    if not await _check_cb_auth(query, client):
         return
     await handle_set_schedule(client, query)
 
 
 @Client.on_callback_query(filters.regex(r"^(set_subj:|noop_subj$)"), group=-1)
 async def cb_set_subjects(client, query):
-    if not await _check_cb_auth(query):
+    if not await _check_cb_auth(query, client):
         return
     await handle_set_subjects(query)
 

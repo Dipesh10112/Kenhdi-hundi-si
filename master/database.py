@@ -5,6 +5,7 @@ Scheduled Batches, Imported AppX Apps, Deduplicated Forum Topics & Uploaded File
 """
 
 import re
+import secrets
 from datetime import datetime, timezone, timedelta
 from motor.motor_asyncio import AsyncIOMotorClient
 from config import Config
@@ -21,6 +22,8 @@ class Database:
         self.uploaded_files = self.db.uploaded_files
         self.msg_logs = self.db.msg_logs
         self.authorized_users = self.db.authorized_users
+        self.verify_tokens = self.db.verify_tokens
+        self.settings = self.db.settings
         self.app_logins = self.db.app_logins
 
     # ==========================================
@@ -87,6 +90,137 @@ class Database:
 
     async def get_all_authorized_users(self) -> list[dict]:
         return await self.authorized_users.find({}).to_list(length=500)
+
+    # ==========================================
+    # 1B. URL SHORTENER VERIFICATION & EXPIRY
+    # ==========================================
+    async def get_shortener_config(self) -> dict:
+        """Return effective shortener settings (DB override merged over Config)."""
+        default_url = str(getattr(Config, "SHORTENER_URL", "") or "").strip()
+        default_api = str(getattr(Config, "SHORTENER_API", "") or "").strip()
+        try:
+            default_hours = float(getattr(Config, "VERIFY_EXPIRE_HOURS", 4.0) or 4.0)
+        except (TypeError, ValueError):
+            default_hours = 4.0
+        default_enabled = bool(getattr(Config, "SHORTENER_ENABLED", True)) and bool(default_url and default_api)
+
+        doc = None
+        try:
+            doc = await self.settings.find_one({"_id": "shortener"})
+        except Exception:
+            doc = None
+
+        enabled = bool(doc["enabled"]) if (doc and "enabled" in doc) else default_enabled
+        api_url = str(doc.get("api_url") or default_url).strip() if doc else default_url
+        api_key = str(doc.get("api_key") or default_api).strip() if doc else default_api
+        try:
+            hours = float(doc.get("expire_hours") if (doc and doc.get("expire_hours") is not None) else default_hours)
+        except (TypeError, ValueError):
+            hours = default_hours
+        if hours <= 0:
+            hours = 4.0
+
+        return {
+            "enabled": bool(enabled and api_url and api_key),
+            "api_url": api_url,
+            "api_key": api_key,
+            "expire_hours": hours,
+        }
+
+    async def update_shortener_config(self, **fields) -> dict:
+        """Persist shortener settings override (enabled, expire_hours, api_url, api_key)."""
+        updates = {}
+        if "enabled" in fields and fields["enabled"] is not None:
+            updates["enabled"] = bool(fields["enabled"])
+        if "expire_hours" in fields and fields["expire_hours"] is not None:
+            updates["expire_hours"] = max(0.05, float(fields["expire_hours"]))
+        if "api_url" in fields and fields["api_url"]:
+            updates["api_url"] = str(fields["api_url"]).strip()
+        if "api_key" in fields and fields["api_key"]:
+            updates["api_key"] = str(fields["api_key"]).strip()
+        if updates:
+            updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+            await self.settings.update_one({"_id": "shortener"}, {"$set": updates}, upsert=True)
+        return await self.get_shortener_config()
+
+    async def create_verify_token(self, user_id: int) -> str:
+        """Create a single-use shortener verification token bound to user_id."""
+        uid = int(user_id)
+        now = datetime.now(timezone.utc)
+        token = secrets.token_urlsafe(12).replace("-", "x").replace("_", "y")[:16]
+        await self.verify_tokens.delete_many({"user_id": uid, "used": {"$ne": True}})
+        await self.verify_tokens.insert_one(
+            {
+                "token": token,
+                "user_id": uid,
+                "created_at": now.isoformat(),
+                "used": False,
+            }
+        )
+        return token
+
+    async def consume_verify_token(self, user_id: int, token: str, hours: float | None = None) -> dict:
+        """Validate & consume a one-time verify token and grant N hours access."""
+        uid = int(user_id)
+        clean_tok = str(token or "").strip()
+        if not clean_tok:
+            return {"ok": False, "reason": "invalid"}
+
+        doc = await self.verify_tokens.find_one({"token": clean_tok})
+        if not doc:
+            return {"ok": False, "reason": "invalid"}
+        if int(doc.get("user_id") or 0) != uid:
+            return {"ok": False, "reason": "wrong_user"}
+        if doc.get("used"):
+            return {"ok": False, "reason": "already_used"}
+
+        now = datetime.now(timezone.utc)
+        try:
+            created_dt = datetime.fromisoformat(str(doc.get("created_at") or ""))
+            if (now - created_dt) > timedelta(minutes=60):
+                return {"ok": False, "reason": "expired_link"}
+        except Exception:
+            pass
+
+        if hours is None:
+            cfg = await self.get_shortener_config()
+            hours = cfg["expire_hours"]
+        hours = max(0.05, float(hours))
+
+        await self.verify_tokens.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"used": True, "used_at": now.isoformat()}},
+        )
+
+        new_exp = now + timedelta(hours=hours)
+        existing = await self.authorized_users.find_one({"user_id": uid})
+        if existing:
+            ex_exp_raw = existing.get("expires_at")
+            if ex_exp_raw is None:
+                return {"ok": True, "expires_at": None, "hours": hours}
+            try:
+                ex_dt = datetime.fromisoformat(str(ex_exp_raw))
+                if ex_dt > new_exp:
+                    return {"ok": True, "expires_at": ex_dt, "hours": hours}
+            except Exception:
+                pass
+
+        await self.authorized_users.update_one(
+            {"user_id": uid},
+            {
+                "$set": {
+                    "user_id": uid,
+                    "added_by": 0,
+                    "added_at": now.isoformat(),
+                    "expires_at": new_exp.isoformat(),
+                    "days": 0,
+                    "verified_via": "shortener",
+                    "verify_hours": hours,
+                }
+            },
+            upsert=True,
+        )
+        return {"ok": True, "expires_at": new_exp, "hours": hours}
 
     # ==========================================
     # 2. SAVED APPX / CLASSX LOGIN SESSIONS

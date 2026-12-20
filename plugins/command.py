@@ -6,7 +6,7 @@ import asyncio
 import html
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
@@ -18,6 +18,11 @@ from modules.saved_batches import (
     handle_autoupload_command,
     handle_delbatch_command,
     handle_reupload_command,
+)
+from modules.shortener import (
+    build_verification_prompt,
+    format_hours_label,
+    format_ist_datetime,
 )
 from modules.tasks import stop_and_cleanup_batch
 
@@ -37,39 +42,8 @@ def _get_contact_button() -> KB:
     return get_contact_button()
 
 
-# ==========================================
-# 1. START & HELP COMMANDS
-# ==========================================
-@Client.on_message(filters.command("start"), group=-1)
-async def start_msg(client, message):
-    if not message.from_user:
-        return
-
-    user_id = message.from_user.id
-    user_name = html.escape(message.from_user.first_name or "User")
-
-    check_msg = await message.reply_text(
-        "🔍 <b>Checking Access...</b>\n<i>Please wait while we verify your authorization.</i>"
-    )
-    await asyncio.sleep(0.8)
-
-    is_allowed = await db_instance.is_user_authorized(user_id)
-    if not is_allowed:
-        denied_text = (
-            f"🚫 <b>Access Denied!</b>\n\n"
-            f"Hello <b>{user_name}</b> (<code>{user_id}</code>),\n"
-            f"You are <b>not authorized</b> to use <b>LEO MEDIA DOWNLOADER</b>.\n\n"
-            f"📩 <i>Tap the button below to contact the admin and request access (share your User ID: <code>{user_id}</code>).</i>\n\n"
-            f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
-        )
-        await check_msg.edit_text(
-            denied_text,
-            reply_markup=KM([[_get_contact_button()]]),
-            disable_web_page_preview=True,
-        )
-        return
-
-    buttons = KM(
+def _start_menu_keyboard() -> KM:
+    return KM(
         [
             [KB("📚 Select AppX / ClassX App", callback_data="appxlist")],
             [
@@ -82,20 +56,103 @@ async def start_msg(client, message):
             ],
         ]
     )
+
+
+async def _require_verified_or_prompt(client, message, edit_msg=None, extra_notice: str = "") -> bool:
+    """Return True if user is authorized; else send/edit URL-shortener verification prompt."""
+    if not message.from_user:
+        return False
+    uid = message.from_user.id
+    if await db_instance.is_user_authorized(uid):
+        return True
+
+    uname = message.from_user.first_name or "User"
+    prompt_text, prompt_kb = await build_verification_prompt(
+        client, uid, user_name=uname, extra_notice=extra_notice
+    )
+    if edit_msg:
+        await edit_msg.edit_text(
+            prompt_text,
+            reply_markup=prompt_kb,
+            disable_web_page_preview=True,
+        )
+    else:
+        await message.reply_text(
+            prompt_text,
+            reply_markup=prompt_kb,
+            disable_web_page_preview=True,
+        )
+    return False
+
+
+# ==========================================
+# 1. START & HELP COMMANDS
+# ==========================================
+@Client.on_message(filters.command("start"), group=-1)
+async def start_msg(client, message):
+    if not message.from_user:
+        return
+
+    user_id = message.from_user.id
+    user_name = html.escape(message.from_user.first_name or "User")
+    payload = ""
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2:
+        payload = parts[1].strip()
+
+    check_msg = await message.reply_text(
+        "🔍 <b>Checking Access...</b>\n<i>Please wait while we verify your authorization.</i>"
+    )
+
+    if payload.startswith("verify_"):
+        v_token = payload[len("verify_"):].strip()
+        v_res = await db_instance.consume_verify_token(user_id, v_token)
+        if v_res.get("ok"):
+            hrs_lbl = format_hours_label(v_res.get("hours", 4.0))
+            exp_lbl = format_ist_datetime(v_res.get("expires_at"))
+            await check_msg.edit_text(
+                f"✅ <b>Verification Successful!</b>\n\n"
+                f"👤 <b>User:</b> {user_name} (<code>{user_id}</code>)\n"
+                f"⏳ <b>Access Granted For:</b> <code>{hrs_lbl}</code>\n"
+                f"🕒 <b>Valid Till:</b> <code>{exp_lbl}</code>\n\n"
+                f"{msg.START_MSG}",
+                reply_markup=_start_menu_keyboard(),
+                disable_web_page_preview=True,
+            )
+            return
+
+        reason_map = {
+            "already_used": "⚠️ <b>Yeh verification link pehle hi use ho chuka hai!</b> Naya link open karein:",
+            "wrong_user": "🚫 <b>Yeh verification link kisi aur user ke liye generate hua tha!</b> Apna link open karein:",
+            "expired_link": "⌛ <b>Verification link expire ho gaya tha!</b> Naya link open karein:",
+            "invalid": "❌ <b>Invalid verification token!</b> Niche diye link se verify karein:",
+        }
+        notice = reason_map.get(v_res.get("reason"), reason_map["invalid"])
+        if await db_instance.is_user_authorized(user_id):
+            await check_msg.edit_text(
+                msg.START_MSG,
+                reply_markup=_start_menu_keyboard(),
+                disable_web_page_preview=True,
+            )
+            return
+        await _require_verified_or_prompt(client, message, edit_msg=check_msg, extra_notice=notice)
+        return
+
+    await asyncio.sleep(0.3)
+
+    if not await _require_verified_or_prompt(client, message, edit_msg=check_msg):
+        return
+
     await check_msg.edit_text(
         msg.START_MSG,
-        reply_markup=buttons,
+        reply_markup=_start_menu_keyboard(),
         disable_web_page_preview=True,
     )
 
 
 @Client.on_message(filters.command("help"), group=-1)
 async def help_msg(client, message):
-    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text(
-            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
-            reply_markup=KM([[_get_contact_button()]]),
-        )
+    if not await _require_verified_or_prompt(client, message):
         return
 
     buttons = KM([[KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]])
@@ -107,11 +164,7 @@ async def help_msg(client, message):
 # ==========================================
 @Client.on_message(filters.command("cancel"), group=-1)
 async def cancel_prompt_cmd(client, message):
-    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text(
-            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
-            reply_markup=KM([[get_contact_button()]]),
-        )
+    if not await _require_verified_or_prompt(client, message):
         return
 
     if has_active_waiters(message.chat.id):
@@ -129,11 +182,7 @@ async def cancel_prompt_cmd(client, message):
 
 @Client.on_message(filters.command("stop"), group=-1)
 async def stop_batch_cmd(client, message):
-    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text(
-            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
-            reply_markup=KM([[get_contact_button()]]),
-        )
+    if not await _require_verified_or_prompt(client, message):
         return
 
     parts = (message.text or "").split()
@@ -168,33 +217,21 @@ async def stop_batch_cmd(client, message):
 # ==========================================
 @Client.on_message(filters.command(["reupload", "resend", "recover"]), group=-1)
 async def reupload_batch_cmd(client, message):
-    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text(
-            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
-            reply_markup=KM([[get_contact_button()]]),
-        )
+    if not await _require_verified_or_prompt(client, message):
         return
     await handle_reupload_command(client, message)
 
 
 @Client.on_message(filters.command(["delbatch", "deletebatch"]) & filters.private, group=-1)
 async def del_batch_cmd(client, message):
-    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text(
-            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
-            reply_markup=KM([[get_contact_button()]]),
-        )
+    if not await _require_verified_or_prompt(client, message):
         return
     await handle_delbatch_command(client, message)
 
 
 @Client.on_message(filters.command(["autoupload", "schedule", "setschedule"]), group=-1)
 async def auto_upload_cmd(client, message):
-    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
-        await message.reply_text(
-            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
-            reply_markup=KM([[get_contact_button()]]),
-        )
+    if not await _require_verified_or_prompt(client, message):
         return
     await handle_autoupload_command(client, message)
 
@@ -287,20 +324,76 @@ async def list_users_cmd(client, message):
         return
 
     lines = ["<b>👥 Authorized Users List:</b>\n"]
+    now_utc = datetime.now(timezone.utc)
     for idx, u in enumerate(users, 1):
         uid = u.get("user_id")
         exp = u.get("expires_at")
+        tag = " (Shortener)" if u.get("verified_via") == "shortener" else ""
         if exp:
             try:
-                exp_str = datetime.fromisoformat(exp).strftime("%d-%m-%Y")
+                exp_dt = datetime.fromisoformat(exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                rem_sec = int((exp_dt - now_utc).total_seconds())
+                if rem_sec <= 0:
+                    exp_str = f"Expired{tag}"
+                elif rem_sec < 86400:
+                    hrs, rem_m = divmod(rem_sec // 60, 60)
+                    exp_str = f"{hrs}h {rem_m}m left{tag}"
+                else:
+                    exp_str = f"{exp_dt.strftime('%d-%m-%Y')}{tag}"
             except Exception:
-                exp_str = exp[:10]
+                exp_str = f"{exp[:10]}{tag}"
         else:
             exp_str = "Lifetime ♾️"
         lines.append(f"{idx}. <code>{uid}</code> — ⏳ <i>{exp_str}</i>")
 
     lines.append("\n🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>")
     await message.reply_text("\n".join(lines))
+
+
+@Client.on_message(filters.command(["shortener", "verifyconfig"]), group=-1)
+async def shortener_config_cmd(client, message):
+    if not message.from_user or not _is_admin(message.from_user.id):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) >= 2:
+        sub = parts[1].strip().lower()
+        if sub in ("on", "enable", "true", "1"):
+            cfg = await db_instance.update_shortener_config(enabled=True)
+            await message.reply_text(
+                f"✅ <b>URL Shortener Verification Enabled!</b>\n⏳ Validity: <code>{format_hours_label(cfg['expire_hours'])}</code>"
+            )
+            return
+        if sub in ("off", "disable", "false", "0"):
+            await db_instance.update_shortener_config(enabled=False)
+            await message.reply_text("🚫 <b>URL Shortener Verification Disabled!</b>\n<i>Ab sirf Admin aur /adduser users access kar payenge.</i>")
+            return
+        if sub in ("hours", "hour", "time") and len(parts) >= 3:
+            try:
+                hrs = float(parts[2].strip())
+                cfg = await db_instance.update_shortener_config(expire_hours=hrs)
+                await message.reply_text(
+                    f"⏱️ <b>Verification Validity Updated:</b> <code>{format_hours_label(cfg['expire_hours'])}</code>"
+                )
+            except ValueError:
+                await message.reply_text("❌ <b>Invalid hours.</b> Example: <code>/shortener hours 4</code>")
+            return
+
+    cfg = await db_instance.get_shortener_config()
+    key = str(cfg.get("api_key") or "")
+    masked = f"{key[:6]}...{key[-4:]}" if len(key) > 10 else "N/A"
+    await message.reply_text(
+        f"🔐 <b>URL Shortener Verification Settings</b>\n\n"
+        f"📡 <b>Status:</b> {'🟢 ON' if cfg['enabled'] else '🔴 OFF'}\n"
+        f"🌐 <b>API URL:</b> <code>{html.escape(cfg['api_url'])}</code>\n"
+        f"🔑 <b>API Key:</b> <code>{html.escape(masked)}</code>\n"
+        f"⏳ <b>Access Validity:</b> <code>{format_hours_label(cfg['expire_hours'])}</code>\n\n"
+        f"<b>Usage:</b>\n"
+        f"• <code>/shortener on</code> / <code>/shortener off</code>\n"
+        f"• <code>/shortener hours 4</code>"
+    )
 
 
 # ==========================================
