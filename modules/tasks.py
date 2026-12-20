@@ -139,14 +139,26 @@ async def _build_topic_links_for_batch(bot, course_id, chat_id) -> list[dict]:
     return links
 
 
+def _cancel_runner_task(entry: dict | None):
+    if not isinstance(entry, dict):
+        return
+    runner = entry.get("runner_task")
+    if runner and not runner.done():
+        try:
+            runner.cancel()
+        except Exception:
+            pass
+
+
 def request_stop_batch(course_id=None) -> list[str]:
-    """Stop a specific batch ID, or ALL running batches, and immediately release ACTIVE_BATCHES lock."""
+    """Stop a specific batch ID, or ALL running batches, cancel runner tasks, and release ACTIVE_BATCHES lock."""
     global GLOBAL_STOP
     stopped = []
     if course_id:
         key = str(course_id).strip()
         STOP_FLAGS[key] = True
-        ACTIVE_BATCHES.pop(key, None)
+        entry = ACTIVE_BATCHES.pop(key, None)
+        _cancel_runner_task(entry)
         stopped.append(key)
         return stopped
 
@@ -154,8 +166,53 @@ def request_stop_batch(course_id=None) -> list[str]:
     all_keys = set(list(STOP_FLAGS.keys()) + list(ACTIVE_BATCHES.keys()))
     for key in all_keys:
         STOP_FLAGS[key] = True
-        ACTIVE_BATCHES.pop(key, None)
+        entry = ACTIVE_BATCHES.pop(key, None)
+        _cancel_runner_task(entry)
         stopped.append(key)
+    return stopped
+
+
+async def stop_and_cleanup_batch(course_id=None, user_id=None) -> list[str]:
+    """Stop active batch(es), cancel running tasks/subprocesses, delete live status cards & temp files."""
+    if course_id:
+        keys = [str(course_id).strip()]
+    else:
+        keys = list(set(list(STOP_FLAGS.keys()) + list(ACTIVE_BATCHES.keys())))
+
+    snapshots = []
+    for k in keys:
+        ent = ACTIVE_BATCHES.get(k)
+        if isinstance(ent, dict):
+            snapshots.append((k, dict(ent)))
+
+    stopped = request_stop_batch(course_id)
+    await asyncio.sleep(0)
+
+    for k, ent in snapshots:
+        live_state = ent.get("live_state") or {}
+        if live_state.get("topic_status_msg"):
+            await _safe_delete_message(live_state.get("topic_status_msg"))
+            live_state["topic_status_msg"] = None
+        ephemeral = ent.get("ephemeral_msgs") or []
+        await _cleanup_message_list(ephemeral)
+        save_dir = ent.get("save_dir") or os.path.join("downloads", k)
+        try:
+            if save_dir and os.path.exists(save_dir):
+                shutil.rmtree(save_dir, ignore_errors=True)
+        except Exception:
+            pass
+        uid = ent.get("user_id") or user_id or ""
+        try:
+            await db_instance.save_batch_status(uid, k, "stopped")
+        except Exception:
+            pass
+
+    if not snapshots and stopped and user_id is not None:
+        for k in stopped:
+            try:
+                await db_instance.save_batch_status(user_id, k, "stopped")
+            except Exception:
+                pass
     return stopped
 
 
@@ -830,6 +887,10 @@ async def start_live_stream_batch(
         "name": course_name,
         "chat_id": chat_id,
         "user_id": user_id,
+        "ephemeral_msgs": ephemeral_msgs,
+        "live_state": live_state,
+        "save_dir": save_dir,
+        "runner_task": None,
     }
 
     def _build_progress_text() -> str:
@@ -1294,30 +1355,24 @@ async def start_live_stream_batch(
                 f"Live: {counters['processed']}/{stats['scanned']} | PDFs: {counters['pdf']} | Videos: {counters['video']}"
             )
 
+    runner_task = asyncio.gather(producer(), consumer())
+    if batch_key in ACTIVE_BATCHES:
+        ACTIVE_BATCHES[batch_key]["runner_task"] = runner_task
     try:
-        await asyncio.gather(producer(), consumer())
+        await runner_task
+    except asyncio.CancelledError:
+        stats["stopped"] = True
     finally:
         STOP_FLAGS.pop(batch_key, None)
         ACTIVE_BATCHES.pop(batch_key, None)
 
-    if not stats["rate_limited"]:
+    if not stats["rate_limited"] or stats.get("stopped"):
         await _safe_delete_message(live_state.get("topic_status_msg"))
+        live_state["topic_status_msg"] = None
         await _cleanup_message_list(ephemeral_msgs)
 
     if stats.get("stopped"):
         await db_instance.save_batch_status(user_id, course_id, "stopped")
-        try:
-            stop_notice = await bot.send_message(
-                int(chat_id),
-                f"🛑 <b>Batch Stopped Manually!</b>\n\n"
-                f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
-                f"🎥 <b>Videos:</b> {counters['video']} | 📄 <b>PDFs/Quizzes:</b> {counters['pdf']} | ❌ <b>Skipped:</b> {counters['failed']}\n"
-                f"💡 <b>Resume anytime:</b> App select karke <b>▶️ Resume</b> par click karein.\n\n"
-                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
-            )
-            asyncio.create_task(_delayed_delete(stop_notice, 30))
-        except Exception:
-            pass
     elif not stats["rate_limited"]:
         final_status = "partial_failed" if (counters["failed"] > 0 and not force_reupload) else "completed"
         await db_instance.save_batch_status(user_id, course_id, final_status)

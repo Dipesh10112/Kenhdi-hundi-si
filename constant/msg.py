@@ -31,7 +31,8 @@ HELP_MSG = """<b>📖 LEO MEDIA DOWNLOADER — HELP & COMMANDS</b>
 <b>🛠 Available Commands:</b>
 • <code>/start</code> — Open main menu & app selector
 • <code>/help</code> — Show this help guide
-• <code>/stop</code> or <code>/stop &lt;batch_id&gt;</code> — Immediately stop & unlock running batch
+• <code>/stop</code> or <code>/stop &lt;batch_id&gt;</code> — Immediately stop &amp; remove running batch download
+• <code>/cancel</code> — Cancel active login/setup process (never stops running batch)
 • <code>/reupload &lt;batch_id&gt;</code> — Re-send all lectures to same group
 • <code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code> — Forward/upload full batch to a new group
 • <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Set or disable daily IST auto-upload on saved batches
@@ -67,11 +68,13 @@ Send your credentials in any of the following formats:
 • <b>OTP Login:</b> <code>+919876543210</code> (or 10-digit number)
 • <b>Direct JWT Token:</b> Paste your <code>eyJ...</code> authorization token
 
-⏳ <i>Waiting for your input (5 mins timeout)...</i>"""
+⏳ <i>Waiting for your input (5 mins timeout)...</i>
+<i>Process cancel karne ke liye /cancel bhejein.</i>"""
 
 OTP_SENT = """<b>📲 OTP Sent Successfully!</b>
 
-Please check your SMS/WhatsApp and send the <b>OTP code</b> now (120s timeout)..."""
+Please check your SMS/WhatsApp and send the <b>OTP code</b> now (120s timeout)...
+<i>Cancel karne ke liye /cancel bhejein.</i>"""
 
 LOGIN_SUCCESS = """✅ <b>Login Successful!</b>
 
@@ -100,12 +103,12 @@ Please use <code>HH:MM</code> (e.g. <code>21:00</code>) or send <code>no</code>.
 
 CREDIT_OPTIONS = """<b>🏷 Credit Name &amp; Link (Optional)</b>
 
-Send your custom credit name with an optional link (replaces <b>GUTS UPLOADER</b> in file captions):
+Send your custom credit name with an optional link (replaces <b>LEO UPLOADER</b> in file captions):
 • <code>My Name | https://t.me/MyChannel</code> <i>(Name + Link)</i>
 • <code>My Name | @MyChannel</code> <i>(Name + Username link)</i>
 • <code>My Name</code> or <code>@MyChannel</code> <i>(Name only — ya text par Telegram link laga kar bhejein)</i>
 
-Send <code>no</code> to use default <b>GUTS UPLOADER</b>:"""
+Send <code>no</code> to use default <b>LEO UPLOADER</b>:"""
 
 THUMBNAIL_OPTIONS = """<b>🖼 Video Thumbnail Settings</b>
 

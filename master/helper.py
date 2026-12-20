@@ -452,6 +452,14 @@ async def _run_fast_ytdlp(
     watcher = asyncio.create_task(_monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_ev))
     try:
         _, stderr = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise
     finally:
         stop_ev.set()
         watcher.cancel()
@@ -496,6 +504,14 @@ async def _run_ffmpeg_hls(
     watcher = asyncio.create_task(_monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_event))
     try:
         _, stderr = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise
     finally:
         stop_event.set()
         watcher.cancel()

@@ -1,6 +1,6 @@
-# ⚡ GUTS MEDIA DOWNLOADER (AppX / ClassX Batch Archiver)
+# ⚡ LEO MEDIA DOWNLOADER (AppX / ClassX Batch Archiver)
 
- upgraded to **GUTS MEDIA DOWNLOADER**, an automated AppX & ClassX Telegram Forum archiver with live sequential streaming, interactive quiz HTML export, log-group caching, and daily IST auto-upload scheduling.
+ upgraded to **LEO MEDIA DOWNLOADER**, an automated AppX & ClassX Telegram Forum archiver with live sequential streaming, interactive quiz HTML export, log-group caching, and daily IST auto-upload scheduling.
 
 ---
 

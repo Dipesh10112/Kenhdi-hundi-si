@@ -12,13 +12,14 @@ from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as K
 from config import Config
 from constant import msg
 from constant.buttom import get_contact_button
+from listener import cancel_waiters, has_active_waiters
 from master.database import db_instance
 from modules.saved_batches import (
     handle_autoupload_command,
     handle_delbatch_command,
     handle_reupload_command,
 )
-from modules.tasks import request_stop_batch
+from modules.tasks import stop_and_cleanup_batch
 
 
 def _is_admin(user_id: int) -> bool:
@@ -102,9 +103,31 @@ async def help_msg(client, message):
 
 
 # ==========================================
-# 2. STOP / CANCEL COMMAND (IMMEDIATE UNLOCK)
+# 2. STOP (/stop) & LOGIN/SETUP CANCEL (/cancel) COMMANDS
 # ==========================================
-@Client.on_message(filters.command(["stop", "cancel"]), group=-1)
+@Client.on_message(filters.command("cancel"), group=-1)
+async def cancel_prompt_cmd(client, message):
+    if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
+        await message.reply_text(
+            "🚫 <b>You are not authorized to use LEO MEDIA DOWNLOADER.</b>",
+            reply_markup=KM([[get_contact_button()]]),
+        )
+        return
+
+    if has_active_waiters(message.chat.id):
+        cancel_waiters(message.chat.id)
+        try:
+            await message.delete()
+        except Exception:
+            pass
+    else:
+        await message.reply_text(
+            "ℹ️ <b>Abhi koi active login/setup process nahi hai.</b>\n"
+            "<i>Running batch rokne ke liye <code>/stop</code> use karein.</i>"
+        )
+
+
+@Client.on_message(filters.command("stop"), group=-1)
 async def stop_batch_cmd(client, message):
     if not message.from_user or not await db_instance.is_user_authorized(message.from_user.id):
         await message.reply_text(
@@ -113,31 +136,31 @@ async def stop_batch_cmd(client, message):
         )
         return
 
-    parts = message.text.split()
+    parts = (message.text or "").split()
     cid = parts[1].strip() if len(parts) >= 2 else None
 
     if cid:
-        request_stop_batch(cid)
-        await db_instance.save_batch_status(message.from_user.id, cid, "stopped")
+        await stop_and_cleanup_batch(cid, user_id=message.from_user.id)
         await message.reply_text(
-            f"🛑 <b>Stop Signal Bhej Diya Gaya Hai!</b>\n\n"
+            f"🛑 <b>Batch Stopped &amp; Active Download Removed!</b>\n\n"
             f"📌 <b>Stopped Batch:</b> <code>{cid}</code>\n"
-            f"🔓 <b>Active Lock Released:</b> Ab aap turant <code>/reupload {cid}</code> chala sakte hain ya app select karke <b>Resume</b> kar sakte hain.\n\n"
+            f"🔓 <b>Active Lock Released:</b> Live progress card &amp; temp download delete ho chuke hain. Ab aap kabhi bhi <code>/reupload {cid}</code> ya <b>▶️ Resume</b> kar sakte hain.\n\n"
             f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
         )
     else:
-        stopped = request_stop_batch(None)
+        stopped = await stop_and_cleanup_batch(None, user_id=message.from_user.id)
         if stopped:
-            for b_id in stopped:
-                await db_instance.save_batch_status(message.from_user.id, b_id, "stopped")
             stopped_list = ", ".join(f"<code>{x}</code>" for x in stopped)
             await message.reply_text(
-                f"🛑 <b>All Running Batches Stopped & Unlocked!</b>\n\n"
-                f"📌 <b>Batches:</b> {stopped_list}\n\n"
+                f"🛑 <b>All Running Batches Stopped &amp; Removed!</b>\n\n"
+                f"📌 <b>Batches:</b> {stopped_list}\n"
+                f"🧹 <i>Live progress cards &amp; running download tasks delete kar diye gaye hain.</i>\n\n"
                 f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
             )
         else:
-            await message.reply_text("ℹ️ <b>Abhi koi batch running nahi hai.</b>")
+            await message.reply_text(
+                "ℹ️ <b>Abhi koi batch running nahi hai.</b>"
+            )
 
 
 # ==========================================

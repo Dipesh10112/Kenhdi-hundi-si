@@ -15,6 +15,7 @@ import json
 
 from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as KM
 
+from listener import ListenerCancelled
 from master.database import db_instance
 from modules.appx_master import fetch_batch_subjects
 from modules.scheduler import (
@@ -29,6 +30,7 @@ from modules.tasks import (
     get_resolution_selector_keyboard,
     request_stop_batch,
     start_live_stream_batch,
+    stop_and_cleanup_batch,
 )
 
 SCHEDULE_PRESETS = ("06:00", "09:00", "12:00", "18:00", "21:00", "23:00")
@@ -141,6 +143,12 @@ async def prompt_custom_schedule(client, message, uid: int, cid: str):
     back_markup = KM([[KB("🔙 Back to Auto-Upload", callback_data=f"batch_action:schedule:{cid}")]])
     try:
         user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
+    except ListenerCancelled:
+        try:
+            await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
     except asyncio.TimeoutError:
         try:
             await message.edit_text(
@@ -158,7 +166,9 @@ async def prompt_custom_schedule(client, message, uid: int, cid: str):
         await user_msg.delete()
     except Exception:
         pass
-
+    if raw_text.lower() in {"/cancel", "cancel"}:
+        await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        return
     raw_time = "off" if is_schedule_off(raw_text) else raw_text
     b = await find_batch_by_cid(cid)
     if not can_view_batch(uid, b):
@@ -291,6 +301,12 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
     back_markup = KM([[KB("🔙 Back to Topics", callback_data=f"batch_action:subjects:{cid}")]])
     try:
         user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
+    except ListenerCancelled:
+        try:
+            await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
     except asyncio.TimeoutError:
         try:
             await message.edit_text(
@@ -308,6 +324,9 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
         await user_msg.delete()
     except Exception:
         pass
+    if raw_text.lower() in {"/cancel", "cancel"}:
+        await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        return
 
     b = await find_batch_by_cid(cid)
     if not can_view_batch(uid, b):
@@ -563,9 +582,9 @@ async def handle_batch_manager(client, query):
             return
 
         if action == "stop":
-            request_stop_batch(cid)
+            await stop_and_cleanup_batch(cid, user_id=uid)
             await query.message.edit_text(
-                f"🛑 <b>Stop signal sent for Batch <code>{cid}</code>!</b>",
+                f"🛑 <b>Batch <code>{cid}</code> Stopped &amp; Removed from Active Queue!</b>",
                 reply_markup=back_close_keyboard(),
             )
             return

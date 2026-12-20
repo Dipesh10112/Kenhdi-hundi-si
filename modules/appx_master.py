@@ -34,6 +34,7 @@ from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as K
 
 from config import Config
 from constant import msg
+from listener import ListenerCancelled, register_waiter, unregister_waiter
 from logger import LOGGER
 from master.database import db_instance
 from master.server import HttpxClient
@@ -376,11 +377,13 @@ async def _wait_for_button_click(
                 future.set_result(data)
 
     handler = bot.add_handler(CallbackQueryHandler(_cb_handler), group=-99)
+    register_waiter(chat_id, future)
     try:
         return await asyncio.wait_for(future, timeout=timeout)
     except asyncio.TimeoutError:
         return None
     finally:
+        unregister_waiter(chat_id, future)
         try:
             bot.remove_handler(*handler)
         except Exception:
@@ -516,6 +519,8 @@ async def otp_login(phNum, api, editable, bot, m):
         input2 = await bot.listen(chat_id=m.chat.id, timeout=120)
         otp = input2.text.strip() if (input2 and input2.text) else ""
         await _safe_delete(input2)
+        if otp.lower() in {"/cancel", "cancel"}:
+            return {"success": False, "cancelled": True, "message": "Login cancelled by user."}
         if not otp:
             return {"success": False, "message": "No OTP text received."}
 
@@ -581,6 +586,8 @@ async def otp_login(phNum, api, editable, bot, m):
         )
         return {"success": False, "message": err_msg}
 
+    except ListenerCancelled:
+        return {"success": False, "cancelled": True, "message": "Login cancelled by user."}
     except asyncio.TimeoutError:
         return {"success": False, "message": "OTP timeout (120s). Please try again."}
     except Exception as e:
@@ -2523,6 +2530,8 @@ async def collect_data(batch_id, api, token, userid=""):
 async def add_batch(bot, m, api, app_name):
     """Multi-step batch add flow with Saved Login Prompt & Smart Group Resume/Re-upload Confirmation."""
     group_status_msg = None
+    active_editable = None
+    sent_messages = []
     try:
         api = _normalize_api(api)
         chat_id = m.chat.id
@@ -2552,6 +2561,7 @@ async def add_batch(bot, m, api, app_name):
                         KB("🗑️ Remove Login", callback_data="slogin:remove"),
                         KB("➕ New Login", callback_data="slogin:new"),
                     ],
+                    [KB("❌ Cancel", callback_data="slogin:cancel")],
                 ]
             )
             editable = (
@@ -2559,10 +2569,13 @@ async def add_batch(bot, m, api, app_name):
                 if hasattr(m, "reply_text")
                 else await m.edit_text(prompt_text, reply_markup=kb)
             )
+            active_editable = editable
 
             choice = await _wait_for_button_click(
                 bot, chat_id, editable.id, ("slogin:",), timeout=180
             )
+            if choice == "slogin:cancel":
+                raise ListenerCancelled()
             if not choice:
                 await editable.edit_text(
                     "<b>⏰ Login selection timeout. Please try again.</b>"
@@ -2589,12 +2602,15 @@ async def add_batch(bot, m, api, app_name):
                 if hasattr(m, "reply_text")
                 else await m.edit_text(msg.LOGIN_OPTIONS)
             )
+            active_editable = editable
 
         # If not using saved login, ask for credentials and save upon success
         if not use_saved:
             input1 = await bot.listen(chat_id=chat_id, timeout=300)
             raw_text = input1.text.strip() if (input1 and input1.text) else ""
             await _safe_delete(input1)
+            if raw_text.lower() in {"/cancel", "cancel"}:
+                raise ListenerCancelled()
             if not raw_text:
                 await editable.edit_text(
                     "<b>❌ Invalid input. Please send text credentials.</b>"
@@ -2622,6 +2638,8 @@ async def add_batch(bot, m, api, app_name):
                     await editable.edit_text(msg.INVALID_TOKEN)
                     return
 
+            if log_in.get("cancelled"):
+                raise ListenerCancelled()
             if not log_in.get("success"):
                 await editable.edit_text(
                     msg.LOGIN_ERROR.format(log_in.get("message", "Login Failed"))
@@ -2728,7 +2746,6 @@ async def add_batch(bot, m, api, app_name):
                 await editable.edit_text("<b>❌ No batches found for this account.</b>")
             return
 
-        sent_messages = []
         message_header = (
             "<b><blockquote>NO. [BATCH-ID] - BATCH NAME - PRICE</b></blockquote>\n\n"
         )
@@ -2755,9 +2772,12 @@ async def add_batch(bot, m, api, app_name):
         # STEP 3: BATCH SELECTION
         # ==========================================
         editable1 = editable
+        active_editable = editable1
         input2 = await bot.listen(chat_id=chat_id, timeout=300)
         selected = input2.text.strip() if (input2 and input2.text) else ""
         await _safe_delete(input2)
+        if selected.lower() in {"/cancel", "cancel"}:
+            raise ListenerCancelled()
 
         try:
             idx = int(selected) - 1
@@ -2807,6 +2827,8 @@ async def add_batch(bot, m, api, app_name):
                 else "all"
             )
             await _safe_delete(subject_input)
+            if subject_choice in {"/cancel", "cancel"}:
+                raise ListenerCancelled()
             if subject_choice not in ("all", "a", "*", ""):
                 try:
                     indexes = sorted(
@@ -2839,6 +2861,8 @@ async def add_batch(bot, m, api, app_name):
         input3 = await bot.listen(chat_id=chat_id, timeout=300)
         time_input = input3.text.strip() if (input3 and input3.text) else "no"
         await _safe_delete(input3)
+        if time_input.lower() in {"/cancel", "cancel"}:
+            raise ListenerCancelled()
 
         time = None
         if not is_schedule_off(time_input):
@@ -2855,6 +2879,8 @@ async def add_batch(bot, m, api, app_name):
         else:
             credit_filename = input4.text.strip() if (input4 and input4.text) else "no"
         await _safe_delete(input4)
+        if credit_filename.lower() in {"/cancel", "cancel"}:
+            raise ListenerCancelled()
 
         credit = None
         file_credit = None
@@ -2928,6 +2954,8 @@ async def add_batch(bot, m, api, app_name):
         input6 = await bot.listen(chat_id=chat_id, timeout=300)
         group_id = input6.text.strip() if (input6 and input6.text) else ""
         await _safe_delete(input6)
+        if group_id.lower() in {"/cancel", "cancel"}:
+            raise ListenerCancelled()
 
         success = await set_chat(bot, group_id, editable1)
         if not success:
@@ -3047,7 +3075,7 @@ async def add_batch(bot, m, api, app_name):
         elif _c_name:
             credit_display = html.escape(_c_name)
         else:
-            credit_display = "Default (GUTS UPLOADER)"
+            credit_display = "Default (LEO UPLOADER)"
 
         res_label = "Best (Auto)" if resolution == "best" else f"{resolution}p"
         await editable1.edit_text(
@@ -3114,6 +3142,17 @@ async def add_batch(bot, m, api, app_name):
             "🛑 Bot ne aage requests bhejna turant rok diya hai.\n"
             "⏳ Kripya <b>1 ghante baad</b> dobara try karein."
         )
+    except ListenerCancelled:
+        for sm in sent_messages:
+            await _safe_delete(sm)
+        cancel_text = "❌ <b>Login / Setup process cancelled!</b>\n<i>Tap /start anytime to begin again.</i>"
+        if active_editable:
+            try:
+                await active_editable.edit_text(cancel_text)
+                return
+            except Exception:
+                pass
+        await m.reply_text(cancel_text)
     except asyncio.TimeoutError:
         await m.reply_text("<b>⏰ Timeout! Please try again.</b>")
     except Exception as e:

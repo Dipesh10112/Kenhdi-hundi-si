@@ -17,7 +17,7 @@ from constant import msg
 from logger import LOGGER
 from modules.thumbnails import _download_image_as_jpeg
 
-DEV_BRAND = "GUTS UPLOADER"
+DEV_BRAND = "LEO UPLOADER"
 IST = pytz.timezone("Asia/Kolkata")
 USER_HANDLE_CACHE: dict[str, tuple[str, str]] = {}
 
@@ -90,7 +90,7 @@ def _format_caption_date(raw_ts, converted_ts: str = "") -> str:
 
 
 async def _resolve_user_handle(bot, user_id) -> tuple[str, str]:
-    """Resolve (display_handle, profile_url) for embedding inside GUTS UPLOADER link."""
+    """Resolve (display_handle, profile_url) for embedding inside LEO UPLOADER link."""
     uid_str = str(user_id or "").strip()
     if uid_str and uid_str in USER_HANDLE_CACHE:
         cached = USER_HANDLE_CACHE[uid_str]
