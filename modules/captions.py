@@ -171,7 +171,7 @@ def _build_item_title_key(name: str, file_type: str = "video") -> str:
 
 def _normalize_credit_url(raw_url: str) -> str:
     """Normalize a user-supplied link or @username into a clickable http(s)/tg URL."""
-    u = str(raw_url or "").strip()
+    u = str(raw_url or "").strip().strip("()[]<>\"'").rstrip("),.;")
     if not u:
         return ""
     low = u.lower()
@@ -182,6 +182,42 @@ def _normalize_credit_url(raw_url: str) -> str:
     if u.startswith("@") and len(u) > 1 and " " not in u:
         return f"https://t.me/{u[1:]}"
     return ""
+
+
+def extract_credit_from_message(message_obj) -> str:
+    """Extract custom credit text + embedded Telegram link from a user message."""
+    if not message_obj:
+        return "no"
+
+    text_obj = getattr(message_obj, "text", None) or getattr(message_obj, "caption", None)
+    raw_plain = str(text_obj or "").strip()
+    raw_html = str(getattr(text_obj, "html", "") or "").strip()
+    if "<a href=" in raw_html.lower():
+        return raw_html
+
+    entities = getattr(message_obj, "entities", None) or getattr(message_obj, "caption_entities", None) or []
+    for ent in entities:
+        ent_type = str(getattr(ent, "type", "") or "").lower()
+        ent_url = str(getattr(ent, "url", "") or "").strip()
+        if ent_url and ("text_link" in ent_type or ent_type.endswith("text_link")):
+            off = int(getattr(ent, "offset", 0) or 0)
+            ln = int(getattr(ent, "length", 0) or 0)
+            label = raw_plain[off : off + ln].strip() if ln > 0 else raw_plain
+            label = label or raw_plain
+            if label:
+                return f'<a href="{html.escape(ent_url, quote=True)}">{html.escape(label)}</a>'
+
+    return raw_plain or "no"
+
+
+def format_credit_display(credit: str, fallback_label: str = "Your Telegram Name") -> str:
+    """Render user-friendly HTML preview of the configured credit & optional link."""
+    c_name, c_url = _parse_credit_and_link(credit or "")
+    if c_name and c_url:
+        return f'<a href="{html.escape(c_url, quote=True)}">{html.escape(c_name)}</a>'
+    if c_name:
+        return html.escape(c_name)
+    return html.escape(fallback_label)
 
 
 def _parse_credit_and_link(credit: str) -> tuple[str, str]:
@@ -279,6 +315,14 @@ def _format_item_captions(
         if custom_url:
             safe_custom_url = html.escape(custom_url, quote=True)
             uploader_link = f'<a href="{safe_custom_url}">{safe_uploader}</a>'
+        else:
+            uploader_link = safe_uploader
+        downloaded_by_html = uploader_link
+    elif handle_text:
+        safe_uploader = html.escape(str(handle_text)[:60])
+        if profile_url:
+            safe_url = html.escape(profile_url, quote=True)
+            uploader_link = f'<a href="{safe_url}">{safe_uploader}</a>'
         else:
             uploader_link = safe_uploader
         downloaded_by_html = uploader_link

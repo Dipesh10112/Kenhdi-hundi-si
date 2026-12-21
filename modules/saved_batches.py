@@ -18,6 +18,7 @@ from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as K
 from listener import ListenerCancelled
 from master.database import db_instance
 from modules.appx_master import fetch_batch_subjects
+from modules.captions import extract_credit_from_message, format_credit_display
 from modules.scheduler import (
     cancel_batch_scheduler,
     get_next_run_time,
@@ -179,6 +180,53 @@ async def prompt_custom_schedule(client, message, uid: int, cid: str):
     await message.edit_text(
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
+    )
+
+
+async def prompt_custom_credit(client, message, uid: int, cid: str):
+    """Listen for custom Credit Name (+ optional link) or 'no' for an existing saved batch."""
+    back_markup = KM([[KB("🔙 Back to Batch", callback_data=f"manage_batch:{cid}")]])
+    try:
+        user_msg = await client.listen(chat_id=message.chat.id, timeout=180)
+    except ListenerCancelled:
+        try:
+            await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
+    except asyncio.TimeoutError:
+        try:
+            await message.edit_text("⏳ <b>Credit input timed out!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
+    except Exception:
+        return
+
+    raw_credit = extract_credit_from_message(user_msg)
+    try:
+        await user_msg.delete()
+    except Exception:
+        pass
+    if raw_credit.lower() in {"/cancel", "cancel"}:
+        await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        return
+
+    b = await find_batch_by_cid(cid)
+    if not can_view_batch(uid, b):
+        await message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+        return
+
+    new_credit = None if raw_credit.lower() in ("", "no", "none", "null") else raw_credit
+    await db_instance.update_batch_credit(cid, new_credit)
+    disp = format_credit_display(new_credit or "", fallback_label="Your Telegram Name")
+    await message.edit_text(
+        f"✅ <b>Credit Updated!</b>\n\n"
+        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"🏷 <b>New Credit:</b> {disp}\n\n"
+        f"<i>Ab aage upload hone wale sabhi files ke caption mein yahi naam/link aayega.</i>",
+        reply_markup=back_markup,
+        disable_web_page_preview=True,
     )
 
 
@@ -410,6 +458,7 @@ async def handle_batch_manager(client, query):
         sched_val = str(b.get("time") or "").strip()
         sched_label = f"{sched_val} IST" if sched_val else "Not Set"
         topics_label = html.escape(format_topics_label(b.get("selected_subjects")))
+        credit_disp = format_credit_display(b.get("credit") or "", fallback_label="Telegram Name")
 
         extra_note = ""
         if db_instance.is_admin(uid) and b.get("user_deleted"):
@@ -423,6 +472,7 @@ async def handle_batch_manager(client, query):
             f"🎞 <b>Resolution:</b> {res_label}\n"
             f"⏰ <b>Auto-Upload:</b> <code>{sched_label}</code>\n"
             f"🗂 <b>Topics:</b> <code>{topics_label}</code>\n"
+            f"🏷 <b>Credit:</b> {credit_disp}\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
             f"{extra_note}"
         )
@@ -438,6 +488,7 @@ async def handle_batch_manager(client, query):
                 ],
                 [
                     KB("📚 Topics / Subjects", callback_data=f"batch_action:subjects:{cid}"),
+                    KB("🏷 Credit / Link", callback_data=f"batch_action:credit:{cid}"),
                 ],
                 [
                     KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
@@ -446,7 +497,7 @@ async def handle_batch_manager(client, query):
                 [KB("🔙 Back to Batches", callback_data="show_batch_list")],
             ]
         )
-        await query.message.edit_text(text, reply_markup=buttons)
+        await query.message.edit_text(text, reply_markup=buttons, disable_web_page_preview=True)
         return
 
     if data.startswith("confirm_del:"):
@@ -552,6 +603,24 @@ async def handle_batch_manager(client, query):
                 reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}")]]),
             )
             asyncio.create_task(prompt_custom_subjects(client, query.message, uid, cid, subject_names))
+            return
+
+        if action == "credit":
+            cur_disp = format_credit_display(b.get("credit") or "", fallback_label="Your Telegram Name")
+            await query.message.edit_text(
+                f"<b>🏷 Edit Credit Name &amp; Link</b>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📌 <b>Current Credit:</b> {cur_disp}\n\n"
+                f"Apna naam (aur optional link) bhejein:\n"
+                f"• <code>My Name</code> — Sirf naam\n"
+                f"• <code>My Name | https://t.me/MyChannel</code> — Naam + Link\n"
+                f"• <code>My Name | @MyChannel</code> — Naam + Username link\n"
+                f"• Ya Telegram formatting se text par link lagakar bhejein\n\n"
+                f"<i><code>no</code> bhejne par aapka Telegram name use hoga (Cancel: /cancel).</i>",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"manage_batch:{cid}")]]),
+                disable_web_page_preview=True,
+            )
+            asyncio.create_task(prompt_custom_credit(client, query.message, uid, cid))
             return
 
         if action == "delete":
