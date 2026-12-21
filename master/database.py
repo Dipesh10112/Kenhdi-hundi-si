@@ -388,6 +388,24 @@ class Database:
             },
         )
 
+    async def update_batch_credit(self, course_id, credit: str | None):
+        """Persist or clear custom credit name/link for a saved batch."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        clean_credit = str(credit).strip() if credit else None
+        if clean_credit and clean_credit.lower() in ("no", "none", "null"):
+            clean_credit = None
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "credit": clean_credit,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
     async def update_batch_schedule(self, course_id, time_str: str | None):
         """Persist or clear daily IST auto-upload time for an existing batch."""
         query_ids = (

@@ -1027,6 +1027,7 @@ async def start_live_stream_batch(
         seq_num: int,
         title_key: str,
         forum_title: str,
+        item_credit: str | None = None,
     ) -> bool:
         """Edit an existing message's ID caption in-place when its sequence ID shifted (no delete/copy)."""
         ex_gmid = int(existing_doc.get("group_msg_id") or 0)
@@ -1050,6 +1051,7 @@ async def start_live_stream_batch(
             or getattr(Config, "ADMIN_ID", "")
         )
         user_handle = await _resolve_user_handle(bot, owner_uid)
+        use_credit = credit if item_credit is None else item_credit
         v_cap, p_cap, q_cap = _format_item_captions(
             str(item_doc.get("caption_style") or "1"),
             item_doc.get("name", "Untitled"),
@@ -1057,7 +1059,7 @@ async def start_live_stream_batch(
             subj,
             display_topic,
             ts_str,
-            credit,
+            use_credit,
             file_seq_id=seq_num,
             question_count=item_doc.get("question_count", 0),
             raw_ts=raw_ts,
@@ -1097,6 +1099,7 @@ async def start_live_stream_batch(
             latest_doc = await db_instance.batches.find_one({"course_id": course_id}) or data
             item["caption_style"] = str(latest_doc.get("caption_style") or "1")
             item["resolution"] = str(latest_doc.get("resolution") or resolution or "best")
+            item_credit = latest_doc.get("credit") if "credit" in latest_doc else credit
 
             subj = item.get("subjectName", "General")
             topc = item.get("topicName", "General")
@@ -1193,7 +1196,7 @@ async def start_live_stream_batch(
                                     f"[Resume Dedup] Batch={course_id} | Topic={topic_scope_id} | Deleted {len(extras)} duplicate copy(s) for '{item.get('name', '')[:40]}'"
                                 )
                         synced = await _sync_existing_caption_id(
-                            item, existing_up, next_seq_num, item_title_key, forum_title
+                            item, existing_up, next_seq_num, item_title_key, forum_title, item_credit=item_credit
                         )
                         if not synced:
                             old_u = await _delete_stale_topic_docs([existing_up])
@@ -1250,7 +1253,7 @@ async def start_live_stream_batch(
                     course_name=course_name,
                     url_data=item,
                     save_dir=save_dir,
-                    credit=credit,
+                    credit=item_credit,
                     thumb=thumb,
                     chat_id=chat_id,
                     counters=counters,

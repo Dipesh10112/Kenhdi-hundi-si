@@ -2871,13 +2871,11 @@ async def add_batch(bot, m, api, app_name):
                 await editable1.edit_text(msg.INVALID_TIME_FORMAT)
                 return
 
-        await editable1.edit_text(msg.CREDIT_OPTIONS)
+        from modules.captions import extract_credit_from_message
+
+        await editable1.edit_text(msg.CREDIT_OPTIONS, disable_web_page_preview=True)
         input4 = await bot.listen(chat_id=chat_id, timeout=300)
-        raw_credit_html = str(getattr(getattr(input4, "text", None), "html", "") or "") if input4 else ""
-        if "<a href=" in raw_credit_html.lower():
-            credit_filename = raw_credit_html.strip()
-        else:
-            credit_filename = input4.text.strip() if (input4 and input4.text) else "no"
+        credit_filename = extract_credit_from_message(input4)
         await _safe_delete(input4)
         if credit_filename.lower() in {"/cancel", "cancel"}:
             raise ListenerCancelled()
@@ -3068,14 +3066,9 @@ async def add_batch(bot, m, api, app_name):
         for sm in sent_messages:
             await _safe_delete(sm)
 
-        from modules.captions import _parse_credit_and_link
-        _c_name, _c_url = _parse_credit_and_link(credit or "")
-        if _c_name and _c_url:
-            credit_display = f'<a href="{html.escape(_c_url, quote=True)}">{html.escape(_c_name)}</a>'
-        elif _c_name:
-            credit_display = html.escape(_c_name)
-        else:
-            credit_display = "Default (LEO UPLOADER)"
+        from modules.captions import format_credit_display
+
+        credit_display = format_credit_display(credit or "", fallback_label="Your Telegram Name")
 
         res_label = "Best (Auto)" if resolution == "best" else f"{resolution}p"
         await editable1.edit_text(
