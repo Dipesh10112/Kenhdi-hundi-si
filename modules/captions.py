@@ -292,7 +292,7 @@ def _parse_credit_and_link(credit: str) -> tuple[str, str]:
     m_url = re.search(r"(https?://\S+|tg://\S+|(?:t\.me|telegram\.me)/\S+)", raw, re.I)
     if m_url:
         url = _normalize_credit_url(m_url.group(1))
-        name = (raw[: m_url.start()] + " " + raw[m_url.end() :]).strip(" \t\r\n-|:")
+        name = (raw[: m_url.start()] + " " + raw[m_url.end() :]).strip(" \t\r\n-|:()[]")
         if not name:
             slug = url.rstrip("/").rsplit("/", 1)[-1]
             name = f"@{slug}" if "t.me/" in url.lower() and slug else (slug or url)

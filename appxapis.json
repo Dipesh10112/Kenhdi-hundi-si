@@ -1348,6 +1348,10 @@
         "api": "https://careerwaveapi.classx.co.in"
     },
     {
+        "name": "Careerwill",
+        "api": "https://careerwillapi.classx.co.in"
+    },
+    {
         "name": "Careerwin",
         "api": "https://careerwinapi.classx.co.in"
     },
@@ -1558,10 +1562,6 @@
     {
         "name": "Civiltechsolution",
         "api": "https://civiltechsolutionapi.classx.co.in"
-    },
-    {
-        "name": "Cjclasses",
-        "api": "https://cjclassesapi.classx.co.in"
     },
     {
         "name": "Clarifyknowledge",
@@ -2038,6 +2038,10 @@
     {
         "name": "Dhoraclasses",
         "api": "https://dhoraclassesapi.classx.co.in"
+    },
+    {
+        "name": "Dhurina",
+        "api": "https://dhurinaapi.classx.co.in"
     },
     {
         "name": "Dhyeyinstitute",
@@ -2520,6 +2524,10 @@
         "api": "https://engineerswaveinstituteapi.classx.co.in"
     },
     {
+        "name": "English",
+        "api": "https://englishapi.classx.co.in"
+    },
+    {
         "name": "Englishbyamysir",
         "api": "https://englishbyamysirapi.classx.co.in"
     },
@@ -2770,10 +2778,6 @@
     {
         "name": "Exampunjabi",
         "api": "https://exampunjabiapi.classx.co.in"
-    },
-    {
-        "name": "Exampur",
-        "api": "https://exampurappapi.classx.co.in"
     },
     {
         "name": "Examqualifier",
@@ -4392,10 +4396,6 @@
         "api": "https://lakshyaclassesofficialapi.classx.co.in"
     },
     {
-        "name": "Lakshyaclassesold",
-        "api": "https://lakshyaclassesapi.classx.co.in"
-    },
-    {
         "name": "Lakshyagyananant",
         "api": "https://lakshyagyananantapi.classx.co.in"
     },
@@ -4450,10 +4450,6 @@
     {
         "name": "Learn4Exam",
         "api": "https://learn4examapi.classx.co.in"
-    },
-    {
-        "name": "Learnamanbarkhastudylab",
-        "api": "https://learnamanbarkhaapi.classx.co.in"
     },
     {
         "name": "Learnandshare",
@@ -4645,10 +4641,6 @@
     },
     {
         "name": "Lvclasses",
-        "api": "https://lvclassesapi.classx.co.in"
-    },
-    {
-        "name": "Lvclasseslive",
         "api": "https://lvclassesapi.classx.co.in"
     },
     {
@@ -4949,7 +4941,7 @@
     },
     {
         "name": "Mathsmrinmoysir",
-        "api": "https://mathsmrinmoysirapi.classx.co"
+        "api": "https://mathsmrinmoysirapi.classx.co.in"
     },
     {
         "name": "Mathsphobia",
@@ -4970,10 +4962,6 @@
     {
         "name": "Mathswithgajanand",
         "api": "https://mathsgajanandapi.classx.co.in"
-    },
-    {
-        "name": "Mathswithmrinmoysir",
-        "api": "https://mathsmrinmoysirapi.classx.co.in"
     },
     {
         "name": "Mathswithvivek",
@@ -5568,10 +5556,6 @@
         "api": "https://nglearnersapi.classx.co.in"
     },
     {
-        "name": "Nglearner",
-        "api": "https://nglearnersapi.classx.co.in"
-    },
-    {
         "name": "Nhmiracleacademy",
         "api": "https://nhmiracleacademyapi.classx.co.in"
     },
@@ -5642,10 +5626,6 @@
     {
         "name": "Notebook",
         "api": "https://notebookapi.classx.co.in"
-    },
-    {
-        "name": "Notebookacademy",
-        "api": "https://d1ftpn76h259sr.cloudfront.net"
     },
     {
         "name": "Nscareeracademy",
@@ -5781,11 +5761,11 @@
     },
     {
         "name": "Openstudy",
-        "api": "https://openstudyapi.teachx.in"
+        "api": "https://openstudyapi.classx.co.in"
     },
     {
         "name": "Openstudy",
-        "api": "https://openstudyapi.classx.co.in"
+        "api": "https://openstudyapi.teachx.in"
     },
     {
         "name": "Optimum",
@@ -5825,7 +5805,7 @@
     },
     {
         "name": "Padhle",
-        "api": "https://padhleapi.classx.co.in"
+        "api": "https://padhleapi.akamai.net.in"
     },
     {
         "name": "Padhleakshay",
@@ -5993,11 +5973,11 @@
     },
     {
         "name": "Pcsmantra",
-        "api": "https://pcsmantraapi.teachx.in"
+        "api": "https://pcsmantraapi.classx.co.in"
     },
     {
         "name": "Pcsmantra",
-        "api": "https://pcsmantraapi.classx.co.in"
+        "api": "https://pcsmantraapi.teachx.in"
     },
     {
         "name": "Pdsharmaclasses",
@@ -6146,10 +6126,6 @@
     {
         "name": "Planetspike",
         "api": "https://planetspikeapi.classx.co.in"
-    },
-    {
-        "name": "Platform",
-        "api": "https://d2zv7casldjvbj.cloudfront.net"
     },
     {
         "name": "Pnextlive",
@@ -6832,10 +6808,6 @@
         "api": "https://rojgarsetuapi.classx.co.in"
     },
     {
-        "name": "Rojgarwithankit",
-        "api": "https://rozgarapinew.teachx.in"
-    },
-    {
         "name": "Rojgarwithsubhash",
         "api": "https://rojgarwithsubhashapi.classx.co.in"
     },
@@ -7101,11 +7073,11 @@
     },
     {
         "name": "Sankalp",
-        "api": "https://sankalpcoachingganganagarapi.classx.co.in"
+        "api": "https://sankalpclassesapi.appx.co.in"
     },
     {
         "name": "Sankalp",
-        "api": "https://sankalpclassesapi.appx.co.in"
+        "api": "https://sankalpcoachingganganagarapi.classx.co.in"
     },
     {
         "name": "Sankalp2447",
@@ -7114,6 +7086,10 @@
     {
         "name": "Sankalpacademy",
         "api": "https://sankalpacademyapi.classx.co.in"
+    },
+    {
+        "name": "Sankalpapp",
+        "api": "https://sankalpapi.classx.co.in"
     },
     {
         "name": "Sankalpclasses",
@@ -7973,10 +7949,6 @@
     },
     {
         "name": "Stenoshala",
-        "api": "https://stenoshalaapi.classx.co"
-    },
-    {
-        "name": "Stenoshala",
         "api": "https://stenoshalaapi.classx.co.in"
     },
     {
@@ -8062,10 +8034,6 @@
     {
         "name": "Studykar",
         "api": "https://studykarapi.classx.co.in"
-    },
-    {
-        "name": "Studylab",
-        "api": "https://learnamanbarkhaapi.appx.co.in"
     },
     {
         "name": "Studylive",
@@ -8241,11 +8209,11 @@
     },
     {
         "name": "Successseries",
-        "api": "https://successseriesmumbaiapi.classx.co.in"
+        "api": "https://successseriesapi.classx.co.in"
     },
     {
         "name": "Successseries",
-        "api": "https://successseriesapi.classx.co.in"
+        "api": "https://successseriesmumbaiapi.classx.co.in"
     },
     {
         "name": "Successsquare",
@@ -9224,6 +9192,10 @@
         "api": "https://vedamclassesapi.classx.co.in"
     },
     {
+        "name": "Vedangclasses (Cjclasses)",
+        "api": "https://cjclassesapi.classx.co.in"
+    },
+    {
         "name": "Vedanteducation",
         "api": "https://vedanteducationapi.classx.co.in"
     },
@@ -9305,11 +9277,11 @@
     },
     {
         "name": "Vidyabihar",
-        "api": "https://vidyabiharapi.teachx.in"
+        "api": "https://vidyabiharapi.classx.co.in"
     },
     {
         "name": "Vidyabihar",
-        "api": "https://vidyabiharapi.classx.co.in"
+        "api": "https://vidyabiharapi.teachx.in"
     },
     {
         "name": "Vidyadarpan",
