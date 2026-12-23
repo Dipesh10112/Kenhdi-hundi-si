@@ -401,13 +401,105 @@ async def check_server():
 
 
 def get_user_id(token):
-    """Extract user ID from JWT token."""
+    """Extract user ID from JWT token across AppX/ClassX claim variations."""
     try:
         decoded = jwt.decode(token, options={"verify_signature": False})
-        return decoded.get("id", decoded.get("user_id", decoded.get("sub", "")))
+        if not isinstance(decoded, dict):
+            return None
+        for k in ("id", "user_id", "userId", "userID", "uid", "sub"):
+            val = decoded.get(k)
+            if val not in (None, ""):
+                return val
+        nested = decoded.get("data")
+        if isinstance(nested, dict):
+            for k in ("id", "user_id", "userId", "userID", "uid", "sub"):
+                val = nested.get(k)
+                if val not in (None, ""):
+                    return val
+        return ""
     except Exception as e:
         LOGGER.error(f"Token decode error: {e}")
         return None
+
+
+def _extract_courses_list(payload) -> list[dict]:
+    """Extract enrolled course/batch dicts across AppX/ClassX API response shapes."""
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for k in ("courses", "mycourse", "my_courses", "batches", "data", "list", "items"):
+            sub = data.get(k)
+            if isinstance(sub, list):
+                return [x for x in sub if isinstance(x, dict)]
+    for k in ("courses", "mycourse", "my_courses", "batches", "items"):
+        sub = payload.get(k)
+        if isinstance(sub, list):
+            return [x for x in sub if isinstance(x, dict)]
+    return []
+
+
+async def _fetch_enrolled_batches(api: str, userid: str, clean_token: str) -> list[dict]:
+    """Fetch enrolled batches across AppX/ClassX endpoints and auth/source header variants."""
+    uid = str(userid or "").strip()
+    tok = str(clean_token or "").replace("Bearer ", "").strip()
+    base_hdr = {
+        "User-Agent": "okhttp/4.9.1",
+        "Accept-Encoding": "gzip",
+        "client-service": "Appx",
+        "auth-key": "appxapi",
+        "user-id": uid,
+        "language": "en",
+    }
+    header_profiles = [
+        ("website", {**base_hdr, "source": "website", "authorization": tok}),
+        ("android", {**base_hdr, "source": "android", "device_type": "ANDROID", "authorization": tok}),
+        ("website-bearer", {**base_hdr, "source": "website", "authorization": f"Bearer {tok}" if tok else ""}),
+    ]
+    endpoints = [
+        f"{api}/get/mycoursev2?userid={uid}",
+        f"{api}/get/mycoursev2?userid={uid}&start=-1",
+        f"{api}/get/mycourse?userid={uid}",
+        f"{api}/get/mycourse?userid={uid}&start=-1",
+        f"{api}/get/mycourseweb?userid={uid}",
+    ]
+
+    last_diag = ""
+    for ep in endpoints:
+        for prof_name, hdr in header_profiles:
+            try:
+                res = await asyncio.to_thread(
+                    requests.get,
+                    ep,
+                    headers=hdr,
+                    timeout=15,
+                    verify=False,
+                )
+                status = res.status_code
+                body_preview = (res.text or "")[:180].replace("\n", " ")
+                last_diag = f"ep={ep} profile={prof_name} status={status} body={body_preview!r}"
+                if status == 200:
+                    try:
+                        parsed = res.json()
+                    except Exception:
+                        parsed = None
+                    items = _extract_courses_list(parsed)
+                    if items:
+                        LOGGER.info(f"[BatchFetch OK] api={api} userid={uid} profile={prof_name} count={len(items)} ep={ep}")
+                        return items
+                elif status in (404, 405):
+                    # Endpoint itself missing on this AppX instance — move straight to next endpoint
+                    break
+            except Exception as e:
+                last_diag = f"ep={ep} profile={prof_name} err={e}"
+                LOGGER.warning(f"[BatchFetch Error] {last_diag}")
+
+    LOGGER.warning(f"[BatchFetch Empty] api={api} userid={uid} last={last_diag}")
+    return []
 
 
 async def password_login(email, password, api):
@@ -443,8 +535,21 @@ async def password_login(email, password, api):
                 else {}
             )
             token = login_data.get("token") or data_obj.get("token", "")
+            resp_uid = (
+                login_data.get("userid")
+                or login_data.get("user_id")
+                or data_obj.get("userid")
+                or data_obj.get("user_id")
+                or data_obj.get("id")
+                or ""
+            )
             if token:
-                return {"success": True, "token": token, "message": "Login Successful"}
+                return {
+                    "success": True,
+                    "token": token,
+                    "userid": str(resp_uid or ""),
+                    "message": "Login Successful",
+                }
             return {
                 "success": False,
                 "message": login_data.get("message", "Invalid credentials"),
@@ -2775,7 +2880,7 @@ async def add_batch(bot, m, api, app_name):
 
             token = log_in["token"]
             clean_token = token.replace("Bearer ", "").strip() if token else ""
-            userid = get_user_id(clean_token)
+            userid = get_user_id(clean_token) or str(log_in.get("userid") or "").strip()
 
             await db_instance.save_app_login(
                 user_id=chat_id,
@@ -2803,47 +2908,7 @@ async def add_batch(bot, m, api, app_name):
         # STEP 2: FETCH AND DISPLAY BATCHES
         # ==========================================
         try:
-            hdr = {
-                "User-Agent": "okhttp/4.9.1",
-                "Accept-Encoding": "gzip",
-                "client-service": "Appx",
-                "auth-key": "appxapi",
-                "source": "website",
-                "user-id": str(userid) if userid else "",
-                "authorization": clean_token,
-                "language": "en",
-            }
-
-            bdetail = None
-            try:
-                res2 = await asyncio.to_thread(
-                    requests.get,
-                    f"{api}/get/mycoursev2?userid={userid}",
-                    headers=hdr,
-                    verify=False,
-                )
-                if res2.status_code == 200:
-                    bdetail = res2.json()
-            except Exception as e:
-                LOGGER.error(f"Error fetching mycoursev2: {e}")
-
-            if not bdetail or (isinstance(bdetail, dict) and not bdetail.get("data")):
-                try:
-                    res1 = await asyncio.to_thread(
-                        requests.get,
-                        f"{api}/get/mycourse?userid={userid}",
-                        headers=hdr,
-                        verify=False,
-                    )
-                    if res1.status_code == 200:
-                        bdetail = res1.json()
-                except Exception as e:
-                    LOGGER.error(f"Error fetching mycourse (v1 fallback): {e}")
-
-            if isinstance(bdetail, dict):
-                bdetail = bdetail.get("data", [])
-            elif not isinstance(bdetail, list):
-                bdetail = []
+            bdetail = await _fetch_enrolled_batches(api, str(userid or ""), clean_token)
         except Exception as e:
             LOGGER.error(f"Error fetching batch details: {e}")
             bdetail = []
@@ -2853,13 +2918,19 @@ async def add_batch(bot, m, api, app_name):
                 await db_instance.delete_app_login(chat_id, api)
                 await editable.edit_text(
                     "<blockquote><b>❌ SESSION EXPIRED</b></blockquote>\n\n"
+                    f"<blockquote>🔗 <b>API:</b> <code>{html.escape(str(api))}</code>\n"
+                    f"🆔 <b>User ID:</b> <code>{html.escape(str(userid or 'N/A'))}</code></blockquote>\n\n"
                     "Saved login expired or no batches were found.\n"
                     "<i>Saved session cleared — select the app again to sign in.</i>"
                 )
             else:
                 await editable.edit_text(
                     "<blockquote><b>📭 NO BATCHES FOUND</b></blockquote>\n\n"
-                    "<i>No active courses or batches were found on this account.</i>"
+                    f"<blockquote>📱 <b>App:</b> {html.escape(str(app_name))}\n"
+                    f"🔗 <b>API:</b> <code>{html.escape(str(api))}</code>\n"
+                    f"🆔 <b>User ID:</b> <code>{html.escape(str(userid or 'N/A'))}</code></blockquote>\n\n"
+                    "<i>No active courses/batches were returned by this API for your account.\n"
+                    "Make sure you pasted the AppX API URL (e.g. <code>...api.classx.co.in</code>), not the website URL.</i>"
                 )
             return
 

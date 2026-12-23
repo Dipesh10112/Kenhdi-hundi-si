@@ -94,8 +94,8 @@ def _validate_custom_api_url(raw_url: str) -> str | None:
         if not _HOST_RE.match(host):
             return None
 
-    port_part = f":{parsed.port}" if parsed.port in (80, 443) and ((scheme == "http" and parsed.port != 80) or (scheme == "https" and parsed.port != 443)) else ""
-    path_part = (parsed.path or "").rstrip("/")
+    port_part = f":{port}" if port in (80, 443) and ((scheme == "http" and port != 80) or (scheme == "https" and port != 443)) else ""
+    path_part = re.sub(r"/(?:get|post)/.*$", "", (parsed.path or "").rstrip("/"), flags=re.I)
     return f"{scheme}://{host}{port_part}{path_part}"
 
 
