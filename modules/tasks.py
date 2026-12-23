@@ -17,6 +17,7 @@ from datetime import datetime
 import aiohttp
 from logger import LOGGER
 from config import Config
+from constant import msg
 from master.database import db_instance
 from master import helper, logdb
 from modules.appx_master import (
@@ -518,19 +519,25 @@ async def process_single_item(
             if yt_video_id:
                 if is_batch_stopped(course_id):
                     return False
-                from constant.buttom import yt_keyboard
+                from constant.buttom import send_ui_message, yt_keyboard
                 kb = yt_keyboard(
                     f"https://www.youtube.com/watch?v={yt_video_id}",
                     f"https://www.youtube.com/watch?v={yt_video_id}"
                 )
-                yt_kwargs = dict(
-                    chat_id=int(chat_id),
-                    text=msg.YT_VIDEO_CAPTION + f"\n\n📖 <b>Subject:</b> {html.escape(subjectname)}\n📂 <b>Topic:</b> {html.escape(display_topic)}\n📁 <b>Folder:</b> {html.escape(folder_path)}\n📌 <b>{html.escape(name)}</b>",
-                    reply_markup=kb,
+                yt_text = (
+                    f"{msg.YT_VIDEO_CAPTION}\n\n"
+                    f"<blockquote>📖 <b>Subject:</b> {html.escape(subjectname)}\n"
+                    f"📂 <b>Topic:</b> {html.escape(display_topic)}\n"
+                    f"📁 <b>Folder:</b> {html.escape(folder_path)}\n"
+                    f"📌 <b>Title:</b> <b>{html.escape(name)}</b></blockquote>"
                 )
-                if target_thread_id and int(target_thread_id) > 1:
-                    yt_kwargs["message_thread_id"] = int(target_thread_id)
-                sent_msg = await bot.send_message(**yt_kwargs)
+                sent_msg = await send_ui_message(
+                    bot,
+                    int(chat_id),
+                    yt_text,
+                    reply_markup=kb,
+                    message_thread_id=int(target_thread_id) if (target_thread_id and int(target_thread_id) > 1) else None,
+                )
                 url_data["_uploaded_msg_id"] = int(sent_msg.id)
                 await db_instance.save_msg_id(primary_url, sent_msg.id, course_id=course_id)
                 await db_instance.mark_file_uploaded(
@@ -548,7 +555,7 @@ async def process_single_item(
 
             if progress_cb:
                 retry_tag = f" (Retry {attempt - 1}/{max_retries})" if attempt > 1 else ""
-                await progress_cb(f"⬇️ <b>Downloading Video{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
+                await progress_cb(f"⬇️ <b>Video{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
 
             try:
                 filename = await helper.download_video(
@@ -566,8 +573,7 @@ async def process_single_item(
                 if filename and os.path.exists(filename) and os.path.getsize(filename) > 0:
                     if progress_cb:
                         await progress_cb(
-                            f"⬆️ <b>Uploading Video:</b> [{_make_file_bar(0)}] <b>0.0%</b>\n"
-                            f"📦 <code>{helper._format_bytes(os.path.getsize(filename))}</code> • 🚀 Starting upload..."
+                            f"⬆️ <b>Uploading:</b> [{_make_file_bar(0)}] <b>0.0%</b> • <code>{helper._format_bytes(os.path.getsize(filename))}</code>"
                         )
                     _thumb_lower = str(thumb or "").strip().lower()
                     if _thumb_lower in {"off", "__off__", "without"}:
@@ -639,7 +645,7 @@ async def process_single_item(
                     break
             if progress_cb:
                 retry_tag = f" (Retry {attempt - 1}/{max_retries})" if attempt > 1 else ""
-                await progress_cb(f"⬇️ <b>Downloading PDF{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
+                await progress_cb(f"⬇️ <b>PDF{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
             try:
                 ok, err_msg = await _download_pdf_with_headers(primary_url, pdf_path, url_data, progress_cb=progress_cb)
                 if is_batch_stopped(course_id):
@@ -654,8 +660,7 @@ async def process_single_item(
                             pct = (cur / tot * 100) if tot else 0
                             bar = _make_file_bar(pct)
                             await progress_cb(
-                                f"⬆️ <b>Uploading PDF:</b> [{bar}] <b>{pct:.1f}%</b>\n"
-                                f"📦 <code>{helper._format_bytes(cur)} / {helper._format_bytes(tot)}</code>"
+                                f"⬆️ <b>Uploading PDF:</b> [{bar}] <b>{pct:.1f}%</b> • <code>{helper._format_bytes(cur)}/{helper._format_bytes(tot)}</code>"
                             )
 
                     pdf_send_kwargs = dict(
@@ -846,16 +851,15 @@ async def start_live_stream_batch(
         ephemeral_msgs.append(status_msg)
 
     mode_icon = "♻️" if force_reupload else "⚡"
-    mode_label = "FULL RE-UPLOAD / RECOVERY" if force_reupload else "LIVE STREAM"
+    mode_label = "FULL RECOVERY" if force_reupload else "LIVE STREAM"
     if not status_msg and chat_id:
         try:
             status_msg = await send_progress_card(
                 bot,
                 int(chat_id),
-                f"{mode_icon} <b>{DEV_BRAND} — {mode_label}</b>\n\n"
-                f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
-                f"🔍 <b>Status:</b> Scanning lectures & uploading live...\n\n"
-                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>",
+                f"<blockquote><b>{mode_icon} {DEV_BRAND} • {mode_label}</b></blockquote>\n\n"
+                f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                f"🔍 <b>Status:</b> Scanning lectures &amp; preparing queue...</blockquote>",
                 photo=report_thumb,
                 media_state=report_media_state,
                 cache_dir=save_dir,
@@ -903,20 +907,17 @@ async def start_live_stream_batch(
         header_label = "FULL RECOVERY" if force_reupload else "LIVE STREAM"
 
         return (
-            f"{header_icon} <b>{DEV_BRAND} — {header_label}</b>\n\n"
-            f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
-            f"📊 <b>Overall:</b> [{overall_bar}] <b>{overall_pct:.1f}%</b> (<code>{counters['processed']}/{total_scanned}</code>)\n"
-            f"⏱️ <b>Elapsed:</b> <code>{elapsed_str}</code> • 📡 <b>Scanner:</b> {scan_state}\n\n"
+            f"<b>{header_icon} {DEV_BRAND} • {header_label}</b>\n"
+            f"📚 {html.escape(str(course_name)[:65])} (<code>{course_id}</code>)\n\n"
+            f"📊 [{overall_bar}] <b>{overall_pct:.1f}%</b> (<code>{counters['processed']}/{total_scanned}</code>)\n"
+            f"⏱️ <code>{elapsed_str}</code> • 📡 {scan_state}\n\n"
             f"<blockquote>"
-            f"📖 <b>Subject:</b> {html.escape(str(live_state['subject']))}\n"
-            f"📂 <b>Topic:</b> {html.escape(str(live_state['topic']))}\n"
+            f"📖 <b>Subject:</b> {html.escape(str(live_state['subject'])[:60])}\n"
+            f"📂 <b>Topic:</b> {html.escape(str(live_state['topic'])[:60])}\n"
             f"📌 <b>File:</b> <code>{html.escape(str(live_state['title']))}</code>\n"
             f"{live_state['action']}"
             f"</blockquote>\n\n"
-            f"🎥 <b>Videos:</b> <code>{counters['video']}</code> | "
-            f"📄 <b>PDFs/Quizzes:</b> <code>{counters['pdf']}</code> | "
-            f"❌ <b>Skipped:</b> <code>{counters['failed']}</code>\n"
-            f"🛠️ <i>Developer: <b>{DEV_BRAND}</b></i>"
+            f"🎥 <code>{counters['video']}</code>  •  📄 <code>{counters['pdf']}</code>  •  ❌ <code>{counters['failed']}</code>"
         )
 
     async def render_status_card(force: bool = False):
@@ -960,12 +961,11 @@ async def start_live_stream_batch(
             )
         except RateLimitError as rle:
             err_card = (
-                f"🛑 <b>RATE LIMIT (429) DETECTED — STOPPED SAFELY</b>\n\n"
-                f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                f"<blockquote><b>🛑 RATE LIMIT (429) — PAUSED SAFELY</b></blockquote>\n\n"
+                f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
                 f"⚠️ <b>Reason:</b> {html.escape(str(rle))}\n"
-                f"✅ <b>Saved Progress:</b> {counters['video']} Videos, {counters['pdf']} PDFs/Quizzes uploaded.\n"
-                f"💡 <b>Resume after 1 hr:</b> App select karke <b>▶️ Resume</b> par click karein.\n\n"
-                f"🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+                f"✅ <b>Saved:</b> <code>{counters['video']}</code> Videos • <code>{counters['pdf']}</code> PDFs/Quizzes</blockquote>\n\n"
+                f"💡 <i>Wait ~1 hour, then tap <b>▶️ Resume</b> in My Batches.</i>"
             )
             for target_msg in (status_msg, live_state.get("topic_status_msg")):
                 if target_msg:
@@ -1382,10 +1382,14 @@ async def start_live_stream_batch(
         topic_links = await _build_topic_links_for_batch(bot, course_id, chat_id) if chat_id else []
         if not scheduled:
             try:
-                summary_msg = msg.LAST_BATCH_COMPLETED.format(course_id, course_name, counters["pdf"], counters["video"])
+                summary_msg = msg.LAST_BATCH_COMPLETED.format(
+                    html.escape(str(course_id)),
+                    html.escape(str(course_name)),
+                    counters["pdf"],
+                    counters["video"],
+                )
                 if counters["failed"] > 0 and not force_reupload:
-                    summary_msg += f"\n\n⚠️ <b>Skipped Files (After Auto-Retry):</b> {counters['failed']}"
-                summary_msg += f"\n\n🛠 <i>Developer: <b>{DEV_BRAND}</b></i>"
+                    summary_msg += f"\n\n⚠️ <b>Skipped (after auto-retry):</b> <code>{counters['failed']}</code>"
                 await send_progress_card(
                     bot,
                     int(chat_id),
@@ -1432,9 +1436,9 @@ async def start_live_stream_batch(
                 try:
                     await bot.send_message(
                         int(chat_id),
-                        f"⚠️ <b>Scheduled Auto-Update Finished with Skipped Files</b>\n\n"
-                        f"📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
-                        f"🎥 <b>New Videos:</b> {counters['video']} | 📄 <b>New PDFs:</b> {counters['pdf']} | ❌ <b>Failed:</b> {counters['failed']}",
+                        f"<blockquote><b>⚠️ SCHEDULED SYNC FINISHED WITH SKIPS</b></blockquote>\n\n"
+                        f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                        f"🎥 <b>Videos:</b> <code>{counters['video']}</code> • 📄 <b>PDFs:</b> <code>{counters['pdf']}</code> • ❌ <b>Skipped:</b> <code>{counters['failed']}</code></blockquote>",
                     )
                 except Exception:
                     pass

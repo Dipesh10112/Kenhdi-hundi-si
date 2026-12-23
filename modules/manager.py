@@ -4,6 +4,7 @@ Fixed argument order in save_topic(GROUP_ID, subjectname, forum_id) & duplicate 
 """
 from pyrogram.enums import ChatType, ChatMemberStatus
 from pyrogram.errors import ChatAdminRequired, ChatWriteForbidden
+import html
 from master.database import db_instance
 from logger import LOGGER
 
@@ -43,26 +44,30 @@ async def set_chat(bot, GROUP_ID, editable1):
                 return True
             else:
                 await editable1.edit_text(
-                    "<b>❌ Bot needs admin permissions in the group/channel!</b>"
+                    "<blockquote><b>❌ ADMIN PERMISSION REQUIRED</b></blockquote>\n\n"
+                    "Make sure this bot is an <b>Admin</b> in the target Group or Channel."
                 )
                 return False
         else:
             await editable1.edit_text(
-                "<b>❌ Invalid chat ID. Please provide a valid Group, Supergroup, or Channel ID.</b>"
+                "<blockquote><b>❌ INVALID CHAT ID</b></blockquote>\n\n"
+                "Please provide a valid <b>Group</b>, <b>Supergroup</b>, or <b>Channel ID</b>."
             )
             return False
     except ChatAdminRequired:
         await editable1.edit_text(
-            "<b>❌ Bot needs admin permissions in the group!</b>"
+            "<blockquote><b>❌ ADMIN PERMISSION REQUIRED</b></blockquote>\n\n"
+            "Make sure this bot has <b>Admin</b> permissions in the target chat."
         )
         return False
     except ChatWriteForbidden:
         await editable1.edit_text(
-            "<b>❌ Bot cannot write messages in this group!</b>"
+            "<blockquote><b>❌ WRITE PERMISSION DENIED</b></blockquote>\n\n"
+            "The bot cannot send messages in this group."
         )
         return False
     except Exception as e:
         await editable1.edit_text(
-            f"<b>❌ Error: {e}</b>"
+            f"<blockquote><b>❌ CHAT ACCESS ERROR</b></blockquote>\n\n<code>{html.escape(str(e))}</code>"
         )
         return False

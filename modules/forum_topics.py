@@ -181,11 +181,12 @@ async def _ensure_topic_header_text(
             if cache_key in TOPIC_HEADER_POSTED:
                 return
             lines = [
-                f"📚 <b>Batch:</b> {html.escape(clean_batch)}",
-                f"📂 <b>Topic:</b> {html.escape(clean_topic)}",
+                f"<blockquote><b>📂 {html.escape(clean_topic)}</b>",
+                f"📚 {html.escape(clean_batch)}",
             ]
             if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
-                lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
+                lines.append(f"📖 {html.escape(clean_sub)}")
+            lines[-1] = lines[-1] + "</blockquote>"
             try:
                 sent = await bot.send_message(
                     chat_id=cid,
@@ -205,11 +206,12 @@ async def _ensure_topic_header_text(
             if CHANNEL_LAST_TOPIC.get(channel_key) == norm_topic:
                 return
             lines = [
-                f"📚 <b>Batch:</b> {html.escape(clean_batch)}",
-                f"📂 <b>Topic:</b> {html.escape(clean_topic)}",
+                f"<blockquote><b>📂 {html.escape(clean_topic)}</b>",
+                f"📚 {html.escape(clean_batch)}",
             ]
             if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
-                lines.append(f"📖 <b>Subject:</b> {html.escape(clean_sub)}")
+                lines.append(f"📖 {html.escape(clean_sub)}")
+            lines[-1] = lines[-1] + "</blockquote>"
             try:
                 sent = await bot.send_message(chat_id=cid, text="\n".join(lines))
                 CHANNEL_LAST_TOPIC[channel_key] = norm_topic
@@ -302,8 +304,8 @@ async def _ensure_topic_thumbnail(
         if cache_key in TOPIC_THUMB_POSTED:
             return True
         caption = (
-            f"📚 <b>{html.escape(str(course_name or 'Batch'))}</b>\n"
-            f"🆔 <code>{html.escape(str(course_id))}</code>"
+            f"<blockquote><b>📚 {html.escape(str(course_name or 'Batch'))}</b>\n"
+            f"🆔 <code>{html.escape(str(course_id))}</code></blockquote>"
         )
         try:
             photo_message = None
@@ -417,11 +419,11 @@ async def _notify_failed_file(
     safe_url = html.escape(primary_preview[:85])
 
     alert_text = (
-        f"⚠️ <b>File Skipped (After Auto-Retry)</b>\n"
-        f"🆔 <b>Batch ID:</b> <code>{course_id}</code>\n"
+        f"<blockquote><b>⚠️ FILE SKIPPED (AFTER AUTO-RETRY)</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{course_id}</code>\n"
         f"📄 <b>File:</b> <code>{safe_name}</code>\n"
         f"❌ <b>Reason:</b> {safe_reason}\n"
-        f"🔗 <b>URL:</b> <code>{safe_url}</code>"
+        f"🔗 <b>URL:</b> <code>{safe_url}</code></blockquote>"
     )
     LOGGER.warning(f"[Skipped] Batch={course_id} | {name} | {reason} | URL={primary_preview[:85]}")
     try:

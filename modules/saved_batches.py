@@ -13,8 +13,7 @@ import base64
 import html
 import json
 
-from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as KM
-
+from constant.buttom import KB, KM, edit_ui_message, send_ui_message
 from listener import ListenerCancelled
 from master.database import db_instance
 from modules.appx_master import fetch_batch_subjects
@@ -39,7 +38,7 @@ _BATCH_SUBJECTS_CACHE: dict[tuple[str, str], list[str]] = {}
 
 
 def back_close_keyboard() -> KM:
-    return KM([[KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]])
+    return KM([[KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")]])
 
 
 def can_view_batch(user_id: int, batch_doc: dict | None) -> bool:
@@ -77,17 +76,24 @@ def get_schedule_selector_keyboard(
     for i in range(0, len(SCHEDULE_PRESETS), 3):
         row = []
         for t in SCHEDULE_PRESETS[i : i + 3]:
-            icon = "✅" if cur == t else "⏰"
-            row.append(KB(f"{icon} {t}", callback_data=f"set_sched:{t.replace(':', '')}:{cid}"))
+            is_cur = cur == t
+            icon = "✅" if is_cur else "⏰"
+            row.append(
+                KB(
+                    f"{icon} {t}",
+                    callback_data=f"set_sched:{t.replace(':', '')}:{cid}",
+                    style="success" if is_cur else None,
+                )
+            )
         rows.append(row)
 
-    rows.append([KB("⌨️ Custom Time (HH:MM)", callback_data=f"batch_action:schedule_custom:{cid}")])
+    rows.append([KB("⌨️ Custom Time (HH:MM)", callback_data=f"batch_action:schedule_custom:{cid}", style="primary")])
     if cur:
-        rows.append([KB("🔕 Turn Off Auto-Upload", callback_data=f"set_sched:off:{cid}")])
+        rows.append([KB("🔕 Turn Off Auto-Upload", callback_data=f"set_sched:off:{cid}", style="danger")])
     if include_back:
-        rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}")])
+        rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}", style="primary")])
     else:
-        rows.append([KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")])
+        rows.append([KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")])
     return KM(rows)
 
 
@@ -100,8 +106,8 @@ async def apply_schedule_and_format(
         return (
             False,
             batch_doc.get("time") or None,
-            "❌ <b>Invalid Time Format!</b>\n\n"
-            "24-hour IST format mein bhejein (<code>HH:MM</code>, e.g. <code>21:30</code>) ya band karne ke liye <code>off</code> likhein.",
+            "<blockquote><b>❌ INVALID TIME FORMAT</b></blockquote>\n\n"
+            "Send 24-hour <b>IST</b> time (<code>HH:MM</code>, e.g. <code>21:30</code>) or send <code>off</code> to disable.",
         )
 
     cname = html.escape(str(batch_doc.get("select", "Unknown")))
@@ -109,10 +115,10 @@ async def apply_schedule_and_format(
         return (
             True,
             None,
-            f"🔕 <b>Daily Auto-Upload Disabled!</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-            f"📚 <b>Name:</b> {cname}\n"
-            f"<i>Ab is batch ke liye daily automatic scan nahi chalega.</i>",
+            f"<blockquote><b>🔕 DAILY AUTO-UPLOAD DISABLED</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Batch:</b> {cname}</blockquote>\n\n"
+            f"<i>Daily automatic scans have been turned off for this batch.</i>",
         )
 
     next_run = await get_next_run_time(normalized)
@@ -121,38 +127,41 @@ async def apply_schedule_and_format(
         return (
             True,
             normalized,
-            f"✅ <b>Daily Auto-Upload Set!</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-            f"📚 <b>Name:</b> {cname}\n"
+            f"<blockquote><b>✅ DAILY AUTO-UPLOAD ACTIVE</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Batch:</b> {cname}\n"
             f"⏰ <b>Daily Time:</b> <code>{normalized} IST</code>\n"
-            f"📅 <b>Next Scan & Upload:</b> <code>{next_str}</code>\n\n"
-            f"<i>Rozana isi time par yeh batch scan hoga aur sirf naye lectures/PDFs/quizzes upload honge.</i>",
+            f"📅 <b>Next Run:</b> <code>{next_str}</code></blockquote>\n\n"
+            f"<i>New lectures, PDFs, and quizzes will sync automatically every day.</i>",
         )
 
     return (
         True,
         normalized,
-        f"⚠️ <b>Schedule Time Saved (<code>{normalized} IST</code>), Par Active Nahi Ho Saka!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-        f"📚 <b>Name:</b> {cname}\n"
-        f"<i>Scheduler start karne ke liye batch ka API, Token aur Target Group ID valid hona zaroori hai.</i>",
+        f"<blockquote><b>⚠️ SCHEDULE SAVED (INACTIVE)</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📚 <b>Batch:</b> {cname}\n"
+        f"⏰ <b>Saved Time:</b> <code>{normalized} IST</code></blockquote>\n\n"
+        f"<i>Valid API, Token, and Target Group ID are required to run the scheduler.</i>",
     )
 
 
 async def prompt_custom_schedule(client, message, uid: int, cid: str):
     """Listen for a custom HH:MM IST schedule input or 'off' in chat."""
-    back_markup = KM([[KB("🔙 Back to Auto-Upload", callback_data=f"batch_action:schedule:{cid}")]])
+    back_markup = KM([[KB("🔙 Back to Auto-Upload", callback_data=f"batch_action:schedule:{cid}", style="primary")]])
     try:
         user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
     except ListenerCancelled:
         try:
-            await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+            await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
         except Exception:
             pass
         return
     except asyncio.TimeoutError:
         try:
-            await message.edit_text(
+            await edit_ui_message(
+                client,
+                message,
                 "⏳ <b>Time Input Timed Out!</b>\n\n<i>Dobara try karne ke liye neeche button dabaye.</i>",
                 reply_markup=back_markup,
             )
@@ -168,16 +177,18 @@ async def prompt_custom_schedule(client, message, uid: int, cid: str):
     except Exception:
         pass
     if raw_text.lower() in {"/cancel", "cancel"}:
-        await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
         return
     raw_time = "off" if is_schedule_off(raw_text) else raw_text
     b = await find_batch_by_cid(cid)
     if not can_view_batch(uid, b):
-        await message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+        await edit_ui_message(client, message, "❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
         return
 
     _, new_time, reply_text = await apply_schedule_and_format(client, cid, b, raw_time)
-    await message.edit_text(
+    await edit_ui_message(
+        client,
+        message,
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
     )
@@ -185,18 +196,18 @@ async def prompt_custom_schedule(client, message, uid: int, cid: str):
 
 async def prompt_custom_credit(client, message, uid: int, cid: str):
     """Listen for custom Credit Name (+ optional link) or 'no' for an existing saved batch."""
-    back_markup = KM([[KB("🔙 Back to Batch", callback_data=f"manage_batch:{cid}")]])
+    back_markup = KM([[KB("🔙 Back to Batch", callback_data=f"manage_batch:{cid}", style="primary")]])
     try:
         user_msg = await client.listen(chat_id=message.chat.id, timeout=180)
     except ListenerCancelled:
         try:
-            await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+            await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
         except Exception:
             pass
         return
     except asyncio.TimeoutError:
         try:
-            await message.edit_text("⏳ <b>Credit input timed out!</b>", reply_markup=back_markup)
+            await edit_ui_message(client, message, "⏳ <b>Credit input timed out!</b>", reply_markup=back_markup)
         except Exception:
             pass
         return
@@ -209,22 +220,24 @@ async def prompt_custom_credit(client, message, uid: int, cid: str):
     except Exception:
         pass
     if raw_credit.lower() in {"/cancel", "cancel"}:
-        await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
         return
 
     b = await find_batch_by_cid(cid)
     if not can_view_batch(uid, b):
-        await message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+        await edit_ui_message(client, message, "❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
         return
 
     new_credit = None if raw_credit.lower() in ("", "no", "none", "null") else raw_credit
     await db_instance.update_batch_credit(cid, new_credit)
     disp = format_credit_display(new_credit or "", fallback_label="Your Telegram Name")
-    await message.edit_text(
-        f"✅ <b>Credit Updated!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-        f"🏷 <b>New Credit:</b> {disp}\n\n"
-        f"<i>Ab aage upload hone wale sabhi files ke caption mein yahi naam/link aayega.</i>",
+    await edit_ui_message(
+        client,
+        message,
+        f"<blockquote><b>✅ CREDIT UPDATED</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"🏷 <b>New Credit:</b> {disp}</blockquote>\n\n"
+        f"<i>Upcoming file captions in this batch will show this credit.</i>",
         reply_markup=back_markup,
         disable_web_page_preview=True,
     )
@@ -275,6 +288,7 @@ def build_topics_selector_keyboard(
             KB(
                 "🌐 All Topics ✅" if all_active else "🌐 Select All Topics",
                 callback_data=f"set_subj:all:{cid}",
+                style="success" if all_active else "primary",
             )
         ]
     ]
@@ -288,27 +302,28 @@ def build_topics_selector_keyboard(
 
     for idx in range(start, end):
         sname = subject_names[idx]
-        icon = "✅" if sname.casefold() in selected_cf else "⬜"
+        is_sel = sname.casefold() in selected_cf
+        icon = "✅" if is_sel else "⬜"
         rows.append(
-            [KB(f"{icon} {sname[:48]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}")]
+            [KB(f"{icon} {sname[:48]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}", style="success" if is_sel else None)]
         )
 
     if total_pages > 1:
         nav_row = []
         if safe_page > 0:
-            nav_row.append(KB("⬅️ Prev", callback_data=f"set_subj:p:{safe_page - 1}:{cid}"))
+            nav_row.append(KB("⬅️ Prev", callback_data=f"set_subj:p:{safe_page - 1}:{cid}", style="primary"))
         nav_row.append(KB(f"📄 {safe_page + 1}/{total_pages}", callback_data="noop_subj"))
         if safe_page < total_pages - 1:
-            nav_row.append(KB("Next ➡️", callback_data=f"set_subj:p:{safe_page + 1}:{cid}"))
+            nav_row.append(KB("Next ➡️", callback_data=f"set_subj:p:{safe_page + 1}:{cid}", style="primary"))
         rows.append(nav_row)
 
     rows.append(
         [
-            KB("🔄 Refresh List", callback_data=f"set_subj:r:{cid}"),
+            KB("🔄 Refresh List", callback_data=f"set_subj:r:{cid}", style="primary"),
             KB("⌨️ Manual Input", callback_data=f"batch_action:subjects_custom:{cid}"),
         ]
     )
-    rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}")])
+    rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}", style="primary")])
     return KM(rows)
 
 
@@ -327,37 +342,38 @@ def format_topics_selector_text(
 
     if not subject_names:
         return (
-            f"<b>📚 Select Batch Topics / Subjects</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-            f"📚 <b>Name:</b> {cname}\n"
-            f"📌 <b>Current:</b> {status_line}\n\n"
-            f"⚠️ <i>Live topics list fetch nahi ho saki (token expired ya network error). "
-            f"Aap <b>Refresh List</b> dabaye ya <b>Manual Input</b> / <b>All Topics</b> use karein.</i>"
+            f"<blockquote><b>📚 BATCH TOPICS &amp; SUBJECTS</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Batch:</b> {cname}\n"
+            f"📌 <b>Active:</b> {status_line}</blockquote>\n\n"
+            f"⚠️ <i>Could not fetch live topics right now. Try <b>Refresh List</b>, <b>Manual Input</b>, or <b>All Topics</b>.</i>"
         )
 
     return (
-        f"<b>📚 Select Batch Topics / Subjects</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-        f"📚 <b>Name:</b> {cname}\n"
-        f"📌 <b>Current:</b> {status_line}\n\n"
-        f"<i>Niche kisi bhi topic par tap karke select/unselect karein — yeh Resume aur Auto-Upload dono par turant apply hoga:</i>"
+        f"<blockquote><b>📚 BATCH TOPICS &amp; SUBJECTS</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📚 <b>Batch:</b> {cname}\n"
+        f"📌 <b>Active:</b> {status_line}</blockquote>\n\n"
+        f"<i>Tap topics below to toggle — changes apply immediately to Resume &amp; Auto-Upload:</i>"
     )
 
 
 async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_names: list[str]):
     """Listen for comma-separated topic numbers/names or 'all' for a saved batch."""
-    back_markup = KM([[KB("🔙 Back to Topics", callback_data=f"batch_action:subjects:{cid}")]])
+    back_markup = KM([[KB("🔙 Back to Topics", callback_data=f"batch_action:subjects:{cid}", style="primary")]])
     try:
         user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
     except ListenerCancelled:
         try:
-            await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+            await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
         except Exception:
             pass
         return
     except asyncio.TimeoutError:
         try:
-            await message.edit_text(
+            await edit_ui_message(
+                client,
+                message,
                 "⏳ <b>Topic Input Timed Out!</b>\n\n<i>Dobara try karne ke liye neeche button dabaye.</i>",
                 reply_markup=back_markup,
             )
@@ -373,12 +389,12 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
     except Exception:
         pass
     if raw_text.lower() in {"/cancel", "cancel"}:
-        await message.edit_text("❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
         return
 
     b = await find_batch_by_cid(cid)
     if not can_view_batch(uid, b):
-        await message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+        await edit_ui_message(client, message, "❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
         return
 
     low = raw_text.lower()
@@ -386,7 +402,7 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
     if low not in ("all", "a", "*"):
         tokens = [t.strip() for t in raw_text.split(",") if t.strip()]
         if not tokens:
-            await message.edit_text("❌ <b>Empty selection.</b>", reply_markup=back_markup)
+            await edit_ui_message(client, message, "❌ <b>Empty selection.</b>", reply_markup=back_markup)
             return
         if subject_names and all(t.isdigit() for t in tokens):
             for t in tokens:
@@ -398,12 +414,14 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
             for t in tokens:
                 new_sel.append(by_cf.get(t.casefold(), t))
         if not new_sel:
-            await message.edit_text("❌ <b>No valid topics matched.</b>", reply_markup=back_markup)
+            await edit_ui_message(client, message, "❌ <b>No valid topics matched.</b>", reply_markup=back_markup)
             return
 
     await db_instance.update_batch_subjects(cid, new_sel)
     text = format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, new_sel)
-    await message.edit_text(
+    await edit_ui_message(
+        client,
+        message,
         text,
         reply_markup=build_topics_selector_keyboard(cid, subject_names, new_sel, page=0),
     )
@@ -421,8 +439,11 @@ async def handle_batch_manager(client, query):
     if data == "show_batch_list":
         batches = await db_instance.get_visible_batches(uid, limit=50)
         if not batches:
-            await query.message.edit_text(
-                "📭 <b>No saved batches found.</b>\nClick <b>Select AppX / ClassX App</b> to add one!",
+            await edit_ui_message(
+                client,
+                query.message,
+                "<blockquote><b>📭 NO SAVED BATCHES</b></blockquote>\n\n"
+                "<i>Tap <b>Select AppX / ClassX App</b> on the home menu to add your first batch.</i>",
                 reply_markup=back_close_keyboard(),
             )
             return
@@ -433,12 +454,15 @@ async def handle_batch_manager(client, query):
             cid = b.get("course_id")
             cname = str(b.get("select", "Batch"))[:24]
             sched_tag = " ⏰" if b.get("time") else ""
-            tag = " [UserDel]" if (is_adm and b.get("user_deleted")) else ""
+            tag = " [Del]" if (is_adm and b.get("user_deleted")) else ""
             rows.append([KB(f"📚 [{cid}] {cname}{sched_tag}{tag}", callback_data=f"manage_batch:{cid}")])
-        rows.append([KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")])
+        rows.append([KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")])
 
-        await query.message.edit_text(
-            "<b>📋 Your Saved Batches:</b>\n<i>Select a batch to resume, re-upload, change topics/resolution, stop or delete:</i>",
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>📋 SAVED BATCHES ({len(batches)})</b></blockquote>\n\n"
+            f"<i>Select a batch below to resume, re-upload, edit settings, or stop:</i>",
             reply_markup=KM(rows),
         )
         return
@@ -447,12 +471,12 @@ async def handle_batch_manager(client, query):
         cid = data.split(":", 1)[1]
         b = await find_batch_by_cid(cid)
         if not can_view_batch(uid, b):
-            await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+            await edit_ui_message(client, query.message, "<blockquote><b>❌ BATCH NOT FOUND</b></blockquote>", reply_markup=back_close_keyboard())
             return
 
         cname = html.escape(str(b.get("select", "Unknown")))
         gid = b.get("group_id", "N/A")
-        status = b.get("status", "idle")
+        status = html.escape(str(b.get("status", "idle")))
         res_val = str(b.get("resolution") or "best")
         res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
         sched_val = str(b.get("time") or "").strip()
@@ -462,71 +486,75 @@ async def handle_batch_manager(client, query):
 
         extra_note = ""
         if db_instance.is_admin(uid) and b.get("user_deleted"):
-            extra_note = f"\n👤 <b>User Owner:</b> <code>{b.get('user_id')}</code> <i>(Deleted by User)</i>"
+            extra_note = f"\n👤 <b>Owner:</b> <code>{b.get('user_id')}</code> <i>(Deleted by user)</i>"
 
         text = (
-            f"<b>⚙️ Manage Batch</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-            f"📚 <b>Name:</b> {cname}\n"
-            f"👥 <b>Group ID:</b> <code>{gid}</code>\n"
-            f"🎞 <b>Resolution:</b> {res_label}\n"
+            f"<blockquote><b>⚙️ MANAGE BATCH</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Batch:</b> {cname}\n"
+            f"👥 <b>Target:</b> <code>{gid}</code>\n"
+            f"🎞 <b>Quality:</b> <code>{res_label}</code>\n"
             f"⏰ <b>Auto-Upload:</b> <code>{sched_label}</code>\n"
             f"🗂 <b>Topics:</b> <code>{topics_label}</code>\n"
             f"🏷 <b>Credit:</b> {credit_disp}\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
-            f"{extra_note}"
+            f"{extra_note}</blockquote>"
         )
         buttons = KM(
             [
                 [
-                    KB("▶️ Resume Remaining", callback_data=f"batch_action:resume:{cid}"),
-                    KB("♻️ Full Re-Upload", callback_data=f"batch_action:reupload:{cid}"),
+                    KB("▶️ Resume", callback_data=f"batch_action:resume:{cid}", style="success"),
+                    KB("♻️ Full Re-Upload", callback_data=f"batch_action:reupload:{cid}", style="primary"),
                 ],
                 [
-                    KB("🎞️ Resolution", callback_data=f"batch_action:resolution:{cid}"),
+                    KB("🎞️ Quality", callback_data=f"batch_action:resolution:{cid}"),
                     KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
                 ],
                 [
-                    KB("📚 Topics / Subjects", callback_data=f"batch_action:subjects:{cid}"),
-                    KB("🏷 Credit / Link", callback_data=f"batch_action:credit:{cid}"),
+                    KB("📚 Topics", callback_data=f"batch_action:subjects:{cid}"),
+                    KB("🏷 Credit", callback_data=f"batch_action:credit:{cid}"),
                 ],
                 [
-                    KB("🛑 Stop Batch", callback_data=f"batch_action:stop:{cid}"),
-                    KB("🗑️ Delete Batch", callback_data=f"batch_action:delete:{cid}"),
+                    KB("🛑 Stop", callback_data=f"batch_action:stop:{cid}", style="danger"),
+                    KB("🗑️ Delete", callback_data=f"batch_action:delete:{cid}", style="danger"),
                 ],
-                [KB("🔙 Back to Batches", callback_data="show_batch_list")],
+                [KB("🔙 Back to Batches", callback_data="show_batch_list", style="primary")],
             ]
         )
-        await query.message.edit_text(text, reply_markup=buttons, disable_web_page_preview=True)
+        await edit_ui_message(client, query.message, text, reply_markup=buttons, disable_web_page_preview=True)
         return
 
     if data.startswith("confirm_del:"):
         cid = data.split(":", 1)[1]
         b = await find_batch_by_cid(cid)
         if not can_view_batch(uid, b):
-            await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+            await edit_ui_message(client, query.message, "<blockquote><b>❌ BATCH NOT FOUND</b></blockquote>", reply_markup=back_close_keyboard())
             return
 
         if db_instance.is_admin(uid):
             res = await delete_batch_data(cid, bot=client)
-            await query.message.edit_text(
-                f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
-                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
-                f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
-                f"🪵 <b>Log Cache Cleared:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
-                f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>",
-                reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list")], [KB("🏠 Home", callback_data="home")]]),
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🗑️ BATCH PERMANENTLY DELETED</b></blockquote>\n\n"
+                f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📦 <b>Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
+                f"📄 <b>Upload History:</b> <code>{res['files_cleared']}</code>\n"
+                f"🪵 <b>Log Cache:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
+                f"🗂 <b>Topic Cache:</b> <code>{res['topics_cleared']}</code></blockquote>",
+                reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list", style="primary")], [KB("🏠 Home", callback_data="home", style="primary")]]),
             )
         else:
             request_stop_batch(cid)
             cancel_batch_scheduler(cid)
             await db_instance.soft_delete_batch_for_user(uid, cid)
-            await query.message.edit_text(
-                f"🗑️ <b>Saved Batch Deleted!</b>\n\n"
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🗑️ SAVED BATCH REMOVED</b></blockquote>\n\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                f"<i>Yeh batch ab aapke saved batches, reupload aur list se hata diya gaya hai.</i>",
-                reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list")], [KB("🏠 Home", callback_data="home")]]),
+                f"<i>This batch has been removed from your saved list and schedules.</i>",
+                reply_markup=KM([[KB("🔙 Back to Batches", callback_data="show_batch_list", style="primary")], [KB("🏠 Home", callback_data="home", style="primary")]]),
             )
         return
 
@@ -534,17 +562,19 @@ async def handle_batch_manager(client, query):
         _, action, cid = data.split(":", 2)
         b = await find_batch_by_cid(cid)
         if not can_view_batch(uid, b):
-            await query.message.edit_text("❌ <b>Batch not found.</b>", reply_markup=back_close_keyboard())
+            await edit_ui_message(client, query.message, "<blockquote><b>❌ BATCH NOT FOUND</b></blockquote>", reply_markup=back_close_keyboard())
             return
 
         if action == "resolution":
             cur_res = str(b.get("resolution") or "best")
             cur_label = "Best (Auto)" if cur_res == "best" else f"{cur_res}p"
-            await query.message.edit_text(
-                f"<b>🎞 Change Video Resolution</b>\n\n"
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🎞 VIDEO QUALITY</b></blockquote>\n\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
                 f"📌 <b>Current:</b> <code>{cur_label}</code>\n\n"
-                f"<i>Select a resolution below (applies to upcoming videos immediately):</i>",
+                f"<i>Select preferred quality for upcoming videos:</i>",
                 reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
             )
             return
@@ -552,12 +582,14 @@ async def handle_batch_manager(client, query):
         if action == "schedule":
             cur_sched = str(b.get("time") or "").strip() or None
             cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
-            await query.message.edit_text(
-                f"<b>⏰ Daily Auto-Upload Schedule</b>\n\n"
-                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                f"📚 <b>Name:</b> {html.escape(str(b.get('select', 'Unknown')))}\n"
-                f"📌 <b>Current Schedule:</b> <code>{cur_label}</code>\n\n"
-                f"<i>Koi ek daily IST time chunein ya Custom Time par tap karein — usi time par naye lectures, PDFs & quizzes scan hokar automatically upload ho jayenge:</i>",
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>⏰ DAILY AUTO-UPLOAD SCHEDULE</b></blockquote>\n\n"
+                f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📚 <b>Batch:</b> {html.escape(str(b.get('select', 'Unknown')))}\n"
+                f"📌 <b>Current:</b> <code>{cur_label}</code></blockquote>\n\n"
+                f"<i>Choose an IST preset or enter a custom time to auto-sync new classes daily:</i>",
                 reply_markup=get_schedule_selector_keyboard(cid, current_time=cur_sched, include_back=True),
             )
             return
@@ -565,24 +597,27 @@ async def handle_batch_manager(client, query):
         if action == "schedule_custom":
             cur_sched = str(b.get("time") or "").strip() or None
             cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
-            await query.message.edit_text(
-                f"<b>⌨️ Enter Custom Daily Auto-Upload Time (IST)</b>\n\n"
-                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                f"📌 <b>Current:</b> <code>{cur_label}</code>\n\n"
-                f"Send daily check time in 24-hour <code>HH:MM</code> format (e.g. <code>21:30</code> or <code>07:15</code>),\n"
-                f"ya band karne ke liye <code>off</code> bhejein <i>(120s timeout)</i>:",
-                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:schedule:{cid}")]]),
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>⌨️ CUSTOM DAILY SCHEDULE (IST)</b></blockquote>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code> • 📌 <b>Current:</b> <code>{cur_label}</code>\n\n"
+                f"Send 24-hour <code>HH:MM</code> (e.g. <code>21:30</code>) or <code>off</code> to disable <i>(120s timeout)</i>:",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:schedule:{cid}", style="danger")]]),
             )
             asyncio.create_task(prompt_custom_schedule(client, query.message, uid, cid))
             return
 
         if action == "subjects":
             await query.message.edit_text(
-                f"⏳ <b>Loading topics/subjects for Batch <code>{cid}</code>...</b>"
+                f"<blockquote><b>⏳ LOADING TOPICS...</b></blockquote>\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>"
             )
             subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
             cur_sel = b.get("selected_subjects") or []
-            await query.message.edit_text(
+            await edit_ui_message(
+                client,
+                query.message,
                 format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
                 reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0),
             )
@@ -593,31 +628,34 @@ async def handle_batch_manager(client, query):
             numbered = (
                 "\n".join(f"<code>{i + 1}.</code> {html.escape(s)}" for i, s in enumerate(subject_names[:40]))
                 if subject_names
-                else "<i>(Live list unavailable — exact topic names comma se separate karke bhejein)</i>"
+                else "<i>(Live list unavailable — send exact topic names separated by commas)</i>"
             )
-            await query.message.edit_text(
-                f"<b>⌨️ Custom Topics / Subjects Selection</b>\n\n"
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>⌨️ CUSTOM TOPIC SELECTION</b></blockquote>\n\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n\n"
-                f"{numbered}\n\n"
-                f"Numbers (e.g. <code>1,3</code>), exact names comma se separate karke bhejein, ya sab select karne ke liye <code>all</code> bhejein <i>(120s timeout)</i>:",
-                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}")]]),
+                f"<blockquote>{numbered}</blockquote>\n\n"
+                f"Send numbers (e.g. <code>1,3</code>), comma-separated names, or <code>all</code> <i>(120s timeout)</i>:",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}", style="danger")]]),
             )
             asyncio.create_task(prompt_custom_subjects(client, query.message, uid, cid, subject_names))
             return
 
         if action == "credit":
             cur_disp = format_credit_display(b.get("credit") or "", fallback_label="Your Telegram Name")
-            await query.message.edit_text(
-                f"<b>🏷 Edit Credit Name &amp; Link</b>\n\n"
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🏷 EDIT CAPTION CREDIT</b></blockquote>\n\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                f"📌 <b>Current Credit:</b> {cur_disp}\n\n"
-                f"Apna naam (aur optional link) bhejein:\n"
-                f"• <code>My Name</code> — Sirf naam\n"
-                f"• <code>My Name | https://t.me/MyChannel</code> — Naam + Link\n"
-                f"• <code>My Name | @MyChannel</code> — Naam + Username link\n"
-                f"• Ya Telegram formatting se text par link lagakar bhejein\n\n"
-                f"<i><code>no</code> bhejne par aapka Telegram name use hoga (Cancel: /cancel).</i>",
-                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"manage_batch:{cid}")]]),
+                f"📌 <b>Current:</b> {cur_disp}\n\n"
+                f"<blockquote>• <code>My Name</code> — Plain name\n"
+                f"• <code>My Name | https://t.me/Channel</code> — Name + Link\n"
+                f"• <code>My Name | @Channel</code> — Name + Username\n"
+                f"• Or send hyperlinked text directly</blockquote>\n\n"
+                f"<i>Send <code>no</code> to use your Telegram name, or <code>/cancel</code> to abort.</i>",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"manage_batch:{cid}", style="danger")]]),
                 disable_web_page_preview=True,
             )
             asyncio.create_task(prompt_custom_credit(client, query.message, uid, cid))
@@ -627,24 +665,26 @@ async def handle_batch_manager(client, query):
             cname = html.escape(str(b.get("select", "Unknown")))
             if db_instance.is_admin(uid):
                 warn_txt = (
-                    f"⚠️ <b>Permanent Delete Confirmation (Admin)</b>\n\n"
-                    f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                    f"📚 <b>Name:</b> {cname}\n\n"
-                    f"<i>Isse yeh batch sab jagah se (Admin, User, Upload History & Topic Cache) permanently delete ho jayega!</i>"
+                    f"<blockquote><b>⚠️ CONFIRM PERMANENT DELETE (ADMIN)</b></blockquote>\n\n"
+                    f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                    f"📚 <b>Batch:</b> {cname}</blockquote>\n\n"
+                    f"<i>This will permanently wipe configs, upload history, log cache, and topic mappings.</i>"
                 )
             else:
                 warn_txt = (
-                    f"⚠️ <b>Delete Batch Confirmation</b>\n\n"
-                    f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-                    f"📚 <b>Name:</b> {cname}\n\n"
-                    f"<i>Kya aap is batch ko apne saved batches se delete karna chahte hain?</i>"
+                    f"<blockquote><b>⚠️ CONFIRM DELETE BATCH</b></blockquote>\n\n"
+                    f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                    f"📚 <b>Batch:</b> {cname}</blockquote>\n\n"
+                    f"<i>Remove this batch from your saved list and active schedules?</i>"
                 )
-            await query.message.edit_text(
+            await edit_ui_message(
+                client,
+                query.message,
                 warn_txt,
                 reply_markup=KM(
                     [
-                        [KB("🗑️ Yes, Delete Batch", callback_data=f"confirm_del:{cid}")],
-                        [KB("🔙 Cancel", callback_data=f"manage_batch:{cid}")],
+                        [KB("🗑️ Yes, Delete", callback_data=f"confirm_del:{cid}", style="danger")],
+                        [KB("🔙 Cancel", callback_data=f"manage_batch:{cid}", style="primary")],
                     ]
                 ),
             )
@@ -652,15 +692,19 @@ async def handle_batch_manager(client, query):
 
         if action == "stop":
             await stop_and_cleanup_batch(cid, user_id=uid)
-            await query.message.edit_text(
-                f"🛑 <b>Batch <code>{cid}</code> Stopped &amp; Removed from Active Queue!</b>",
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🛑 BATCH STOPPED</b></blockquote>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"<i>Active download &amp; progress cards removed from queue.</i>",
                 reply_markup=back_close_keyboard(),
             )
             return
 
         if action in ("resume", "reupload"):
             if cid in ACTIVE_BATCHES:
-                await query.message.edit_text(f"⚠️ <b>Batch <code>{cid}</code> is already running!</b>")
+                await query.message.edit_text(f"<blockquote><b>⚠️ ALREADY RUNNING</b>\nBatch <code>{cid}</code> is currently active.</blockquote>")
                 return
 
             api_base = b.get("api", "")
@@ -668,8 +712,12 @@ async def handle_batch_manager(client, query):
             userid = str(b.get("userid") or extract_userid_from_jwt(token))
             force_reup = action == "reupload"
 
-            await query.message.edit_text(
-                f"⚡ <b>{'Full Re-Upload' if force_reup else 'Resume'} Started for Batch <code>{cid}</code>!</b>",
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>{'♻️ FULL RE-UPLOAD' if force_reup else '▶️ RESUME'} STARTED</b></blockquote>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"<i>Live progress will appear in your target group shortly.</i>",
                 reply_markup=back_close_keyboard(),
             )
             asyncio.create_task(
@@ -684,7 +732,7 @@ async def handle_batch_manager(client, query):
             )
 
 
-async def handle_set_resolution(query):
+async def handle_set_resolution(query, client=None):
     """Handle set_res:<res>:<cid> inline selection."""
     _, res_val, cid = query.data.split(":", 2)
     b = await find_batch_by_cid(cid)
@@ -695,11 +743,14 @@ async def handle_set_resolution(query):
     await db_instance.update_batch_resolution(cid, res_val)
     res_label = "Best (Auto)" if res_val == "best" else f"{res_val}p"
     await query.answer(f"✅ Resolution set to {res_label}!", show_alert=False)
-    await query.message.edit_text(
-        f"✅ <b>Video Resolution Updated!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-        f"🎞 <b>Selected Resolution:</b> <code>{res_label}</code>\n\n"
-        f"<i>All upcoming videos in this batch will use this resolution.</i>",
+    bot_cli = client or getattr(query, "_client", None)
+    await edit_ui_message(
+        bot_cli,
+        query.message,
+        f"<blockquote><b>✅ QUALITY UPDATED</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"🎞 <b>Resolution:</b> <code>{res_label}</code></blockquote>\n\n"
+        f"<i>All upcoming videos in this batch will download at this quality.</i>",
         reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
     )
 
@@ -724,13 +775,15 @@ async def handle_set_schedule(client, query):
     if not ok:
         toast = "❌ Invalid time format"
     await query.answer(toast, show_alert=False)
-    await query.message.edit_text(
+    await edit_ui_message(
+        client,
+        query.message,
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
     )
 
 
-async def handle_set_subjects(query):
+async def handle_set_subjects(query, client=None):
     """Handle set_subj:* inline toggles, pagination, reset & live refresh."""
     if query.data == "noop_subj":
         await query.answer()
@@ -746,11 +799,14 @@ async def handle_set_subjects(query):
         await query.answer("❌ Batch not found.", show_alert=True)
         return
 
+    bot_cli = client or getattr(query, "_client", None)
     if sub_action == "r":
         await query.answer("🔄 Refreshing topics list...", show_alert=False)
         subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
         cur_sel = b.get("selected_subjects") or []
-        await query.message.edit_text(
+        await edit_ui_message(
+            bot_cli,
+            query.message,
             format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
             reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0),
         )
@@ -788,7 +844,9 @@ async def handle_set_subjects(query):
     else:
         await query.answer()
 
-    await query.message.edit_text(
+    await edit_ui_message(
+        bot_cli,
+        query.message,
         format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
         reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=safe_page),
     )
@@ -808,18 +866,17 @@ async def handle_reupload_command(client, message):
             return
 
         lines = [
-            "<b>♻️ Re-Upload / Recover Batch Lectures</b>\n",
-            "<i>Re-send all lectures (including already uploaded ones) to the same or a new group:</i>\n",
+            "<blockquote><b>♻️ RE-UPLOAD &amp; RECOVERY</b></blockquote>\n",
+            "<i>Re-send saved batches to the same group or forward to a new one:</i>\n",
         ]
         for b in batches:
             cid = b.get("course_id", "N/A")
             cname = html.escape(str(b.get("select", "Unknown"))[:35])
             gid = b.get("group_id", "N/A")
-            tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
-            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (Group: <code>{gid}</code>){tag}")
+            tag = " <i>[Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
+            lines.append(f"• <code>/reupload {cid}</code> — <b>{cname}</b> (<code>{gid}</code>){tag}")
 
-        lines.append("\n💡 <b>Send to a new group:</b>\n<code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code>")
-        lines.append("\n🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>")
+        lines.append("\n<blockquote>💡 <b>Forward to a new group:</b>\n<code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code></blockquote>")
         await message.reply_text("\n".join(lines))
         return
 
@@ -828,13 +885,14 @@ async def handle_reupload_command(client, message):
 
     if cid in ACTIVE_BATCHES:
         await message.reply_text(
-            f"⚠️ Batch <code>{cid}</code> is currently running!\nUse <code>/stop {cid}</code> first."
+            f"<blockquote><b>⚠️ BATCH CURRENTLY ACTIVE</b></blockquote>\n\n"
+            f"Batch <code>{cid}</code> is already running. Run <code>/stop {cid}</code> first."
         )
         return
 
     batch_doc = await find_batch_by_cid(cid)
     if not can_view_batch(uid, batch_doc):
-        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
+        await message.reply_text(f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{cid}</code> is not in your saved batches.</blockquote>")
         return
 
     query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
@@ -852,7 +910,7 @@ async def handle_reupload_command(client, message):
     userid = str(batch_doc.get("userid") or extract_userid_from_jwt(token))
 
     if not (api_base and token):
-        await message.reply_text(f"❌ <b>Missing API or Token for Batch <code>{cid}</code>.</b>")
+        await message.reply_text(f"<blockquote><b>❌ MISSING CREDENTIALS</b>\nMissing API or Token for Batch <code>{cid}</code>.</blockquote>")
         return
 
     course_name = html.escape(str(batch_doc.get("select", "Unknown")))
@@ -861,12 +919,11 @@ async def handle_reupload_command(client, message):
     )
 
     await message.reply_text(
-        f"♻️ <b>Full Re-Upload Started!</b>\n\n"
-        f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"<blockquote><b>♻️ FULL RE-UPLOAD STARTED</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📚 <b>Batch:</b> {course_name}\n"
-        f"👥 <b>Target Group:</b> <code>{target_group}</code>\n"
-        f"⚡ <b>Mode:</b> Instant Log-Cache Forward + Live Fallback\n\n"
-        f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
+        f"👥 <b>Target:</b> <code>{target_group}</code>\n"
+        f"⚡ <b>Mode:</b> Log-Cache Forward + Live Fallback</blockquote>"
     )
 
     asyncio.create_task(
@@ -888,42 +945,42 @@ async def handle_delbatch_command(client, message):
     if len(parts) < 2 or not parts[1].strip():
         batches = await db_instance.get_visible_batches(uid, limit=50)
         lines = [
-            "⚠️ <b>Usage:</b> <code>/delbatch &lt;batch_id&gt;</code>\n",
-            "<i>Isse batch aapke saved batches se delete ho jayega (Admin ke liye permanent delete hoga).</i>\n",
+            "<blockquote><b>🗑️ DELETE SAVED BATCH</b></blockquote>\n",
+            "<b>Usage:</b> <code>/delbatch &lt;batch_id&gt;</code>\n",
         ]
         if batches:
-            lines.append("<b>📋 Saved Batches:</b>")
+            lines.append("<b>📋 Your Batches</b>")
             for b in batches:
                 cid = b.get("course_id", "N/A")
                 cname = html.escape(str(b.get("select", "Unknown"))[:35])
-                tag = " <i>[User Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
+                tag = " <i>[Deleted]</i>" if (db_instance.is_admin(uid) and b.get("user_deleted")) else ""
                 lines.append(f"• <code>/delbatch {cid}</code> — <b>{cname}</b>{tag}")
         return await message.reply_text("\n".join(lines))
 
     batch_id = parts[1].strip()
     batch_doc = await find_batch_by_cid(batch_id)
     if not can_view_batch(uid, batch_doc):
-        return await message.reply_text(f"❌ <b>Batch ID <code>{batch_id}</code> not found in your saved batches.</b>")
+        return await message.reply_text(f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{batch_id}</code> is not in your saved batches.</blockquote>")
 
     if db_instance.is_admin(uid):
         res = await delete_batch_data(batch_id, bot=client)
         await message.reply_text(
-            f"🗑️ <b>Batch Permanently Deleted Everywhere!</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
-            f"📦 <b>Batch Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
-            f"📄 <b>Upload History Cleared:</b> <code>{res['files_cleared']}</code>\n"
-            f"🪵 <b>Log Cache Cleared:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
-            f"🗂 <b>Topic Cache Cleared:</b> <code>{res['topics_cleared']}</code>\n\n"
-            f"✅ <i>Ab yeh batch Admin aur sabhi Users ke paas se (DB records) hat gaya hai; Telegram Log Group ke messages/topics safe hain.</i>"
+            f"<blockquote><b>🗑️ BATCH PERMANENTLY DELETED</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
+            f"📦 <b>Configs Removed:</b> <code>{res['batches_deleted']}</code>\n"
+            f"📄 <b>Upload History:</b> <code>{res['files_cleared']}</code>\n"
+            f"🪵 <b>Log Cache:</b> <code>{res.get('msg_logs_cleared', 0)}</code>\n"
+            f"🗂 <b>Topic Cache:</b> <code>{res['topics_cleared']}</code></blockquote>\n\n"
+            f"✅ <i>All database records removed (Telegram Log Group media preserved).</i>"
         )
     else:
         request_stop_batch(batch_id)
         cancel_batch_scheduler(batch_id)
         await db_instance.soft_delete_batch_for_user(uid, batch_id)
         await message.reply_text(
-            f"🗑️ <b>Batch Deleted!</b>\n\n"
+            f"<blockquote><b>🗑️ SAVED BATCH REMOVED</b></blockquote>\n\n"
             f"🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
-            f"✅ <i>Yeh batch aapke saved batches, reupload aur sabhi user lists se hata diya gaya hai.</i>"
+            f"<i>Removed from your saved batches, schedules, and re-upload lists.</i>"
         )
 
 
@@ -935,56 +992,61 @@ async def handle_autoupload_command(client, message):
     if len(parts) < 2 or not parts[1].strip():
         batches = await db_instance.get_visible_batches(uid, limit=50)
         if not batches:
-            await message.reply_text("📭 <b>No saved batches found in database.</b>")
+            await message.reply_text("<blockquote><b>📭 NO SAVED BATCHES</b>\n<i>No saved batches found in database.</i></blockquote>")
             return
 
         lines = [
-            "<b>⏰ Daily Auto-Upload Scheduler</b>\n",
-            "<i>Pehle se uploaded batches par daily auto-scan & upload set/update karein:</i>\n",
+            "<blockquote><b>⏰ DAILY AUTO-UPLOAD SCHEDULER</b></blockquote>\n",
+            "<i>Configure daily IST auto-sync on any saved batch:</i>\n",
         ]
         for b in batches:
             cid = b.get("course_id", "N/A")
             cname = html.escape(str(b.get("select", "Unknown"))[:32])
             sched_val = str(b.get("time") or "").strip()
-            sched_badge = f"⏰ <code>{sched_val} IST</code>" if sched_val else "⚪ <i>Not Set</i>"
+            sched_badge = f"⏰ <code>{sched_val} IST</code>" if sched_val else "⚪ <i>Off</i>"
             lines.append(f"• <code>{cid}</code> — <b>{cname}</b> ({sched_badge})")
 
         lines.append(
-            "\n💡 <b>Usage:</b>\n"
-            "• <code>/autoupload &lt;batch_id&gt; 21:30</code> — Daily IST time set karein\n"
-            "• <code>/autoupload &lt;batch_id&gt; off</code> — Auto-upload band karein\n"
-            "• <code>/autoupload &lt;batch_id&gt;</code> — Preset buttons kholein"
+            "\n<blockquote>💡 <b>Commands</b>\n"
+            "• <code>/autoupload &lt;batch_id&gt; 21:30</code> — Set daily time\n"
+            "• <code>/autoupload &lt;batch_id&gt; off</code> — Turn off\n"
+            "• <code>/autoupload &lt;batch_id&gt;</code> — Open time buttons</blockquote>"
         )
-        await message.reply_text(
+        await send_ui_message(
+            client,
+            message,
             "\n".join(lines),
-            reply_markup=KM([[KB("📋 My Batches", callback_data="show_batch_list")]]),
+            reply_markup=KM([[KB("📋 My Batches", callback_data="show_batch_list", style="success")]]),
         )
         return
 
     cid = parts[1].strip()
     batch_doc = await find_batch_by_cid(cid)
     if not can_view_batch(uid, batch_doc):
-        await message.reply_text(f"❌ <b>Batch ID <code>{cid}</code> not found in your saved batches.</b>")
+        await message.reply_text(f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{cid}</code> is not in your saved batches.</blockquote>")
         return
 
     cur_sched = str(batch_doc.get("time") or "").strip() or None
     if len(parts) < 3 or not parts[2].strip():
         cur_label = f"{cur_sched} IST" if cur_sched else "Not Set"
         cname = html.escape(str(batch_doc.get("select", "Unknown")))
-        await message.reply_text(
-            f"<b>⏰ Set Daily Auto-Upload Schedule</b>\n\n"
-            f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
-            f"📚 <b>Name:</b> {cname}\n"
-            f"📌 <b>Current Schedule:</b> <code>{cur_label}</code>\n\n"
-            f"<i>Neeche se daily IST time select karein, Custom Time bhejein, ya command use karein:</i>\n"
-            f"<code>/autoupload {cid} 21:30</code>",
+        await send_ui_message(
+            client,
+            message,
+            f"<blockquote><b>⏰ DAILY AUTO-UPLOAD</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📚 <b>Batch:</b> {cname}\n"
+            f"📌 <b>Current:</b> <code>{cur_label}</code></blockquote>\n\n"
+            f"<i>Pick an IST preset below or run:</i> <code>/autoupload {cid} 21:30</code>",
             reply_markup=get_schedule_selector_keyboard(cid, current_time=cur_sched, include_back=True),
         )
         return
 
     raw_time = parts[2].strip()
     _, new_time, reply_text = await apply_schedule_and_format(client, cid, batch_doc, raw_time)
-    await message.reply_text(
+    await send_ui_message(
+        client,
+        message,
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
     )

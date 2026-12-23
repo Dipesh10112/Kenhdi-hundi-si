@@ -10,10 +10,9 @@ import time
 from datetime import datetime
 
 import pytz
-from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as KM
-
 from config import Config
 from constant import msg
+from constant.buttom import KB, KM
 from logger import LOGGER
 from modules.thumbnails import _download_image_as_jpeg
 
@@ -47,11 +46,11 @@ def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include
     cid = str(course_id)
     rows = [
         [
-            KB("🎬 Best (Auto)", callback_data=f"{prefix}:best:{cid}"),
-            KB("📺 1080p", callback_data=f"{prefix}:1080:{cid}"),
+            KB("🎬 Best (Auto)", callback_data=f"{prefix}:best:{cid}", style="success"),
+            KB("📺 1080p", callback_data=f"{prefix}:1080:{cid}", style="primary"),
         ],
         [
-            KB("📺 720p", callback_data=f"{prefix}:720:{cid}"),
+            KB("📺 720p", callback_data=f"{prefix}:720:{cid}", style="primary"),
             KB("📱 480p", callback_data=f"{prefix}:480:{cid}"),
         ],
         [
@@ -60,7 +59,7 @@ def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include
         ],
     ]
     if include_back:
-        rows.append([KB("🔙 Back", callback_data=f"manage_batch:{cid}")])
+        rows.append([KB("🔙 Back", callback_data=f"manage_batch:{cid}", style="primary")])
     return KM(rows)
 
 
@@ -362,9 +361,8 @@ def _format_scheduled_update_banner() -> str:
     """Build the clean IST date banner posted before newly uploaded scheduled classes."""
     now_ist = datetime.now(IST)
     return (
-        "🤖 <b>Today's Classes Updated Successfully</b> 📥\n"
-        "━━━━━━━━━━━━━━━\n"
-        f"📅 {now_ist.strftime('%A, %d %B %Y • %I:%M %p')}"
+        "<blockquote><b>📥 TODAY'S CLASSES UPDATED</b>\n"
+        f"📅 <i>{now_ist.strftime('%A, %d %B %Y • %I:%M %p')}</i></blockquote>"
     )
 
 
@@ -373,9 +371,8 @@ def _format_no_classes_today_banner() -> str:
     now_ist = datetime.now(IST)
     date_str = f"{now_ist.strftime('%A')}, {now_ist.day} {now_ist.strftime('%B %Y • %I:%M %p')}"
     return (
-        "<blockquote><b>📢 No Classes Today!</b></blockquote>\n\n"
-        "Take this time to relax or revise a bit. 🌱 💪✨\n\n"
-        "_________________________\n\n"
+        "<blockquote><b>📢 NO CLASSES TODAY</b></blockquote>\n\n"
+        "Take this time to relax or revise earlier topics. 🌱✨\n\n"
         f"<blockquote>📅 <i>{date_str}</i></blockquote>"
     )
 
@@ -407,12 +404,12 @@ def _format_batch_topics_index_messages(
     safe_course = html.escape(str(course_name or "Batch"))
     safe_cid = html.escape(str(course_id or ""))
     header = (
-        f"<blockquote><b>{html.escape(heading)} ({len(link_lines)})</b></blockquote>\n"
-        f"📚 <b>Batch:</b> {safe_course} (<code>{safe_cid}</code>)\n\n"
+        f"<blockquote><b>{html.escape(heading)} ({len(link_lines)})</b>\n"
+        f"📚 {safe_course} (<code>{safe_cid}</code>)</blockquote>\n\n"
     )
     cont_header = (
-        f"<blockquote><b>{html.escape(heading)} (Cont.)</b></blockquote>\n"
-        f"📚 <b>Batch:</b> {safe_course} (<code>{safe_cid}</code>)\n\n"
+        f"<blockquote><b>{html.escape(heading)} (Cont.)</b>\n"
+        f"📚 {safe_course} (<code>{safe_cid}</code>)</blockquote>\n\n"
     )
 
     chunks: list[str] = []
@@ -450,7 +447,7 @@ def _format_scheduled_classes_summary_banner(
     if len(added_items) > 35:
         lines.append(f"<i>...and {len(added_items) - 35} more file(s)</i>")
     if failed_count > 0:
-        lines.append(f"\n⚠️ <b>Skipped:</b> {failed_count}")
+        lines.append(f"\n⚠️ <b>Skipped:</b> <code>{failed_count}</code>")
     body = "\n".join(lines)
 
     topic_block = ""
@@ -458,16 +455,17 @@ def _format_scheduled_classes_summary_banner(
         t_lines = _build_topic_link_lines(topic_links)
         if t_lines:
             candidate_block = (
-                f"\n\n📂 <b>Batch Topics ({len(t_lines)}):</b>\n"
+                "\n\n<blockquote expandable>"
+                f"📂 <b>Batch Topics ({len(t_lines)})</b>\n"
                 + "\n".join(t_lines)
+                + "</blockquote>"
             )
             if len(body) + len(candidate_block) + len(date_str) + 120 <= 3900:
                 topic_block = candidate_block
 
     return (
-        f"<blockquote><b>📢 Today's New Updates ({len(added_items)})</b></blockquote>\n\n"
+        f"<blockquote><b>📢 TODAY'S NEW UPDATES ({len(added_items)})</b></blockquote>\n\n"
         f"{body}{topic_block}\n\n"
-        "_________________________\n\n"
         f"<blockquote>📅 <i>{date_str}</i></blockquote>"
     )
 

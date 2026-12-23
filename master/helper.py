@@ -390,7 +390,7 @@ async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float,
                 pulse_step = (pulse_step % 11) + 1
                 pulse_bar = "█" * pulse_step + "░" * (12 - pulse_step)
                 await progress_cb(
-                    f"⬇️ <b>Downloading Video (16x):</b> [{pulse_bar}] <b>Live</b>\n"
+                    f"⬇️ <b>Video (16x):</b> [{pulse_bar}] <b>Live</b>\n"
                     f"📦 <code>{_format_bytes(total_size)}</code> • ⚡ <code>{_format_bytes(speed)}/s</code>"
                 )
         except Exception:
@@ -963,8 +963,8 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
                 eta_s = max(0, int((total - current) / max(speed, 1.0))) if total else 0
                 bar = _make_bar(pct)
                 await progress_cb(
-                    f"⬆️ <b>Uploading Video:</b> [{bar}] <b>{pct:.1f}%</b>\n"
-                    f"📦 <code>{_format_bytes(current)} / {_format_bytes(total)}</code> • ⚡ <code>{_format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
+                    f"⬆️ <b>Uploading:</b> [{bar}] <b>{pct:.1f}%</b> • <code>{_format_bytes(current)}/{_format_bytes(total)}</code>\n"
+                    f"⚡ <code>{_format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
                 )
 
         # Upload the original media into the LOG GROUP first, then copy it to the main group.

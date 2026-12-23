@@ -30,10 +30,10 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.handlers import CallbackQueryHandler
-from pyrogram.types import InlineKeyboardButton as KB, InlineKeyboardMarkup as KM
 
 from config import Config
 from constant import msg
+from constant.buttom import KB, KM, edit_ui_message, send_ui_message
 from listener import ListenerCancelled, register_waiter, unregister_waiter
 from logger import LOGGER
 from master.database import db_instance
@@ -609,7 +609,8 @@ async def set_chat(bot, GROUP_ID, editable1):
         chat = await bot.get_chat(int(GROUP_ID))
         if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
             await editable1.edit_text(
-                "<b>❌ Invalid chat ID. Please provide a valid Group, Supergroup, or Channel ID.</b>"
+                "<blockquote><b>❌ INVALID CHAT ID</b></blockquote>\n\n"
+                "Please provide a valid <b>Group</b>, <b>Supergroup</b>, or <b>Channel ID</b>."
             )
             return False
 
@@ -621,11 +622,12 @@ async def set_chat(bot, GROUP_ID, editable1):
             return True
 
         await editable1.edit_text(
-            "<b>❌ Bot needs admin permissions in the group/channel!</b>"
+            "<blockquote><b>❌ ADMIN PERMISSION REQUIRED</b></blockquote>\n\n"
+            "Make sure this bot is an <b>Admin</b> in the target Group or Channel."
         )
         return False
     except Exception as e:
-        await editable1.edit_text(f"<b>❌ Error setting chat: {e}</b>")
+        await editable1.edit_text(f"<blockquote><b>❌ CHAT ACCESS ERROR</b></blockquote>\n\n<code>{html.escape(str(e))}</code>")
         return False
 
 # ==========================================================================
@@ -2549,25 +2551,26 @@ async def add_batch(bot, m, api, app_name):
             )
             saved_label = saved_login.get("login_label") or f"User ID: {saved_uid}"
             prompt_text = (
-                f"🔐 <b>Saved Login Found for {html.escape(str(app_name))}!</b>\n\n"
-                f"👤 <b>Account:</b> <code>{html.escape(str(saved_label))}</code>\n"
-                f"🆔 <b>User ID:</b> <code>{saved_uid}</code>\n\n"
-                f"<i>Kya aap isi saved login ko use karna chahte hain, remove karna chahte hain, ya naya account login karna chahte hain?</i>"
+                f"<blockquote><b>🔐 SAVED LOGIN FOUND</b>\n"
+                f"📱 <b>App:</b> {html.escape(str(app_name))}</blockquote>\n\n"
+                f"<blockquote>👤 <b>Account:</b> <code>{html.escape(str(saved_label))}</code>\n"
+                f"🆔 <b>User ID:</b> <code>{saved_uid}</code></blockquote>\n\n"
+                f"<i>Reuse this saved session, remove it, or sign in with a new account:</i>"
             )
             kb = KM(
                 [
-                    [KB("✅ Use Saved Login", callback_data="slogin:use")],
+                    [KB("✅ Use Saved Login", callback_data="slogin:use", style="success")],
                     [
-                        KB("🗑️ Remove Login", callback_data="slogin:remove"),
-                        KB("➕ New Login", callback_data="slogin:new"),
+                        KB("🗑️ Remove Login", callback_data="slogin:remove", style="danger"),
+                        KB("➕ New Login", callback_data="slogin:new", style="primary"),
                     ],
-                    [KB("❌ Cancel", callback_data="slogin:cancel")],
+                    [KB("❌ Cancel", callback_data="slogin:cancel", style="danger")],
                 ]
             )
             editable = (
-                await m.reply_text(prompt_text, reply_markup=kb)
+                await send_ui_message(bot, m, prompt_text, reply_markup=kb)
                 if hasattr(m, "reply_text")
-                else await m.edit_text(prompt_text, reply_markup=kb)
+                else await edit_ui_message(bot, m, prompt_text, reply_markup=kb)
             )
             active_editable = editable
 
@@ -2578,7 +2581,8 @@ async def add_batch(bot, m, api, app_name):
                 raise ListenerCancelled()
             if not choice:
                 await editable.edit_text(
-                    "<b>⏰ Login selection timeout. Please try again.</b>"
+                    "<blockquote><b>⏰ LOGIN PROMPT TIMED OUT</b></blockquote>\n"
+                    "<i>Tap your app from /start to try again.</i>"
                 )
                 return
 
@@ -2587,12 +2591,12 @@ async def add_batch(bot, m, api, app_name):
                 userid = saved_login.get("userid") or get_user_id(clean_token)
                 use_saved = True
                 await editable.edit_text(
-                    msg.LOGIN_SUCCESS.format("Fetching batches with saved login...")
+                    msg.LOGIN_SUCCESS.format("Fetching your enrolled batches...")
                 )
             elif choice == "slogin:remove":
                 await db_instance.delete_app_login(chat_id, api)
                 await editable.edit_text(
-                    f"🗑️ <b>Saved Login Removed for {html.escape(str(app_name))}!</b>\n\n{msg.LOGIN_OPTIONS}"
+                    f"<blockquote><b>🗑️ SAVED LOGIN REMOVED</b>\n📱 {html.escape(str(app_name))}</blockquote>\n\n{msg.LOGIN_OPTIONS}"
                 )
             else:
                 await editable.edit_text(msg.LOGIN_OPTIONS)
@@ -2613,7 +2617,8 @@ async def add_batch(bot, m, api, app_name):
                 raise ListenerCancelled()
             if not raw_text:
                 await editable.edit_text(
-                    "<b>❌ Invalid input. Please send text credentials.</b>"
+                    "<blockquote><b>❌ INVALID INPUT</b></blockquote>\n"
+                    "<i>Please send your credentials as text.</i>"
                 )
                 return
             login_label = ""
@@ -2740,31 +2745,42 @@ async def add_batch(bot, m, api, app_name):
             if use_saved:
                 await db_instance.delete_app_login(chat_id, api)
                 await editable.edit_text(
-                    "<b>❌ Saved session expired or no batches found. Saved login cleared — please click the app again to login.</b>"
+                    "<blockquote><b>❌ SESSION EXPIRED</b></blockquote>\n\n"
+                    "Saved login expired or no batches were found.\n"
+                    "<i>Saved session cleared — select the app again to sign in.</i>"
                 )
             else:
-                await editable.edit_text("<b>❌ No batches found for this account.</b>")
+                await editable.edit_text(
+                    "<blockquote><b>📭 NO BATCHES FOUND</b></blockquote>\n\n"
+                    "<i>No active courses or batches were found on this account.</i>"
+                )
             return
 
         message_header = (
-            "<b><blockquote>NO. [BATCH-ID] - BATCH NAME - PRICE</b></blockquote>\n\n"
+            "<blockquote><b>📚 ENROLLED BATCHES</b>\n"
+            "<i>NO. • [BATCH-ID] • NAME • PRICE</i></blockquote>\n\n"
         )
-        all_batches = ""
-
+        batch_lines = []
         for n, i in enumerate(bdetail, 1):
-            batch_name = _extract_batch_name(i)
-            batch_price = _extract_batch_price(i)
-            batch_id_disp = _extract_batch_id(i) or n
-            all_batches += (
-                f"`{n}.` [`{batch_id_disp}`] - <b>{batch_name}</b> - {batch_price}₹\n"
+            batch_name = html.escape(str(_extract_batch_name(i)))
+            batch_price = html.escape(str(_extract_batch_price(i)))
+            batch_id_disp = html.escape(str(_extract_batch_id(i) or n))
+            batch_lines.append(
+                f"<code>{n}.</code> [<code>{batch_id_disp}</code>] — <b>{batch_name}</b> • <code>₹{batch_price}</code>"
             )
 
-        for chunk in [
-            all_batches[i : i + 3000] for i in range(0, len(all_batches), 3000)
-        ]:
-            sent_message = await bot.send_message(chat_id, message_header + chunk)
+        current_chunk = message_header
+        for ln in batch_lines:
+            candidate = f"{current_chunk}{ln}\n"
+            if len(candidate) > 3500 and current_chunk.strip():
+                sent_message = await bot.send_message(chat_id, current_chunk.rstrip())
+                sent_messages.append(sent_message)
+                current_chunk = f"{ln}\n"
+            else:
+                current_chunk = candidate
+        if current_chunk.strip():
+            sent_message = await bot.send_message(chat_id, current_chunk.rstrip())
             sent_messages.append(sent_message)
-            message_header = ""
 
         await editable.edit_text(msg.BATCH_SELECTION)
 
@@ -2784,7 +2800,7 @@ async def add_batch(bot, m, api, app_name):
             if 0 <= idx < len(bdetail):
                 select = bdetail[idx]
             else:
-                await editable1.edit_text("<b>❌ Invalid selection number.</b>")
+                await editable1.edit_text("<blockquote><b>❌ INVALID SELECTION</b>\n<i>Number out of range.</i></blockquote>")
                 return
         except ValueError:
             select = None
@@ -2795,7 +2811,7 @@ async def add_batch(bot, m, api, app_name):
                     select = b
                     break
             if not select:
-                await editable1.edit_text("<b>❌ Batch not found.</b>")
+                await editable1.edit_text("<blockquote><b>❌ BATCH NOT FOUND</b>\n<i>Check the serial number or name and try again.</i></blockquote>")
                 return
 
         bid = _extract_batch_id(select)
@@ -2813,12 +2829,15 @@ async def add_batch(bot, m, api, app_name):
         )
 
         if subject_names:
-            subject_text = "<b>📚 Select subjects to upload</b>\n\n"
-            subject_text += "\n".join(
+            subject_lines = "\n".join(
                 f"<code>{i + 1}.</code> {html.escape(name)}"
                 for i, name in enumerate(subject_names)
             )
-            subject_text += "\n\nSend subject numbers separated by commas (e.g. <code>1,3,4</code>) or send <code>all</code> for every subject."
+            subject_text = (
+                "<blockquote><b>📚 SELECT SUBJECTS TO UPLOAD</b></blockquote>\n\n"
+                f"<blockquote>{subject_lines}</blockquote>\n\n"
+                "Send subject numbers (e.g. <code>1,3,4</code>) or <code>all</code> for every subject:"
+            )
             await editable1.edit_text(subject_text)
             subject_input = await bot.listen(chat_id=chat_id, timeout=300)
             subject_choice = (
@@ -2843,12 +2862,12 @@ async def add_batch(bot, m, api, app_name):
                     ]
                     if not selected_subjects:
                         await editable1.edit_text(
-                            "<b>❌ No valid subjects selected. Upload cancelled.</b>"
+                            "<blockquote><b>❌ NO VALID SUBJECTS SELECTED</b>\n<i>Upload cancelled.</i></blockquote>"
                         )
                         return
                 except ValueError:
                     await editable1.edit_text(
-                        "<b>❌ Invalid subject selection. Upload cancelled.</b>"
+                        "<blockquote><b>❌ INVALID SUBJECT SELECTION</b>\n<i>Upload cancelled.</i></blockquote>"
                     )
                     return
         else:
@@ -2888,22 +2907,22 @@ async def add_batch(bot, m, api, app_name):
         thumb_kb = KM(
             [
                 [
-                    KB("🔗 Direct URL", callback_data="thumb_sel:url"),
-                    KB("🖼 Send Photo", callback_data="thumb_sel:photo"),
+                    KB("🔗 Direct URL", callback_data="thumb_sel:url", style="primary"),
+                    KB("🖼 Send Photo", callback_data="thumb_sel:photo", style="primary"),
                 ],
                 [
-                    KB("📱 App Thumbnail", callback_data="thumb_sel:app"),
-                    KB("🚫 Without Thumb", callback_data="thumb_sel:none"),
+                    KB("📱 App Thumbnail", callback_data="thumb_sel:app", style="success"),
+                    KB("🚫 Without Thumb", callback_data="thumb_sel:none", style="danger"),
                 ],
             ]
         )
-        await editable1.edit_text(msg.THUMBNAIL_OPTIONS, reply_markup=thumb_kb)
+        await edit_ui_message(bot, editable1, msg.THUMBNAIL_OPTIONS, reply_markup=thumb_kb)
         thumb_choice = await _wait_for_button_click(bot, chat_id, editable1.id, ("thumb_sel:",), timeout=300)
         thumb = None
         if thumb_choice == "thumb_sel:url":
             await editable1.edit_text(
-                "🔗 <b>Direct Image URL</b>\n\n"
-                "Apna custom thumbnail image link (<code>https://...</code>) bhejein:"
+                "<blockquote><b>🔗 DIRECT IMAGE URL</b></blockquote>\n\n"
+                "Send your custom thumbnail image link (<code>https://...</code>):"
             )
             input5 = await bot.listen(chat_id=chat_id, timeout=300)
             url_txt = input5.text.strip() if (input5 and input5.text) else ""
@@ -2914,8 +2933,8 @@ async def add_batch(bot, m, api, app_name):
                 thumb = None
         elif thumb_choice == "thumb_sel:photo":
             await editable1.edit_text(
-                "🖼 <b>Send Thumbnail Photo</b>\n\n"
-                "Telegram par seedhe koi photo (ya image file) send karein:"
+                "<blockquote><b>🖼 SEND THUMBNAIL PHOTO</b></blockquote>\n\n"
+                "Send any photo (or image file) here in chat:"
             )
             input5 = await bot.listen(chat_id=chat_id, timeout=300)
             fid = None
@@ -2935,8 +2954,10 @@ async def add_batch(bot, m, api, app_name):
             # thumb_sel:app or timeout -> default to app video thumbnail
             thumb = None
 
-        await editable1.edit_text(
-            "<b>🎞 Select Video Resolution</b>\n\n"
+        await edit_ui_message(
+            bot,
+            editable1,
+            "<blockquote><b>🎞 SELECT VIDEO RESOLUTION</b></blockquote>\n\n"
             "<i>Choose preferred video quality for this batch:</i>",
             reply_markup=get_resolution_selector_keyboard(bid, prefix="res_sel", include_back=False),
         )
@@ -2944,7 +2965,7 @@ async def add_batch(bot, m, api, app_name):
             bot, chat_id, editable1.id, ("res_sel:",), timeout=180
         )
         if not res_choice:
-            await editable1.edit_text("<b>⏰ Resolution selection timeout. Please try again.</b>")
+            await editable1.edit_text("<blockquote><b>⏰ QUALITY SELECTION TIMED OUT</b>\n<i>Please try again.</i></blockquote>")
             return
         resolution = res_choice.split(":")[1] if ":" in res_choice else "best"
 
@@ -2981,64 +3002,67 @@ async def add_batch(bot, m, api, app_name):
             if saved_group == current_group:
                 # CASE A: SAME GROUP DETECTED
                 case_a_text = (
-                    f"⚠️ <b>Existing Batch Detected in Same Group!</b>\n\n"
-                    f"📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
-                    f"👥 <b>Group ID:</b> <code>{current_group}</code>\n"
-                    f"📊 <b>Last Status:</b> <code>{html.escape(prev_status)}</code>\n\n"
-                    f"<i>Kya aap jahan task ruka tha wahin se continue (Resume) karna chahte hain, ya shuru se Full Re-Upload karna chahte hain?</i>"
+                    f"<blockquote><b>⚠️ EXISTING BATCH IN SAME GROUP</b></blockquote>\n\n"
+                    f"<blockquote>📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
+                    f"👥 <b>Group:</b> <code>{current_group}</code>\n"
+                    f"📡 <b>Last Status:</b> <code>{html.escape(prev_status)}</code></blockquote>\n\n"
+                    f"<i>Continue where it stopped (Resume) or restart from the beginning?</i>"
                 )
                 kb_a = KM(
                     [
                         [
                             KB(
-                                "▶️ Resume From Where Stopped",
+                                "▶️ Resume From Last Point",
                                 callback_data="bmode:resume",
+                                style="success",
                             )
                         ],
                         [
                             KB(
                                 "♻️ Full Re-Upload (Start to End)",
                                 callback_data="bmode:reupload",
+                                style="primary",
                             )
                         ],
-                        [KB("❌ Cancel", callback_data="bmode:cancel")],
+                        [KB("❌ Cancel", callback_data="bmode:cancel", style="danger")],
                     ]
                 )
-                await editable1.edit_text(case_a_text, reply_markup=kb_a)
+                await edit_ui_message(bot, editable1, case_a_text, reply_markup=kb_a)
                 b_choice = await _wait_for_button_click(
                     bot, chat_id, editable1.id, ("bmode:",), timeout=180
                 )
                 if not b_choice or b_choice == "bmode:cancel":
-                    await editable1.edit_text("<b>❌ Batch operation cancelled.</b>")
+                    await editable1.edit_text("<blockquote><b>❌ BATCH OPERATION CANCELLED</b></blockquote>")
                     return
                 force_reupload = b_choice == "bmode:reupload"
             else:
                 # CASE B: NEW GROUP DETECTED -> REQUIRE CONFIRMATION
                 case_b_text = (
-                    f"🆕 <b>New Target Group Detected for Existing Batch!</b>\n\n"
-                    f"📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
-                    f"📌 <b>Previous Group:</b> <code>{saved_group or 'N/A'}</code>\n"
-                    f"🎯 <b>New Group:</b> <code>{current_group}</code>\n\n"
-                    f"<i>Yeh batch pehle kisi aur group mein upload hua tha. Kya aap confirm karte hain ki is naye group mein shuru se poora batch upload kiya jaye?</i>"
+                    f"<blockquote><b>🆕 NEW TARGET GROUP DETECTED</b></blockquote>\n\n"
+                    f"<blockquote>📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
+                    f"📌 <b>Previous:</b> <code>{saved_group or 'N/A'}</code>\n"
+                    f"🎯 <b>New Target:</b> <code>{current_group}</code></blockquote>\n\n"
+                    f"<i>Confirm uploading the entire batch from start to end into this new group?</i>"
                 )
                 kb_b = KM(
                     [
                         [
                             KB(
-                                "✅ Yes, Start Full Upload Here",
+                                "✅ Yes, Upload Full Batch Here",
                                 callback_data="bmode:newgroup_yes",
+                                style="success",
                             )
                         ],
-                        [KB("❌ Cancel", callback_data="bmode:cancel")],
+                        [KB("❌ Cancel", callback_data="bmode:cancel", style="danger")],
                     ]
                 )
-                await editable1.edit_text(case_b_text, reply_markup=kb_b)
+                await edit_ui_message(bot, editable1, case_b_text, reply_markup=kb_b)
                 b_choice = await _wait_for_button_click(
                     bot, chat_id, editable1.id, ("bmode:",), timeout=180
                 )
                 if not b_choice or b_choice == "bmode:cancel":
                     await editable1.edit_text(
-                        "<b>❌ Upload to new group cancelled.</b>"
+                        "<blockquote><b>❌ NEW GROUP UPLOAD CANCELLED</b></blockquote>"
                     )
                     return
                 force_reupload = True
@@ -3073,20 +3097,21 @@ async def add_batch(bot, m, api, app_name):
         res_label = "Best (Auto)" if resolution == "best" else f"{resolution}p"
         await editable1.edit_text(
             msg.CONFIRM_CONFIG.format(
-                app_name,
-                course_id,
-                batch_name,
-                group_id,
-                res_label,
-                time or "Not Set",
+                html.escape(str(app_name)),
+                html.escape(str(course_id)),
+                html.escape(str(batch_name)),
+                html.escape(str(group_id)),
+                html.escape(str(res_label)),
+                html.escape(str(time or "Not Set")),
                 credit_display,
-            )
+            ),
+            disable_web_page_preview=True,
         )
 
         mode_heading = (
-            "♻️ FULL RE-UPLOAD MODE STARTED"
+            "♻️ FULL RE-UPLOAD"
             if force_reupload
-            else "⚡ LIVE STREAM MODE STARTED"
+            else "⚡ LIVE STREAM"
         )
         _valid_custom_thumb = (
             thumb if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null", "off", "__off__", "without"}) else None
@@ -3096,9 +3121,9 @@ async def add_batch(bot, m, api, app_name):
             group_status_msg = await send_progress_card(
                 bot,
                 int(group_id),
-                f"<b>{mode_heading} ({app_name})</b>\n\n"
-                f"📚 <b>Batch:</b> {batch_name} (<code>{course_id}</code>)\n"
-                f"🔄 <b>Status:</b> Scanning lectures & uploading live...",
+                f"<blockquote><b>{mode_heading} • {html.escape(str(app_name))}</b></blockquote>\n\n"
+                f"<blockquote>📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
+                f"🔄 <b>Status:</b> Scanning lectures &amp; uploading live...</blockquote>",
                 photo=report_thumb,
                 cache_dir=f"downloads/{course_id}",
             )
@@ -3123,22 +3148,22 @@ async def add_batch(bot, m, api, app_name):
             try:
                 await edit_progress_card(
                     group_status_msg,
-                    "<b>⚠️ RATE LIMIT ALERT (429)!</b>\n\n"
-                    "Server ne abhi IP par <b>1-hour rate limit</b> laga diya hai.\n"
-                    "🛑 Bot ne aage requests bhejna rok diya hai."
+                    "<blockquote><b>⚠️ RATE LIMIT (429) — PAUSED</b></blockquote>\n\n"
+                    "Server ne IP par temporary <b>1-hour rate limit</b> lagaya hai.\n"
+                    "<i>All requests paused safely — resume after 1 hour.</i>"
                 )
             except Exception:
                 pass
         await m.reply_text(
-            "<b>⚠️ RATE LIMIT ALERT (429)!</b>\n\n"
-            "Website server ne abhi IP par <b>1-hour rate limit</b> laga diya hai.\n"
-            "🛑 Bot ne aage requests bhejna turant rok diya hai.\n"
-            "⏳ Kripya <b>1 ghante baad</b> dobara try karein."
+            "<blockquote><b>⚠️ RATE LIMIT ALERT (429)</b></blockquote>\n\n"
+            "Server ne abhi IP par <b>1-hour rate limit</b> laga diya hai.\n"
+            "🛑 Requests turant rok di gayi hain.\n\n"
+            "⏳ <i>Kripya 1 ghante baad dobara try karein.</i>"
         )
     except ListenerCancelled:
         for sm in sent_messages:
             await _safe_delete(sm)
-        cancel_text = "❌ <b>Login / Setup process cancelled!</b>\n<i>Tap /start anytime to begin again.</i>"
+        cancel_text = "<blockquote><b>❌ SETUP CANCELLED</b></blockquote>\n<i>Send /start anytime to begin again.</i>"
         if active_editable:
             try:
                 await active_editable.edit_text(cancel_text)
@@ -3147,7 +3172,7 @@ async def add_batch(bot, m, api, app_name):
                 pass
         await m.reply_text(cancel_text)
     except asyncio.TimeoutError:
-        await m.reply_text("<b>⏰ Timeout! Please try again.</b>")
+        await m.reply_text("<blockquote><b>⏰ SESSION TIMED OUT</b>\n<i>Please try again from /start.</i></blockquote>")
     except Exception as e:
         LOGGER.error(f"Error in add_batch: {e}")
-        await m.reply_text(f"<b>❌ Error: {e}</b>")
+        await m.reply_text(f"<blockquote><b>❌ ERROR</b>\n<code>{html.escape(str(e))}</code></blockquote>")

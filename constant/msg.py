@@ -2,185 +2,183 @@
 constant/msg.py - All Bot UI Messages, Prompts & Caption Templates
 """
 
-START_MSG = """<b>⚡ Welcome to LEO MEDIA DOWNLOADER!</b>
+START_MSG = """<blockquote><b>⚡ LEO MEDIA DOWNLOADER</b>
+<i>High-Speed AppX &amp; ClassX Course Archiver</i></blockquote>
 
-An automated, high-speed AppX & ClassX course archiver built for clean Telegram Forum Topic organization.
+<b>✨ What You Can Do</b>
+<blockquote>• 🔐 <b>One-Tap Saved Logins</b> — Reuse saved sessions instantly
+• 📂 <b>Smart Topic Routing</b> — Auto-creates chapter Forum Topics
+• 🎥 <b>16x Media + Multi-PDF + Quiz</b> — Videos, notes &amp; interactive HTML tests
+• 🔄 <b>Zero-Command Auto-Retry</b> — Auto-refreshes expired links</blockquote>
 
-<b>✨ Key Features:</b>
-• 🔐 <b>One-Tap Saved Logins</b> — Reuse saved coaching sessions instantly
-• 📂 <b>Smart Chapter Topic Routing</b> — Auto-creates Forum Topics by Chapter Name
-• 🎥 <b>16x High-Speed Video + Multi-PDF + Quiz (.html)</b> support
-• 🔄 <b>Zero-Command Auto-Retry</b> — Automatically refreshes & retries failed links
-
-👇 <i>Tap <b>Select AppX / ClassX App</b> below to get started!</i>
-
-🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""
+👇 <i>Tap <b>Select AppX / ClassX App</b> below to get started.</i>"""
 
 
-HELP_MSG = """<b>📖 LEO MEDIA DOWNLOADER — HELP & COMMANDS</b>
+HELP_MSG = """<blockquote><b>📖 HELP &amp; COMMAND GUIDE</b>
+<i>LEO MEDIA DOWNLOADER</i></blockquote>
 
-<b>🚀 How It Works (Smart Automated Flow):</b>
-1. Tap <b>📚 Select AppX / ClassX App</b> and choose your coaching platform (A–Z).
-2. <b>One-Tap Saved Login:</b> If you logged in earlier, choose <b>✅ Use Saved Login</b>, <b>🗑️ Remove Login</b>, or <b>➕ New Login</b>.
-3. Select your batch, set optional schedule/credit/thumbnail, and enter your target <b>Group ID</b>.
-4. <b>Smart Resume / Re-Upload Detection:</b>
-   • <i>Same Group:</i> Choose <b>▶️ Resume From Where Stopped</b> or <b>♻️ Full Re-Upload</b>.
-   • <i>New Group:</i> Confirm to upload the full batch from start to end.
-5. <b>Zero-Command Auto-Retry:</b> Failed links automatically refresh and retry in the background—no manual <code>/retry</code> needed.
+<b>🚀 Quick Start</b>
+<blockquote>1. Tap <b>Select AppX / ClassX App</b> and pick your platform (A–Z).
+2. Sign in once (or tap <b>Use Saved Login</b> next time).
+3. Choose batch, subjects, quality, schedule &amp; target Group/Channel.
+4. Sit back — failed or expired links auto-retry in the background.</blockquote>
 
-<b>🛠 Available Commands:</b>
-• <code>/start</code> — Open main menu & app selector
-• <code>/help</code> — Show this help guide
-• <code>/stop</code> or <code>/stop &lt;batch_id&gt;</code> — Immediately stop &amp; remove running batch download
-• <code>/cancel</code> — Cancel active login/setup process (never stops running batch)
-• <code>/reupload &lt;batch_id&gt;</code> — Re-send all lectures to same group
-• <code>/reupload &lt;batch_id&gt; &lt;new_group_id&gt;</code> — Forward/upload full batch to a new group
-• <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Set or disable daily IST auto-upload on saved batches
-• <code>/id</code> — Check your User ID, Chat ID & Forum Topic ID
-• <code>/legal</code> — View legal disclaimer
+<b>🛠 User Commands</b>
+<blockquote expandable>• <code>/start</code> — Open main menu &amp; app selector
+• <code>/help</code> — View this guide
+• <code>/stop</code> or <code>/stop &lt;batch_id&gt;</code> — Stop &amp; unlock active download
+• <code>/cancel</code> — Cancel current login/setup prompt
+• <code>/reupload &lt;batch_id&gt;</code> — Re-send batch to same group
+• <code>/reupload &lt;batch_id&gt; &lt;group_id&gt;</code> — Forward batch to new group
+• <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Daily IST auto-sync
+• <code>/delbatch &lt;batch_id&gt;</code> — Remove a saved batch (PM)
+• <code>/id</code> — View User ID, Chat ID &amp; Topic ID
+• <code>/legal</code> — View legal disclaimer</blockquote>
 
-<b>👑 Admin Commands:</b>
-• <code>/adduser &lt;user_id&gt; [days]</code> — Authorize a user (0 or blank = Lifetime)
+<b>👑 Admin Commands</b>
+<blockquote expandable>• <code>/adduser &lt;user_id&gt; [days]</code> — Authorize user (0 = Lifetime)
 • <code>/deluser &lt;user_id&gt;</code> — Revoke user access
-• <code>/users</code> — List all authorized users
-• <code>/shortener</code> — View/toggle URL shortener verification &amp; hours
-• <code>/restart</code> — Restart the bot
-
-🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""
+• <code>/users</code> — List authorized users &amp; validity
+• <code>/shortener</code> — Manage URL shortener verification
+• <code>/restart</code> — Restart the bot</blockquote>"""
 
 
-LEGAL_DISCLAIMER = """<b>⚖️ LEGAL DISCLAIMER</b>
+LEGAL_DISCLAIMER = """<blockquote><b>⚖️ LEGAL DISCLAIMER</b>
+<i>LEO MEDIA DOWNLOADER</i></blockquote>
 
-<b>LEO MEDIA DOWNLOADER</b> is an automation utility designed strictly for personal educational backup and offline study of courses you have legitimately purchased or enrolled in.
-
+<blockquote>• Designed strictly for personal educational backup and offline study of courses you legitimately own or are enrolled in.
 • We do not host, pirate, or distribute copyrighted content.
-• Users are solely responsible for complying with the Terms of Service of their respective educational platforms.
-
-🛠 <i>Developer: <b>LEO MEDIA DOWNLOADER</b></i>"""
+• Users are solely responsible for complying with each platform's Terms of Service.</blockquote>"""
 
 
 # ==========================================
 # LOGIN & BATCH SETUP PROMPTS
 # ==========================================
-LOGIN_OPTIONS = """<b>🔐 Login to Your Coaching Account</b>
+LOGIN_OPTIONS = """<blockquote><b>🔐 COACHING ACCOUNT LOGIN</b></blockquote>
 
-Send your credentials in any of the following formats:
-• <b>ID & Password:</b> <code>email_or_phone*password</code>
-• <b>OTP Login:</b> <code>+919876543210</code> (or 10-digit number)
-• <b>Direct JWT Token:</b> Paste your <code>eyJ...</code> authorization token
+Send your credentials in any format below:
+<blockquote>• <b>ID &amp; Password:</b> <code>email_or_phone*password</code>
+• <b>Mobile OTP:</b> <code>+919876543210</code> <i>(or 10-digit number)</i>
+• <b>JWT Token:</b> Paste your <code>eyJ...</code> token directly</blockquote>
 
-⏳ <i>Waiting for your input (5 mins timeout)...</i>
-<i>Process cancel karne ke liye /cancel bhejein.</i>"""
+⏳ <i>Waiting for input (5m timeout) • Send <code>/cancel</code> to abort</i>"""
 
-OTP_SENT = """<b>📲 OTP Sent Successfully!</b>
+OTP_SENT = """<blockquote><b>📲 OTP SENT SUCCESSFULLY</b></blockquote>
 
-Please check your SMS/WhatsApp and send the <b>OTP code</b> now (120s timeout)...
-<i>Cancel karne ke liye /cancel bhejein.</i>"""
+Check your SMS or WhatsApp and send the <b>OTP code</b> now.
 
-LOGIN_SUCCESS = """✅ <b>Login Successful!</b>
+⏳ <i>Expires in 120s • Send <code>/cancel</code> to abort</i>"""
+
+LOGIN_SUCCESS = """<blockquote><b>✅ LOGIN SUCCESSFUL</b></blockquote>
 
 ⏳ <i>{}</i>"""
 
-LOGIN_ERROR = """❌ <b>Login Failed!</b>
+LOGIN_ERROR = """<blockquote><b>❌ LOGIN FAILED</b></blockquote>
 
 <b>Reason:</b> <code>{}</code>
-<i>Please click the app again to retry.</i>"""
 
-INVALID_TOKEN = """❌ <b>Invalid Token Format!</b>
+<i>Tap the app again from the menu to retry.</i>"""
 
-Please send a valid JWT token, <code>phone*password</code>, or mobile number for OTP."""
+INVALID_TOKEN = """<blockquote><b>❌ INVALID CREDENTIALS FORMAT</b></blockquote>
 
-BATCH_SELECTION = """<b>📚 Select Your Batch</b>
+Please send a valid <b>JWT token</b>, <code>phone*password</code>, or a <b>mobile number</b> for OTP login."""
 
-Send the <b>Serial Number</b> (e.g. <code>1</code>), <b>Batch ID</b>, or <b>Batch Name</b> from the list above:"""
+BATCH_SELECTION = """<blockquote><b>📚 SELECT YOUR BATCH</b></blockquote>
 
-SCHEDULE_TIME = """<b>⏰ Daily Auto-Update Schedule (Optional)</b>
+Send any of the following from the list above:
+<blockquote>• <b>Serial Number</b> — e.g. <code>1</code>
+• <b>Batch ID</b> — e.g. <code>1042</code>
+• <b>Batch Name</b> — partial or full name</blockquote>
 
-Enter daily check time in 24-hour <code>HH:MM</code> format (IST, e.g. <code>22:30</code>), or send <code>no</code> to skip:"""
+<i>Send <code>/cancel</code> to abort</i>"""
 
-INVALID_TIME_FORMAT = """❌ <b>Invalid Time Format!</b>
+SCHEDULE_TIME = """<blockquote><b>⏰ DAILY AUTO-UPDATE (OPTIONAL)</b></blockquote>
 
-Please use <code>HH:MM</code> (e.g. <code>21:00</code>) or send <code>no</code>."""
+Enter a daily check time in 24-hour <b>IST</b> format:
+<blockquote>• Example: <code>22:30</code> or <code>07:00</code>
+• Skip: Send <code>no</code></blockquote>"""
 
-CREDIT_OPTIONS = """<b>🏷 Credit Name &amp; Link (Caption ke liye)</b>
+INVALID_TIME_FORMAT = """<blockquote><b>❌ INVALID TIME FORMAT</b></blockquote>
 
-Apna custom naam bhejein jo har file ke caption mein dikhega (optional link ke saath):
-• <code>My Name</code> — Sirf aapka naam (bina link ke)
-• <code>My Name | https://t.me/MyChannel</code> — Naam par clickable link ke saath
-• <code>My Name | @MyChannel</code> — Naam + Telegram channel/username link
-• Ya Telegram mein apne naam par seedhe link (hyperlink) lagakar bhejein
+Use 24-hour <code>HH:MM</code> format (e.g. <code>21:00</code>) or send <code>no</code> to skip."""
 
-<i><code>no</code> bhejne par aapka Telegram naam/username use hoga:</i>"""
+CREDIT_OPTIONS = """<blockquote><b>🏷 CAPTION CREDIT &amp; LINK</b></blockquote>
 
-THUMBNAIL_OPTIONS = """<b>🖼 Video Thumbnail Settings</b>
+Send the custom name you want displayed on every uploaded file:
+<blockquote>• <code>My Name</code> — Plain credit name
+• <code>My Name | https://t.me/Channel</code> — Name with clickable URL
+• <code>My Name | @Channel</code> — Name with Telegram link
+• Or send formatted hyperlinked text directly</blockquote>
 
-Choose how thumbnails should be applied to videos in this batch:
-• <b>🔗 Direct Image URL</b> — Use a custom image link (<code>https://...</code>)
-• <b>🖼 Send Photo</b> — Upload a Telegram photo as custom thumbnail
-• <b>📱 App Video Thumbnail</b> — Auto-use app's video thumbnail (or video frame)
-• <b>🚫 Without Thumbnail</b> — No app/custom thumbnail (video's own frame preview only)"""
+<i>Send <code>no</code> to use your own Telegram name/username.</i>"""
 
-GROUP_SETUP = """<b>👥 Target Group / Channel ID</b>
+THUMBNAIL_OPTIONS = """<blockquote><b>🖼 VIDEO THUMBNAIL SETTINGS</b></blockquote>
 
-Send the Telegram <b>Group / Supergroup ID</b> (with Topics enabled) <b>OR Channel ID</b> (e.g. <code>-1001234567890</code>) where the bot is Admin:"""
+Choose how video thumbnails should be applied:
+<blockquote>• <b>🔗 Direct Image URL</b> — Custom <code>https://...</code> image
+• <b>🖼 Send Photo</b> — Upload a Telegram photo
+• <b>📱 App Video Thumbnail</b> — Auto-fetch from course
+• <b>🚫 Without Thumbnail</b> — Video frame preview only</blockquote>"""
 
-CONFIRM_CONFIG = """✅ <b>Batch Configuration Saved!</b>
+GROUP_SETUP = """<blockquote><b>👥 TARGET GROUP / CHANNEL ID</b></blockquote>
 
-📱 <b>App:</b> {}
+Send the Telegram <b>Group / Supergroup ID</b> <i>(Topics supported)</i> or <b>Channel ID</b> where this bot is an <b>Admin</b>:
+<blockquote>• Example: <code>-1001234567890</code></blockquote>"""
+
+CONFIRM_CONFIG = """<blockquote><b>✅ BATCH CONFIGURATION SAVED</b></blockquote>
+
+<blockquote>📱 <b>App:</b> {}
 🆔 <b>Batch ID:</b> <code>{}</code>
 📚 <b>Batch:</b> {}
-👥 <b>Target Group:</b> <code>{}</code>
-🎞 <b>Resolution:</b> {}
-⏰ <b>Daily Schedule:</b> {}
-🏷 <b>Credit:</b> {}
+👥 <b>Target:</b> <code>{}</code>
+🎞 <b>Quality:</b> {}
+⏰ <b>Schedule:</b> {}
+🏷 <b>Credit:</b> {}</blockquote>
 
-🚀 <i>Starting live extraction & upload pipeline...</i>"""
+🚀 <i>Launching live extraction &amp; upload pipeline...</i>"""
 
 
 # ==========================================
 # FIXED DEFAULT MEDIA CAPTIONS
 # ==========================================
 FIXED_VIDEO_CAPTION = (
-    "╭━━━━━━━━━━━╮\n"
-    "<b>🎥 VIDEO ID: {file_id}</b>\n"
-    "╰━━━━━━━━━━━╯\n\n"
+    "<b>🎥 VIDEO #{file_id}</b>\n"
+    "━━━━━━━━━━━━━━━\n"
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
     "<blockquote expandable>"
-    "<b>📂 Topic Name :</b> {topic}\n\n"
-    "<b>📁 Folder :</b> {folder}\n\n"
-    "<b>📖 Subject Name :</b> {subject}\n\n"
-    "<b>📚 Batch Name :</b> {batch}"
+    "📂 <b>Topic:</b> {topic}\n"
+    "📁 <b>Folder:</b> {folder}\n"
+    "📖 <b>Subject:</b> {subject}\n"
+    "📚 <b>Batch:</b> {batch}"
     "</blockquote>\n\n"
-    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+    "⚡ <b>Downloaded by:</b> {downloaded_by}"
 )
 
 FIXED_PDF_CAPTION = (
-    "╭━━━━━━━━━━━╮\n"
-    "<b>📄 FILE ID: {file_id}</b>\n"
-    "╰━━━━━━━━━━━╯\n\n"
+    "<b>📄 FILE #{file_id}</b>\n"
+    "━━━━━━━━━━━━━━━\n"
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
     "<blockquote expandable>"
-    "<b>📂 Topic Name :</b> {topic}\n\n"
-    "<b>📁 Folder :</b> {folder}\n\n"
-    "<b>📖 Subject Name :</b> {subject}\n\n"
-    "<b>📚 Batch Name :</b> {batch}"
+    "📂 <b>Topic:</b> {topic}\n"
+    "📁 <b>Folder:</b> {folder}\n"
+    "📖 <b>Subject:</b> {subject}\n"
+    "📚 <b>Batch:</b> {batch}"
     "</blockquote>\n\n"
-    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+    "⚡ <b>Downloaded by:</b> {downloaded_by}"
 )
 
 FIXED_QUIZ_CAPTION = (
-    "╭━━━━━━━━━━━╮\n"
-    "<b>📝 HTML ID: {file_id}</b>\n"
-    "╰━━━━━━━━━━━╯\n\n"
+    "<b>📝 QUIZ #{file_id}</b>\n"
+    "━━━━━━━━━━━━━━━\n"
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
     "<blockquote expandable>"
-    "<b>📂 Topic Name :</b> {topic}\n\n"
-    "<b>📁 Folder :</b> {folder}\n\n"
-    "<b>📖 Subject Name :</b> {subject}\n\n"
-    "<b>📚 Batch Name :</b> {batch}\n\n"
-    "<b>🧠 Quiz Details :</b> {quiz_details}"
+    "📂 <b>Topic:</b> {topic}\n"
+    "📁 <b>Folder:</b> {folder}\n"
+    "📖 <b>Subject:</b> {subject}\n"
+    "📚 <b>Batch:</b> {batch}\n"
+    "🧠 <b>Details:</b> {quiz_details}"
     "</blockquote>\n\n"
-    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+    "⚡ <b>Downloaded by:</b> {downloaded_by}"
 )
 
 CAPTION_STYLES = {
@@ -196,13 +194,13 @@ VIDEO_CAPTION_V2 = FIXED_VIDEO_CAPTION
 PDF_CAPTION_V2 = FIXED_PDF_CAPTION
 QUIZ_CAPTION_V2 = FIXED_QUIZ_CAPTION
 
-YT_VIDEO_CAPTION = """▶️ <b>YouTube Lecture Link</b>
+YT_VIDEO_CAPTION = """<blockquote><b>▶️ YOUTUBE LECTURE</b></blockquote>
 
-Tap the button below to watch this lecture directly on YouTube:"""
+<i>Tap the button below to watch this lecture directly on YouTube:</i>"""
 
-LAST_BATCH_COMPLETED = """🎉 <b>Batch Upload Completed!</b>
+LAST_BATCH_COMPLETED = """<blockquote><b>🎉 BATCH UPLOAD COMPLETED</b></blockquote>
 
-🆔 <b>Batch ID:</b> <code>{}</code>
+<blockquote>🆔 <b>Batch ID:</b> <code>{}</code>
 📚 <b>Batch:</b> {}
-📄 <b>Total PDFs/Quizzes:</b> <code>{}</code>
-🎥 <b>Total Videos:</b> <code>{}</code>"""
+📄 <b>PDFs / Quizzes:</b> <code>{}</code>
+🎥 <b>Videos:</b> <code>{}</code></blockquote>"""

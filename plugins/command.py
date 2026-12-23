@@ -8,10 +8,9 @@ import os
 import sys
 from datetime import datetime, timezone
 from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
 from constant import msg
-from constant.buttom import get_contact_button, get_start_menu_keyboard
+from constant.buttom import KB, KM, edit_ui_message, get_contact_button, get_start_menu_keyboard, send_ui_message
 from listener import cancel_waiters, has_active_waiters
 from master.database import db_instance
 from modules.saved_batches import (
@@ -57,13 +56,17 @@ async def _require_verified_or_prompt(client, message, edit_msg=None, extra_noti
         client, uid, user_name=uname, extra_notice=extra_notice
     )
     if edit_msg:
-        await edit_msg.edit_text(
+        await edit_ui_message(
+            client,
+            edit_msg,
             prompt_text,
             reply_markup=prompt_kb,
             disable_web_page_preview=True,
         )
     else:
-        await message.reply_text(
+        await send_ui_message(
+            client,
+            message,
             prompt_text,
             reply_markup=prompt_kb,
             disable_web_page_preview=True,
@@ -87,7 +90,8 @@ async def start_msg(client, message):
         payload = parts[1].strip()
 
     check_msg = await message.reply_text(
-        "🔍 <b>Checking Access...</b>\n<i>Please wait while we verify your authorization.</i>"
+        "<blockquote><b>🔍 CHECKING ACCESS...</b></blockquote>\n"
+        "<i>Verifying your authorization, please wait.</i>"
     )
 
     if payload.startswith("verify_"):
@@ -96,11 +100,13 @@ async def start_msg(client, message):
         if v_res.get("ok"):
             hrs_lbl = format_hours_label(v_res.get("hours", 4.0))
             exp_lbl = format_ist_datetime(v_res.get("expires_at"))
-            await check_msg.edit_text(
-                f"✅ <b>Verification Successful!</b>\n\n"
+            await edit_ui_message(
+                client,
+                check_msg,
+                f"<blockquote><b>✅ VERIFICATION SUCCESSFUL</b>\n"
                 f"👤 <b>User:</b> {user_name} (<code>{user_id}</code>)\n"
-                f"⏳ <b>Access Granted For:</b> <code>{hrs_lbl}</code>\n"
-                f"🕒 <b>Valid Till:</b> <code>{exp_lbl}</code>\n\n"
+                f"⏳ <b>Access:</b> <code>{hrs_lbl}</code>\n"
+                f"🕒 <b>Valid Till:</b> <code>{exp_lbl}</code></blockquote>\n\n"
                 f"{msg.START_MSG}",
                 reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
                 disable_web_page_preview=True,
@@ -108,14 +114,16 @@ async def start_msg(client, message):
             return
 
         reason_map = {
-            "already_used": "⚠️ <b>Yeh verification link pehle hi use ho chuka hai!</b> Naya link open karein:",
-            "wrong_user": "🚫 <b>Yeh verification link kisi aur user ke liye generate hua tha!</b> Apna link open karein:",
-            "expired_link": "⌛ <b>Verification link expire ho gaya tha!</b> Naya link open karein:",
-            "invalid": "❌ <b>Invalid verification token!</b> Niche diye link se verify karein:",
+            "already_used": "⚠️ <b>Link Already Used</b>\n<i>Yeh verification link pehle hi use ho chuka hai. Naya link open karein:</i>",
+            "wrong_user": "🚫 <b>Invalid User Link</b>\n<i>Yeh verification link kisi aur user ke liye bana tha. Apna link open karein:</i>",
+            "expired_link": "⌛ <b>Verification Link Expired</b>\n<i>Link expire ho gaya hai. Naya verification link open karein:</i>",
+            "invalid": "❌ <b>Invalid Verification Token</b>\n<i>Niche diye button se dobara verify karein:</i>",
         }
         notice = reason_map.get(v_res.get("reason"), reason_map["invalid"])
         if await db_instance.is_user_authorized(user_id):
-            await check_msg.edit_text(
+            await edit_ui_message(
+                client,
+                check_msg,
                 msg.START_MSG,
                 reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
                 disable_web_page_preview=True,
@@ -129,7 +137,9 @@ async def start_msg(client, message):
     if not await _require_verified_or_prompt(client, message, edit_msg=check_msg):
         return
 
-    await check_msg.edit_text(
+    await edit_ui_message(
+        client,
+        check_msg,
         msg.START_MSG,
         reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
         disable_web_page_preview=True,
@@ -141,8 +151,8 @@ async def help_msg(client, message):
     if not await _require_verified_or_prompt(client, message):
         return
 
-    buttons = KM([[KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]])
-    await message.reply_text(msg.HELP_MSG, reply_markup=buttons, disable_web_page_preview=True)
+    buttons = KM([[KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")]])
+    await send_ui_message(client, message, msg.HELP_MSG, reply_markup=buttons, disable_web_page_preview=True)
 
 
 # ==========================================
@@ -161,8 +171,9 @@ async def cancel_prompt_cmd(client, message):
             pass
     else:
         await message.reply_text(
-            "ℹ️ <b>Abhi koi active login/setup process nahi hai.</b>\n"
-            "<i>Running batch rokne ke liye <code>/stop</code> use karein.</i>"
+            "<blockquote><b>ℹ️ NO ACTIVE PROMPT</b></blockquote>\n\n"
+            "Abhi koi login ya setup prompt active nahi hai.\n"
+            "<i>Running download rokne ke liye <code>/stop</code> use karein.</i>"
         )
 
 
@@ -177,24 +188,24 @@ async def stop_batch_cmd(client, message):
     if cid:
         await stop_and_cleanup_batch(cid, user_id=message.from_user.id)
         await message.reply_text(
-            f"🛑 <b>Batch Stopped &amp; Active Download Removed!</b>\n\n"
-            f"📌 <b>Stopped Batch:</b> <code>{cid}</code>\n"
-            f"🔓 <b>Active Lock Released:</b> Live progress card &amp; temp download delete ho chuke hain. Ab aap kabhi bhi <code>/reupload {cid}</code> ya <b>▶️ Resume</b> kar sakte hain.\n\n"
-            f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
+            f"<blockquote><b>🛑 BATCH STOPPED</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"🔓 <b>Status:</b> Active download &amp; progress cards removed</blockquote>\n\n"
+            f"💡 <i>Aap kabhi bhi <code>/reupload {cid}</code> ya <b>Resume</b> kar sakte hain.</i>"
         )
     else:
         stopped = await stop_and_cleanup_batch(None, user_id=message.from_user.id)
         if stopped:
             stopped_list = ", ".join(f"<code>{x}</code>" for x in stopped)
             await message.reply_text(
-                f"🛑 <b>All Running Batches Stopped &amp; Removed!</b>\n\n"
-                f"📌 <b>Batches:</b> {stopped_list}\n"
-                f"🧹 <i>Live progress cards &amp; running download tasks delete kar diye gaye hain.</i>\n\n"
-                f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
+                f"<blockquote><b>🛑 ALL RUNNING BATCHES STOPPED</b></blockquote>\n\n"
+                f"<blockquote>📌 <b>Batches:</b> {stopped_list}\n"
+                f"🧹 <b>Cleanup:</b> Progress cards &amp; temp files removed</blockquote>"
             )
         else:
             await message.reply_text(
-                "ℹ️ <b>Abhi koi batch running nahi hai.</b>"
+                "<blockquote><b>ℹ️ NO RUNNING BATCHES</b></blockquote>\n\n"
+                "<i>Abhi koi bhi batch download chal nahi raha hai.</i>"
             )
 
 
@@ -230,7 +241,10 @@ async def add_user_cmd(client, message):
     if not message.from_user:
         return
     if not _is_admin(message.from_user.id):
-        await message.reply_text(f"🚫 <b>Admin Only!</b> (Your ID: <code>{message.from_user.id}</code>)")
+        await message.reply_text(
+            f"<blockquote><b>🚫 ADMIN ONLY</b></blockquote>\n"
+            f"Your User ID: <code>{message.from_user.id}</code>"
+        )
         return
 
     parts = message.text.split()
@@ -248,9 +262,9 @@ async def add_user_cmd(client, message):
 
     if not target_id:
         await message.reply_text(
-            "<b>ℹ️ Usage:</b>\n"
+            "<blockquote><b>ℹ️ ADD USER USAGE</b></blockquote>\n\n"
             "• <code>/adduser &lt;user_id&gt;</code> — Lifetime access\n"
-            "• <code>/adduser &lt;user_id&gt; 30</code> — Access for 30 days"
+            "• <code>/adduser &lt;user_id&gt; 30</code> — 30 days access"
         )
         return
 
@@ -258,19 +272,18 @@ async def add_user_cmd(client, message):
     validity_txt = f"{days} Days" if days > 0 else "Lifetime ♾️"
 
     await message.reply_text(
-        f"✅ <b>User Authorized Successfully!</b>\n\n"
-        f"👤 <b>User ID:</b> <code>{target_id}</code>\n"
-        f"⏳ <b>Validity:</b> {validity_txt}\n\n"
-        f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
+        f"<blockquote><b>✅ USER AUTHORIZED</b></blockquote>\n\n"
+        f"<blockquote>👤 <b>User ID:</b> <code>{target_id}</code>\n"
+        f"⏳ <b>Validity:</b> <code>{validity_txt}</code></blockquote>"
     )
 
     try:
         await client.send_message(
             target_id,
-            f"🎉 <b>Access Granted!</b>\n\n"
+            f"<blockquote><b>🎉 ACCESS GRANTED</b></blockquote>\n\n"
             f"You are now authorized to use <b>LEO MEDIA DOWNLOADER</b>.\n"
-            f"⏳ <b>Validity:</b> {validity_txt}\n\n"
-            f"Send <code>/start</code> to begin!"
+            f"⏳ <b>Validity:</b> <code>{validity_txt}</code>\n\n"
+            f"<i>Send /start to open the main menu.</i>"
         )
     except Exception:
         pass
@@ -289,14 +302,14 @@ async def del_user_cmd(client, message):
         target_id = int(parts[1])
 
     if not target_id:
-        await message.reply_text("<b>ℹ️ Usage:</b> <code>/deluser &lt;user_id&gt;</code>")
+        await message.reply_text("<blockquote><b>ℹ️ Usage:</b> <code>/deluser &lt;user_id&gt;</code></blockquote>")
         return
 
     removed = await db_instance.remove_authorized_user(target_id)
     if removed:
-        await message.reply_text(f"🗑 <b>Access Revoked for User:</b> <code>{target_id}</code>")
+        await message.reply_text(f"<blockquote><b>🗑 ACCESS REVOKED</b>\n👤 User ID: <code>{target_id}</code></blockquote>")
     else:
-        await message.reply_text(f"⚠️ User <code>{target_id}</code> was not in the authorized list.")
+        await message.reply_text(f"<blockquote><b>⚠️ NOT FOUND</b>\nUser <code>{target_id}</code> is not in the authorized list.</blockquote>")
 
 
 @Client.on_message(filters.command(["users", "userlist", "authusers"]), group=-1)
@@ -306,15 +319,15 @@ async def list_users_cmd(client, message):
 
     users = await db_instance.get_all_authorized_users()
     if not users:
-        await message.reply_text("📭 <b>No extra authorized users found.</b>")
+        await message.reply_text("<blockquote><b>📭 NO AUTHORIZED USERS</b>\n<i>No extra users have been authorized yet.</i></blockquote>")
         return
 
-    lines = ["<b>👥 Authorized Users List:</b>\n"]
+    lines = [f"<blockquote><b>👥 AUTHORIZED USERS ({len(users)})</b></blockquote>\n"]
     now_utc = datetime.now(timezone.utc)
     for idx, u in enumerate(users, 1):
         uid = u.get("user_id")
         exp = u.get("expires_at")
-        tag = " (Shortener)" if u.get("verified_via") == "shortener" else ""
+        tag = " • Shortener" if u.get("verified_via") == "shortener" else ""
         if exp:
             try:
                 exp_dt = datetime.fromisoformat(exp)
@@ -334,7 +347,6 @@ async def list_users_cmd(client, message):
             exp_str = "Lifetime ♾️"
         lines.append(f"{idx}. <code>{uid}</code> — ⏳ <i>{exp_str}</i>")
 
-    lines.append("\n🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>")
     await message.reply_text("\n".join(lines))
 
 
@@ -386,7 +398,7 @@ async def shortener_config_cmd(client, message):
         cfg = await db_instance.get_shortener_config()
 
     text, kb = render_shortener_admin_panel(cfg, notice=notice)
-    await message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+    await send_ui_message(client, message, text, reply_markup=kb, disable_web_page_preview=True)
 
 
 # ==========================================
@@ -394,8 +406,8 @@ async def shortener_config_cmd(client, message):
 # ==========================================
 @Client.on_message(filters.command(["legal", "disclaimer"]), group=-1)
 async def legal_disclaimer(client, message):
-    buttons = KM([[KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")]])
-    await message.reply_text(msg.LEGAL_DISCLAIMER, reply_markup=buttons, disable_web_page_preview=True)
+    buttons = KM([[KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")]])
+    await send_ui_message(client, message, msg.LEGAL_DISCLAIMER, reply_markup=buttons, disable_web_page_preview=True)
 
 
 @Client.on_message(filters.command("id"), group=-1)
@@ -403,15 +415,20 @@ async def get_chat_id(client, message):
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else "N/A"
     thread_id = getattr(message, "message_thread_id", None)
-    text = f"👤 <b>Your User ID:</b> <code>{user_id}</code>\n🆔 <b>Chat ID:</b> <code>{chat_id}</code>"
+    lines = [
+        "<blockquote><b>🆔 TELEGRAM IDENTIFIERS</b></blockquote>\n",
+        f"<blockquote>👤 <b>User ID:</b> <code>{user_id}</code>",
+        f"💬 <b>Chat ID:</b> <code>{chat_id}</code>",
+    ]
     if thread_id:
-        text += f"\n🧵 <b>Topic ID:</b> <code>{thread_id}</code>"
-    await message.reply_text(text)
+        lines.append(f"🧵 <b>Topic ID:</b> <code>{thread_id}</code>")
+    lines[-1] = lines[-1] + "</blockquote>"
+    await message.reply_text("\n".join(lines))
 
 
 @Client.on_message(filters.command("restart"), group=-1)
 async def restart_handler(client, message):
     if not message.from_user or not _is_admin(message.from_user.id):
         return
-    await message.reply_text("🔄 <b>Restarting LEO MEDIA DOWNLOADER...</b>")
+    await message.reply_text("<blockquote><b>🔄 RESTARTING BOT...</b></blockquote>\n<i>Please wait a few seconds.</i>")
     os.execl(sys.executable, sys.executable, *sys.argv)

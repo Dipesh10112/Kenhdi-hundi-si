@@ -257,12 +257,12 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
                                         bar = _make_file_bar(pct)
                                         eta_s = max(0, int((total_bytes - bytes_written) / max(speed, 1.0)))
                                         await progress_cb(
-                                            f"⬇️ <b>Downloading PDF:</b> [{bar}] <b>{pct:.1f}%</b>\n"
-                                            f"📦 <code>{helper._format_bytes(bytes_written)} / {helper._format_bytes(total_bytes)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
+                                            f"⬇️ <b>PDF:</b> [{bar}] <b>{pct:.1f}%</b> • <code>{helper._format_bytes(bytes_written)}/{helper._format_bytes(total_bytes)}</code>\n"
+                                            f"⚡ <code>{helper._format_bytes(speed)}/s</code> • ⏳ <code>{eta_s}s</code>"
                                         )
                                     else:
                                         await progress_cb(
-                                            f"⬇️ <b>Downloading PDF:</b> <code>{helper._format_bytes(bytes_written)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code>"
+                                            f"⬇️ <b>PDF:</b> <code>{helper._format_bytes(bytes_written)}</code> • ⚡ <code>{helper._format_bytes(speed)}/s</code>"
                                         )
 
                     if bytes_written == 0:

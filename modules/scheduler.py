@@ -4,6 +4,7 @@ Uses start_live_stream_batch for incremental auto-uploads of newly added classes
 """
 import asyncio
 import base64
+import html
 import json
 import pytz
 from datetime import datetime, timedelta
@@ -181,9 +182,9 @@ async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="
                 try:
                     await bot.send_message(
                         int(fresh_gid),
-                        f"⚠️ <b>Scheduled Auto-Update Paused (429 Rate Limit)</b>\n\n"
-                        f"📚 <b>Batch:</b> {fresh_name} (<code>{key}</code>)\n"
-                        f"⏳ <i>Will retry at tomorrow's scheduled time ({updated_time} IST).</i>",
+                        f"<blockquote><b>⚠️ AUTO-UPDATE PAUSED (429 RATE LIMIT)</b></blockquote>\n\n"
+                        f"<blockquote>📚 <b>Batch:</b> {html.escape(fresh_name)} (<code>{key}</code>)\n"
+                        f"⏳ <b>Next Retry:</b> Tomorrow at <code>{updated_time} IST</code></blockquote>",
                     )
                 except Exception:
                     pass

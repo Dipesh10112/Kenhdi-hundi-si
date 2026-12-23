@@ -11,10 +11,9 @@ import html
 import json
 import string
 from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardMarkup as KM, InlineKeyboardButton as KB
 from config import Config
 from constant import msg
-from constant.buttom import get_contact_button, get_start_menu_keyboard
+from constant.buttom import KB, KM, edit_ui_message, get_contact_button, get_start_menu_keyboard, send_ui_message
 from master.database import db_instance
 from modules.appx_master import add_batch
 from modules.saved_batches import (
@@ -52,10 +51,12 @@ async def _check_cb_auth(query, client=None) -> bool:
             bot_cli,
             uid,
             user_name=uname,
-            extra_notice="⌛ <b>Aapka access expire ho gaya hai ya verified nahi hai!</b>",
+            extra_notice="⌛ <b>Access Expired or Unverified</b>\n<i>Bot use karne ke liye dubara verify karein:</i>",
         )
         try:
-            await query.message.edit_text(
+            await edit_ui_message(
+                bot_cli,
+                query.message,
                 prompt_text,
                 reply_markup=prompt_kb,
                 disable_web_page_preview=True,
@@ -63,7 +64,9 @@ async def _check_cb_auth(query, client=None) -> bool:
             return False
         except Exception:
             try:
-                await query.message.reply_text(
+                await send_ui_message(
+                    bot_cli,
+                    query.message,
                     prompt_text,
                     reply_markup=prompt_kb,
                     disable_web_page_preview=True,
@@ -74,8 +77,10 @@ async def _check_cb_auth(query, client=None) -> bool:
 
     await query.answer("🚫 Access Denied! Contact Admin for authorization.", show_alert=True)
     try:
-        await query.message.edit_text(
-            f"🚫 <b>Access Denied!</b>\n\n"
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>🚫 ACCESS DENIED</b></blockquote>\n\n"
             f"Your User ID (<code>{uid}</code>) is not authorized to use <b>LEO MEDIA DOWNLOADER</b>.",
             reply_markup=KM([[_get_contact_button()]]),
         )
@@ -185,8 +190,8 @@ def _build_alphabet_keyboard(apps: list[dict]) -> KM:
     if row:
         rows.append(row)
 
-    rows.append([KB("🔄 Refresh Apps", callback_data="appxlist:refresh")])
-    rows.append([KB("🏠 Home", callback_data="home"), KB("❌ Close", callback_data="close")])
+    rows.append([KB("🔄 Refresh Apps", callback_data="appxlist:refresh", style="success")])
+    rows.append([KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")])
     return KM(rows)
 
 
@@ -215,17 +220,19 @@ async def cb_main_menu(client, query):
 
     if data == "home":
         is_adm = db_instance.is_admin(query.from_user.id)
-        await query.message.edit_text(
+        await edit_ui_message(
+            client,
+            query.message,
             msg.START_MSG,
             reply_markup=get_start_menu_keyboard(is_admin=is_adm),
             disable_web_page_preview=True,
         )
 
     elif data == "help":
-        await query.message.edit_text(msg.HELP_MSG, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)
+        await edit_ui_message(client, query.message, msg.HELP_MSG, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)
 
     elif data == "legal":
-        await query.message.edit_text(msg.LEGAL_DISCLAIMER, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)
+        await edit_ui_message(client, query.message, msg.LEGAL_DISCLAIMER, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)
 
     elif data == "stats":
         visible_batches = await db_instance.get_visible_batches(query.from_user.id, limit=500)
@@ -235,14 +242,14 @@ async def cb_main_menu(client, query):
         running_count = len(ACTIVE_BATCHES)
 
         stats_text = (
-            f"<b>📊 LEO MEDIA DOWNLOADER — STATS</b>\n\n"
-            f"📚 <b>Saved Batches:</b> <code>{total_batches}</code>\n"
-            f"⚡ <b>Active Live Streams:</b> <code>{running_count}</code>\n"
-            f"📦 <b>Total Files Uploaded:</b> <code>{total_uploaded}</code>\n"
-            f"👥 <b>Authorized Users:</b> <code>{total_users}</code>\n\n"
-            f"🛠 <i>Developer: LEO MEDIA DOWNLOADER</i>"
+            f"<blockquote><b>📊 BOT STATISTICS</b>\n"
+            f"<i>LEO MEDIA DOWNLOADER</i></blockquote>\n\n"
+            f"<blockquote>📚 <b>Saved Batches:</b> <code>{total_batches}</code>\n"
+            f"⚡ <b>Active Streams:</b> <code>{running_count}</code>\n"
+            f"📦 <b>Files Uploaded:</b> <code>{total_uploaded}</code>\n"
+            f"👥 <b>Authorized Users:</b> <code>{total_users}</code></blockquote>"
         )
-        await query.message.edit_text(stats_text, reply_markup=_back_close_keyboard())
+        await edit_ui_message(client, query.message, stats_text, reply_markup=_back_close_keyboard())
 
 
 # ==========================================
@@ -260,17 +267,22 @@ async def cb_appx_router(client, query):
         force = data.endswith(":refresh")
         apps = await _load_apps(force=force)
         if not apps:
-            await query.message.edit_text(
-                "<b>⚠️ No AppX / ClassX Apps found in MongoDB!</b>\n\n"
-                "Make sure your apps collection is imported in MongoDB.",
+            await edit_ui_message(
+                client,
+                query.message,
+                "<blockquote><b>⚠️ NO APPS FOUND</b></blockquote>\n\n"
+                "No AppX / ClassX apps were found in MongoDB.\n"
+                "<i>Make sure your apps collection is synced.</i>",
                 reply_markup=_back_close_keyboard(),
             )
             return
 
-        await query.message.edit_text(
-            f"<b>📚 Select AppX / ClassX App (A–Z)</b>\n\n"
-            f"📦 <b>Total Available Apps:</b> <code>{len(apps)}</code>\n"
-            f"👇 <i>Choose the first letter of your coaching app:</i>",
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>📚 SELECT COACHING PLATFORM (A–Z)</b></blockquote>\n\n"
+            f"📦 <b>Available Apps:</b> <code>{len(apps)}</code>\n"
+            f"👇 <i>Pick the starting letter of your app:</i>",
             reply_markup=_build_alphabet_keyboard(apps),
         )
         return
@@ -282,8 +294,11 @@ async def cb_appx_router(client, query):
         filtered = [a for a in apps if str(a.get("name", "")).upper().startswith(letter.upper())]
 
         if not filtered:
-            await query.message.edit_text(
-                f"<b>📭 No apps found starting with '{letter}'.</b>",
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>📭 NO APPS UNDER '{letter}'</b></blockquote>\n\n"
+                f"<i>Try selecting another letter below.</i>",
                 reply_markup=_build_alphabet_keyboard(apps),
             )
             return
@@ -301,17 +316,20 @@ async def cb_appx_router(client, query):
 
         nav = []
         if page > 0:
-            nav.append(KB("⬅️ Prev", callback_data=f"page_action:{letter}:{page - 1}"))
+            nav.append(KB("⬅️ Prev", callback_data=f"page_action:{letter}:{page - 1}", style="primary"))
         if page + 1 < total_pages:
-            nav.append(KB("Next ➡️", callback_data=f"page_action:{letter}:{page + 1}"))
+            nav.append(KB("Next ➡️", callback_data=f"page_action:{letter}:{page + 1}", style="primary"))
         if nav:
             rows.append(nav)
 
-        rows.append([KB("🔙 Back to A–Z", callback_data="appxlist"), KB("❌ Close", callback_data="close")])
+        rows.append([KB("🔙 A–Z Menu", callback_data="appxlist", style="primary"), KB("❌ Close", callback_data="close", style="danger")])
 
-        await query.message.edit_text(
-            f"<b>🔤 Apps Starting with '{letter}'</b> (Page {page + 1}/{total_pages})\n\n"
-            f"👇 <i>Tap your app to login & select batch:</i>",
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>🔤 PLATFORMS STARTING WITH '{letter}'</b></blockquote>\n"
+            f"📄 <b>Page:</b> <code>{page + 1}/{total_pages}</code> • 📦 <b>Apps:</b> <code>{len(filtered)}</code>\n\n"
+            f"👇 <i>Tap your app to login &amp; browse batches:</i>",
             reply_markup=KM(rows),
         )
         return
@@ -320,7 +338,10 @@ async def cb_appx_router(client, query):
         idx = int(data.split(":")[1])
         apps = await _load_apps()
         if idx < 0 or idx >= len(apps):
-            await query.message.edit_text("❌ <b>App selection expired. Please try again.</b>")
+            await query.message.edit_text(
+                "<blockquote><b>❌ SELECTION EXPIRED</b></blockquote>\n"
+                "<i>Please tap /start and choose your app again.</i>"
+            )
             return
 
         chosen = apps[idx]
@@ -328,8 +349,9 @@ async def cb_appx_router(client, query):
         api_url = chosen["api"]
 
         await query.message.edit_text(
-            f"📱 <b>Selected App:</b> {html.escape(app_name)}\n"
-            f"🔗 <b>API:</b> <code>{html.escape(api_url)}</code>\n\n"
+            f"<blockquote><b>📱 SELECTED PLATFORM</b>\n"
+            f"🏷 <b>App:</b> {html.escape(app_name)}\n"
+            f"🔗 <b>API:</b> <code>{html.escape(api_url)}</code></blockquote>\n\n"
             f"⏳ <i>Checking saved session...</i>"
         )
         asyncio.create_task(add_batch(client, query.message, api_url, app_name))
@@ -349,7 +371,7 @@ async def cb_batch_manager(client, query):
 async def cb_set_resolution(client, query):
     if not await _check_cb_auth(query, client):
         return
-    await handle_set_resolution(query)
+    await handle_set_resolution(query, client=client)
 
 
 @Client.on_callback_query(filters.regex(r"^set_sched:"), group=-1)
@@ -363,7 +385,7 @@ async def cb_set_schedule(client, query):
 async def cb_set_subjects(client, query):
     if not await _check_cb_auth(query, client):
         return
-    await handle_set_subjects(query)
+    await handle_set_subjects(query, client=client)
 
 
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)

@@ -109,8 +109,10 @@ async def main():
             try:
                 await bot.send_message(
                     int(Config.ADMIN_ID),
-                    f"Bot online ✅ host={socket.gethostname()}\n"
-                    f"Commands: /start | /stop | /reupload <batch_id> | /delbatch <batch_id>"
+                    f"<blockquote><b>⚡ LEO MEDIA DOWNLOADER ONLINE</b></blockquote>\n\n"
+                    f"<blockquote>🖥 <b>Host:</b> <code>{socket.gethostname()}</code>\n"
+                    f"🤖 <b>Bot:</b> @{bot_info.username}</blockquote>\n\n"
+                    f"<code>/start</code> • <code>/stop</code> • <code>/reupload</code> • <code>/delbatch</code>"
                 )
                 print("STARTUP MESSAGE SENT", flush=True)
             except Exception as e:
