@@ -134,8 +134,10 @@ def _build_classx_header_profiles(
 
     is_drm_stream = (
         "/drm/" in stream_url.lower()
+        or "/drm-" in stream_url.lower()
         or "drm-hls" in stream_url.lower()
         or "hls-drm" in stream_url.lower()
+        or stream_url.lower().split("?", 1)[0].endswith(".mpd")
     )
     is_appx_player_cdn = is_drm_stream or "static-mgv." in stream_url.lower()
     if is_appx_player_cdn:
@@ -263,9 +265,9 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
                     for fname in ("master.m3u8", "index.m3u8", "playlist.m3u8"):
                         urls.append(f"{mh}{parent_vdir}/{fname}{mq}")
 
-    if "/drm/" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path or "hls-drm" in path:
+    if "/drm/" in path or "/drm-" in path or "master_tunak_tunak_tun" in path or "drm-hls" in path or "hls-drm" in path or path.lower().endswith(".mpd"):
         parent_dir = path.rsplit("/", 1)[0]
-        non_drm_dir = re.sub(r"/(?:drm-hls|hls-drm-[a-z0-9]+)", "/hls", parent_dir, flags=re.I).replace("/drm/", "/videos/")
+        non_drm_dir = re.sub(r"/(?:drm-hls|hls-drm-[a-z0-9]+|drm-[a-z0-9]+)", "/hls", parent_dir, flags=re.I).replace("/drm/", "/videos/")
         drm_hls_dir = parent_dir.replace("/drm-hls", "/hls")
         extra_fnames = tuple(
             fn for fn in (cleaned_fname, short_master_fname, "master.m3u8", "index.m3u8", "playlist.m3u8") if fn

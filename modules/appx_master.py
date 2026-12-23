@@ -870,7 +870,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                 break
             top_dec_key = ""
 
-    for list_key in ("encrypted_links", "webdrm_links", "download_links", "links", "video_links", "quality_links", "formats", "drm_links"):
+    for list_key in ("encrypted_links", "webdrm_links", "download_links", "links", "video_links", "quality_links", "formats", "drm_links", "livestream_links"):
         link_list = video_data.get(list_key)
         if isinstance(link_list, list):
             for item in link_list:
@@ -1001,8 +1001,15 @@ def _is_web_player_url(u: str) -> bool:
 
 
 def _is_drm_stream_url(u: str) -> bool:
-    lu = u.lower()
-    return "/drm/" in lu or "drm-hls" in lu or "hls-drm" in lu
+    lu = str(u or "").lower()
+    path_only = lu.split("?", 1)[0]
+    return (
+        "/drm/" in lu
+        or "/drm-" in lu
+        or "drm-hls" in lu
+        or "hls-drm" in lu
+        or path_only.endswith(".mpd")
+    )
 
 
 def _cdn_host_rank(u: str) -> int:
@@ -1454,81 +1461,85 @@ async def resolve_single_video_url(
         ]
         headers_android = {**headers, "source": "android"}
         working_ep = ""
-        for vid_api in endpoints:
-            vid_res = await fetch(session, vid_api, headers)
-            if not isinstance(vid_res, dict):
-                continue
-            vid_data = vid_res.get("data", {})
-            if isinstance(vid_data, list) and vid_data:
-                vid_data = vid_data[0]
-            if isinstance(vid_data, dict) and vid_data:
-                working_ep = vid_api
-                diag_fields = {
-                    k: str(vid_data.get(k))[:80]
-                    for k in (
-                        "enc_type",
-                        "hls_stream_type",
-                        "uhs_version",
-                        "cookie_key",
-                        "cookie_value",
-                        "decryption_key",
-                        "video_key",
-                        "iv_string",
-                        "webdrm_links",
-                        "drm_license_url",
-                        "drm_certificate_url",
-                        "video_player_token",
-                        "file_link",
-                        "download_link",
-                        "download_link2",
-                        "recording_hls",
-                        "video_player_url",
-                        "download_url_higher_version",
-                        "download_url_lower_version",
-                        "hls_url",
-                        "stream_url",
-                        "recording_url",
-                        "play_url",
-                        "embed_url",
-                    )
-                    if vid_data.get(k) not in (None, "", "0", 0, False, [])
-                }
-                enc_list = vid_data.get("encrypted_links") if isinstance(vid_data.get("encrypted_links"), list) else []
-                enc_summary = []
-                for el in enc_list[:6]:
-                    if isinstance(el, dict):
-                        q_lbl = el.get("quality") or el.get("resolution") or "?"
-                        p_dec = _try_decrypt_url(el.get("path") or el.get("url") or "")
-                        b1_dec = _try_decrypt_url(el.get("backup_url") or el.get("backup_url1") or el.get("backupUrl1") or "")
-                        b2_dec = _try_decrypt_url(el.get("backup_url2") or el.get("backupUrl2") or "")
-                        k_raw = str(el.get("key") or el.get("drm_key") or el.get("xor_key") or el.get("k") or "")
-                        k_tag = f"|key_len={len(k_raw)}" if k_raw else ""
-                        enc_summary.append(
-                            f"{q_lbl}:{p_dec.split('?')[0][:110]}|b1={b1_dec.split('?')[0][:65]}|b2={b2_dec.split('?')[0][:65]}{k_tag}"
+        sup_vid = _SUPPRESS_404_LOG.set(True)
+        try:
+            for vid_api in endpoints:
+                vid_res = await fetch(session, vid_api, headers)
+                if not isinstance(vid_res, dict):
+                    continue
+                vid_data = vid_res.get("data", {})
+                if isinstance(vid_data, list) and vid_data:
+                    vid_data = vid_data[0]
+                if isinstance(vid_data, dict) and vid_data:
+                    working_ep = vid_api
+                    diag_fields = {
+                        k: str(vid_data.get(k))[:80]
+                        for k in (
+                            "enc_type",
+                            "hls_stream_type",
+                            "uhs_version",
+                            "cookie_key",
+                            "cookie_value",
+                            "decryption_key",
+                            "video_key",
+                            "iv_string",
+                            "webdrm_links",
+                            "drm_license_url",
+                            "drm_certificate_url",
+                            "video_player_token",
+                            "file_link",
+                            "download_link",
+                            "download_link2",
+                            "recording_hls",
+                            "video_player_url",
+                            "download_url_higher_version",
+                            "download_url_lower_version",
+                            "hls_url",
+                            "stream_url",
+                            "recording_url",
+                            "play_url",
+                            "embed_url",
                         )
-                el0_keys = list(enc_list[0].keys()) if (enc_list and isinstance(enc_list[0], dict)) else []
-                c_hdr_diag = _extract_cookie_header(vid_data)
-                LOGGER.info(
-                    f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} el0_keys={el0_keys} "
-                    f"cookie_dec_len={len(c_hdr_diag)} all_keys={sorted(vid_data.keys())} "
-                    f"non_empty={diag_fields} items={enc_summary}"
-                )
-                if extra_meta is not None:
-                    if not extra_meta.get("cookie"):
-                        c_hdr = _extract_cookie_header(vid_data)
-                        if c_hdr:
-                            extra_meta["cookie"] = c_hdr
-                    if not extra_meta.get("thumbnail"):
-                        vid_thumb = extract_video_thumbnail(vid_data)
-                        if vid_thumb:
-                            extra_meta["thumbnail"] = vid_thumb
-                    if _extract_quiz_refs(vid_data) or any(vid_data.get(k) for k in QUIZ_JSON_URL_KEYS):
-                        extra_meta.setdefault("quiz_items", []).append(vid_data)
-                    if extra_meta.get("_quiz_probe_only"):
-                        return ""
-                _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
-                if collected_urls:
-                    break
+                        if vid_data.get(k) not in (None, "", "0", 0, False, [])
+                    }
+                    enc_list = vid_data.get("encrypted_links") if isinstance(vid_data.get("encrypted_links"), list) else []
+                    enc_summary = []
+                    for el in enc_list[:6]:
+                        if isinstance(el, dict):
+                            q_lbl = el.get("quality") or el.get("resolution") or "?"
+                            p_dec = _try_decrypt_url(el.get("path") or el.get("url") or "")
+                            b1_dec = _try_decrypt_url(el.get("backup_url") or el.get("backup_url1") or el.get("backupUrl1") or "")
+                            b2_dec = _try_decrypt_url(el.get("backup_url2") or el.get("backupUrl2") or "")
+                            k_raw = str(el.get("key") or el.get("drm_key") or el.get("xor_key") or el.get("k") or "")
+                            k_tag = f"|key_len={len(k_raw)}" if k_raw else ""
+                            enc_summary.append(
+                                f"{q_lbl}:{p_dec.split('?')[0][:110]}|b1={b1_dec.split('?')[0][:65]}|b2={b2_dec.split('?')[0][:65]}{k_tag}"
+                            )
+                    el0_keys = list(enc_list[0].keys()) if (enc_list and isinstance(enc_list[0], dict)) else []
+                    c_hdr_diag = _extract_cookie_header(vid_data)
+                    LOGGER.info(
+                        f"[VideoFieldDiag] id={video_id} enc_links={len(enc_list)} el0_keys={el0_keys} "
+                        f"cookie_dec_len={len(c_hdr_diag)} all_keys={sorted(vid_data.keys())} "
+                        f"non_empty={diag_fields} items={enc_summary}"
+                    )
+                    if extra_meta is not None:
+                        if not extra_meta.get("cookie"):
+                            c_hdr = _extract_cookie_header(vid_data)
+                            if c_hdr:
+                                extra_meta["cookie"] = c_hdr
+                        if not extra_meta.get("thumbnail"):
+                            vid_thumb = extract_video_thumbnail(vid_data)
+                            if vid_thumb:
+                                extra_meta["thumbnail"] = vid_thumb
+                        if _extract_quiz_refs(vid_data) or any(vid_data.get(k) for k in QUIZ_JSON_URL_KEYS):
+                            extra_meta.setdefault("quiz_items", []).append(vid_data)
+                        if extra_meta.get("_quiz_probe_only"):
+                            return ""
+                    _add_urls(extract_best_video_url(vid_data, preferred_resolution=preferred_resolution))
+                    if collected_urls and _has_active_non_drm(collected_urls):
+                        break
+        finally:
+            _SUPPRESS_404_LOG.reset(sup_vid)
 
         # If only /drm/ links were returned, check Android source once on the working endpoint for non-DRM links
         if working_ep and not _has_active_non_drm(collected_urls):
@@ -1561,23 +1572,27 @@ async def resolve_single_video_url(
                 f"{api_base}/get/get_mpd_drm_links?videoid={video_id}&folder_wise_course=1",
                 f"{api_base}/get/get_mpd_drm_links?videoid={video_id}&folder_wise_course=0",
             ]
-            for drm_api in drm_endpoints:
-                drm_res = await fetch(session, drm_api, headers)
-                if not isinstance(drm_res, dict):
-                    continue
-                drm_data = drm_res.get("data")
-                if isinstance(drm_data, list) and drm_data:
-                    LOGGER.info(f"[MPD/DRM Links Found] id={video_id} count={len(drm_data)}")
-                    _add_urls(
-                        extract_best_video_url({"drm_links": drm_data}, preferred_resolution=preferred_resolution)
-                    )
-                    if collected_urls:
-                        break
-                elif isinstance(drm_data, dict) and drm_data:
-                    LOGGER.info(f"[MPD/DRM Dict Found] id={video_id} keys={list(drm_data.keys())[:20]}")
-                    _add_urls(extract_best_video_url(drm_data, preferred_resolution=preferred_resolution))
-                    if collected_urls:
-                        break
+            sup_drm = _SUPPRESS_404_LOG.set(True)
+            try:
+                for drm_api in drm_endpoints:
+                    drm_res = await fetch(session, drm_api, headers)
+                    if not isinstance(drm_res, dict):
+                        continue
+                    drm_data = drm_res.get("data")
+                    if isinstance(drm_data, list) and drm_data:
+                        LOGGER.info(f"[MPD/DRM Links Found] id={video_id} count={len(drm_data)}")
+                        _add_urls(
+                            extract_best_video_url({"drm_links": drm_data}, preferred_resolution=preferred_resolution)
+                        )
+                        if collected_urls and _has_active_non_drm(collected_urls):
+                            break
+                    elif isinstance(drm_data, dict) and drm_data:
+                        LOGGER.info(f"[MPD/DRM Dict Found] id={video_id} keys={list(drm_data.keys())[:20]}")
+                        _add_urls(extract_best_video_url(drm_data, preferred_resolution=preferred_resolution))
+                        if collected_urls and _has_active_non_drm(collected_urls):
+                            break
+            finally:
+                _SUPPRESS_404_LOG.reset(sup_drm)
 
     if collected_urls:
         non_drm = sorted(
