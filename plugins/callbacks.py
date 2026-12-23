@@ -8,12 +8,17 @@ Includes:
 import asyncio
 import base64
 import html
+import ipaddress
 import json
+import os
+import re
 import string
+from urllib.parse import urlparse
 from pyrogram import Client, filters
 from config import Config
 from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_contact_button, get_start_menu_keyboard, send_ui_message
+from listener import ListenerCancelled, cancel_waiters
 from master.database import db_instance
 from modules.appx_master import add_batch
 from modules.saved_batches import (
@@ -31,6 +36,139 @@ from modules.tasks import ACTIVE_BATCHES
 from modules.ui_editor import handle_ui_callback, send_start_screen
 
 _CACHED_APPS: list[dict] = []
+_CUSTOM_API_CHOICES: dict[int, list[dict]] = {}
+_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_URL_SCAN_RE = re.compile(r"https?://[^\s<>\"]+", re.I)
+_MAX_API_FILE_BYTES = 512 * 1024
+
+
+def _derive_app_name(api_url: str) -> str:
+    host = (urlparse(api_url).hostname or "").lower().strip(".")
+    label = host.split(".", 1)[0] if host else "Custom App"
+    if label.startswith("www") and len(label) > 4:
+        label = label[3:].lstrip("-_")
+    if label.endswith("api") and len(label) > 5:
+        label = label[:-3].rstrip("-_")
+    cleaned = " ".join(re.split(r"[-_]+", label)).strip()
+    return (cleaned.title() if cleaned else "Custom App")[:40]
+
+
+def _validate_custom_api_url(raw_url: str) -> str | None:
+    """Validate and normalize a user-supplied AppX API URL while blocking local/internal SSRF targets."""
+    val = str(raw_url or "").strip().strip("<>\"'")
+    if not val or any(ch.isspace() for ch in val):
+        return None
+    if val.lower().startswith(("javascript:", "data:", "file:", "ftp:", "vbscript:", "mailto:")):
+        return None
+    if "://" not in val:
+        val = f"https://{val}"
+    try:
+        parsed = urlparse(val)
+        port = parsed.port
+    except ValueError:
+        return None
+    except Exception:
+        return None
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password:
+        return None
+    if port not in (None, 80, 443):
+        return None
+
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or "." not in host:
+        return None
+    if host in {"localhost", "metadata.google.internal", "metadata"} or host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
+        return None
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            return None
+    except ValueError:
+        if not _HOST_RE.match(host):
+            return None
+
+    port_part = f":{parsed.port}" if parsed.port in (80, 443) and ((scheme == "http" and parsed.port != 80) or (scheme == "https" and parsed.port != 443)) else ""
+    path_part = (parsed.path or "").rstrip("/")
+    return f"{scheme}://{host}{port_part}{path_part}"
+
+
+def _parse_custom_appx_entries(raw_text: str) -> list[dict]:
+    """Parse one or more {name, api} entries from raw text, URL, .txt lines, or .json payload."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return []
+
+    name_keys = ("name", "app_name", "appName", "title", "Title", "select", "platform", "coaching", "institute", "app")
+    api_keys = ("api", "api_url", "apiUrl", "url", "URL", "base_url", "baseUrl", "link", "domain", "host")
+    entries: list[dict] = []
+
+    def _add(name_val: str | None, api_val: str | None):
+        norm_api = _validate_custom_api_url(api_val or "")
+        if not norm_api:
+            return
+        clean_name = " ".join(str(name_val or "").split()).strip()[:40] or _derive_app_name(norm_api)
+        entries.append({"name": clean_name, "api": norm_api})
+
+    def _walk_json(obj):
+        if isinstance(obj, list):
+            for item in obj:
+                _walk_json(item)
+            return
+        if isinstance(obj, str):
+            _add(None, obj)
+            return
+        if isinstance(obj, dict):
+            found_name = next((str(obj[k]).strip() for k in name_keys if isinstance(obj.get(k), str) and obj[k].strip()), None)
+            found_api = next((str(obj[k]).strip() for k in api_keys if isinstance(obj.get(k), str) and obj[k].strip()), None)
+            if found_api:
+                _add(found_name, found_api)
+                return
+            for k, v in obj.items():
+                if k == "_id":
+                    continue
+                if isinstance(v, str):
+                    _add(str(k).strip(), v)
+                elif isinstance(v, (dict, list)):
+                    _walk_json(v)
+
+    if text.startswith(("{", "[")):
+        try:
+            _walk_json(json.loads(text))
+        except Exception:
+            pass
+
+    if not entries:
+        for line in text.splitlines():
+            ln = line.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if "|" in ln:
+                left, _, right = ln.partition("|")
+                if _validate_custom_api_url(right):
+                    _add(left, right)
+                    continue
+                if _validate_custom_api_url(left):
+                    _add(right, left)
+                    continue
+            m = _URL_SCAN_RE.search(ln)
+            if m:
+                url_part = m.group(0).rstrip("),.;")
+                rest_name = (ln[: m.start()] + " " + ln[m.end() :]).strip(" \t-|:,;")
+                _add(rest_name or None, url_part)
+                continue
+            _add(None, ln)
+
+    dedup: dict[str, dict] = {}
+    for item in entries:
+        dedup.setdefault(item["api"].lower(), item)
+    return list(dedup.values())[:12]
 
 
 def _get_contact_button() -> KB:
@@ -182,7 +320,7 @@ def _build_alphabet_keyboard(apps: list[dict]) -> KM:
     }
     letters = sorted(available_letters) if available_letters else list(string.ascii_uppercase)
 
-    rows = []
+    rows = [[KB("🔗 Use Custom AppX API", callback_data="appx_custom", style="success")]]
     row = []
     for ch in letters:
         row.append(KB(f"🔤 {ch}", callback_data=f"alpha_action:{ch}:0"))
@@ -351,6 +489,205 @@ async def cb_appx_router(client, query):
             f"⏳ <i>Checking saved session...</i>"
         )
         asyncio.create_task(add_batch(client, query.message, api_url, app_name))
+
+
+@Client.on_callback_query(filters.regex(r"^appx_custom"), group=-1)
+async def cb_custom_appx_api(client, query):
+    """Allow users to login directly with their own AppX API URL or uploaded .txt/.json file."""
+    if not await _check_cb_auth(query, client):
+        return
+
+    data = str(query.data or "")
+    chat_id = query.message.chat.id
+
+    if data.startswith("appx_custom_cancel"):
+        cancel_waiters(chat_id)
+        await query.answer("Cancelled")
+        _CUSTOM_API_CHOICES.pop(chat_id, None)
+        if data.endswith(":az"):
+            apps = await _load_apps()
+            if apps:
+                await edit_ui_message(
+                    client,
+                    query.message,
+                    f"<blockquote><b>📚 SELECT COACHING PLATFORM (A–Z)</b></blockquote>\n\n"
+                    f"📦 <b>Available Apps:</b> <code>{len(apps)}</code>\n"
+                    f"👇 <i>Pick the starting letter of your app, or use a custom AppX API:</i>",
+                    reply_markup=_build_alphabet_keyboard(apps),
+                )
+                return
+        is_adm = db_instance.is_admin(query.from_user.id)
+        await send_start_screen(client, chat_id, is_admin=is_adm, replace_msg=query.message)
+        return
+
+    if data.startswith("appx_custom_pick:"):
+        idx_str = data.split(":", 1)[1].strip()
+        choices = _CUSTOM_API_CHOICES.get(chat_id) or []
+        if not idx_str.isdigit() or int(idx_str) >= len(choices):
+            await query.answer("❌ Selection expired! Try again.", show_alert=True)
+            return
+        chosen = choices[int(idx_str)]
+        _CUSTOM_API_CHOICES.pop(chat_id, None)
+        await query.answer(f"📱 {chosen['name']}")
+        status_msg = await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>📱 CUSTOM APPX PLATFORM</b>\n"
+            f"🏷 <b>App:</b> {html.escape(chosen['name'])}\n"
+            f"🔗 <b>API:</b> <code>{html.escape(chosen['api'])}</code></blockquote>\n\n"
+            f"⏳ <i>Checking saved session...</i>",
+        )
+        asyncio.create_task(add_batch(client, status_msg, chosen["api"], chosen["name"]))
+        return
+
+    # Entry point: appx_custom
+    await query.answer()
+    _CUSTOM_API_CHOICES.pop(chat_id, None)
+    prompt_kb = KM(
+        [
+            [KB("📚 Browse A–Z List", callback_data="appx_custom_cancel:az", style="primary")],
+            [KB("🏠 Home", callback_data="appx_custom_cancel", style="danger")],
+        ]
+    )
+    prompt_msg = await edit_ui_message(
+        client,
+        query.message,
+        "<blockquote><b>🔗 DIRECT APPX API LOGIN</b></blockquote>\n\n"
+        "Send your <b>AppX / ClassX API URL</b> or upload a <b><code>.txt</code> / <code>.json</code></b> file:\n"
+        "<blockquote>• <code>https://yourappapi.classx.co.in</code>\n"
+        "• <code>My Coaching | https://yourappapi.classx.co.in</code>\n"
+        "• Upload <code>api.txt</code> or <code>appxapi.json</code> <i>(max 512 KB)</i></blockquote>\n\n"
+        "⏳ <i>Waiting for input (3m timeout) • Send <code>/cancel</code> to abort</i>",
+        reply_markup=prompt_kb,
+        disable_web_page_preview=True,
+    )
+
+    try:
+        inp = await client.listen(chat_id=chat_id, timeout=180)
+    except ListenerCancelled:
+        return
+    except asyncio.TimeoutError:
+        await edit_ui_message(
+            client,
+            prompt_msg,
+            "<blockquote><b>⏰ INPUT TIMED OUT</b></blockquote>\n"
+            "<i>Tap <b>Try Again</b> or browse the A–Z list.</i>",
+            reply_markup=KM(
+                [
+                    [KB("🔄 Try Again", callback_data="appx_custom", style="success")],
+                    [KB("📚 Browse A–Z List", callback_data="appxlist", style="primary")],
+                    [KB("🏠 Home", callback_data="home", style="danger")],
+                ]
+            ),
+        )
+        return
+
+    raw_text = ""
+    dl_path = None
+    too_large = False
+    bad_ext = False
+    try:
+        doc = getattr(inp, "document", None)
+        if doc:
+            fname = str(getattr(doc, "file_name", "") or "").lower()
+            fsize = int(getattr(doc, "file_size", 0) or 0)
+            if fsize > _MAX_API_FILE_BYTES:
+                too_large = True
+            elif fname and not fname.endswith((".txt", ".json")):
+                bad_ext = True
+            else:
+                dl_path = await inp.download()
+                with open(dl_path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw_text = f.read(_MAX_API_FILE_BYTES)
+        else:
+            raw_text = str(getattr(inp, "text", None) or getattr(inp, "caption", None) or "").strip()
+    finally:
+        try:
+            if dl_path and os.path.exists(dl_path):
+                os.remove(dl_path)
+        except Exception:
+            pass
+        try:
+            await inp.delete()
+        except Exception:
+            pass
+
+    if raw_text.lower() in {"/cancel", "cancel"}:
+        apps = await _load_apps()
+        await edit_ui_message(
+            client,
+            prompt_msg,
+            f"<blockquote><b>📚 SELECT COACHING PLATFORM (A–Z)</b></blockquote>\n\n"
+            f"📦 <b>Available Apps:</b> <code>{len(apps)}</code>\n"
+            f"👇 <i>Pick the starting letter of your app:</i>",
+            reply_markup=_build_alphabet_keyboard(apps),
+        )
+        return
+
+    retry_kb = KM(
+        [
+            [KB("🔄 Try Again", callback_data="appx_custom", style="success")],
+            [KB("📚 Browse A–Z List", callback_data="appxlist", style="primary")],
+            [KB("🏠 Home", callback_data="home", style="danger")],
+        ]
+    )
+    if too_large:
+        await edit_ui_message(
+            client,
+            prompt_msg,
+            "<blockquote><b>❌ FILE TOO LARGE</b></blockquote>\n<i>Please upload a <code>.txt</code> or <code>.json</code> file under 512 KB.</i>",
+            reply_markup=retry_kb,
+        )
+        return
+    if bad_ext:
+        await edit_ui_message(
+            client,
+            prompt_msg,
+            "<blockquote><b>❌ UNSUPPORTED FILE TYPE</b></blockquote>\n<i>Only <code>.txt</code> and <code>.json</code> files are supported, or paste the API URL directly.</i>",
+            reply_markup=retry_kb,
+        )
+        return
+
+    entries = _parse_custom_appx_entries(raw_text)
+    if not entries:
+        await edit_ui_message(
+            client,
+            prompt_msg,
+            "<blockquote><b>❌ INVALID APPX API URL</b></blockquote>\n\n"
+            "Could not find a valid public <code>http(s)://</code> AppX API URL.\n"
+            "<i>Example: <code>https://yourappapi.classx.co.in</code></i>",
+            reply_markup=retry_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
+    if len(entries) == 1:
+        chosen = entries[0]
+        status_msg = await edit_ui_message(
+            client,
+            prompt_msg,
+            f"<blockquote><b>📱 CUSTOM APPX PLATFORM</b>\n"
+            f"🏷 <b>App:</b> {html.escape(chosen['name'])}\n"
+            f"🔗 <b>API:</b> <code>{html.escape(chosen['api'])}</code></blockquote>\n\n"
+            f"⏳ <i>Checking saved session...</i>",
+        )
+        asyncio.create_task(add_batch(client, status_msg, chosen["api"], chosen["name"]))
+        return
+
+    _CUSTOM_API_CHOICES[chat_id] = entries
+    rows = [
+        [KB(f"📱 {e['name'][:36]}", callback_data=f"appx_custom_pick:{i}", style="primary")]
+        for i, e in enumerate(entries[:12])
+    ]
+    rows.append([KB("🔄 Upload Another", callback_data="appx_custom", style="success")])
+    rows.append([KB("📚 Browse A–Z List", callback_data="appxlist"), KB("🏠 Home", callback_data="home", style="danger")])
+    await edit_ui_message(
+        client,
+        prompt_msg,
+        f"<blockquote><b>📋 MULTIPLE APPX APIs FOUND ({len(entries)})</b></blockquote>\n\n"
+        f"<i>Tap any app below to open login:</i>",
+        reply_markup=KM(rows),
+    )
 
 
 # ==========================================

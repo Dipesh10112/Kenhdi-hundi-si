@@ -562,11 +562,13 @@ def home():
 def get_start_menu_keyboard(is_admin: bool = False) -> KM:
     """Role-aware main menu keyboard (Bot Stats, Shortener & UI Editor visible to Admin only)."""
     sel_txt, sel_st = get_ui_btn("select_app", "📚 Select AppX / ClassX App", "primary")
+    cus_txt, cus_st = get_ui_btn("custom_api", "🔗 Direct AppX API Login", "success")
     bat_txt, bat_st = get_ui_btn("my_batches", "📋 My Batches", "success")
     hlp_txt, hlp_st = get_ui_btn("help", "📖 Help & Guide", None)
     leg_txt, leg_st = get_ui_btn("legal", "⚖️ Legal Disclaimer", None)
     rows = [
         [KB(sel_txt, callback_data="appxlist", style=sel_st)],
+        [KB(cus_txt, callback_data="appx_custom", style=cus_st)],
         [
             KB(bat_txt, callback_data="show_batch_list", style=bat_st),
             KB(hlp_txt, callback_data="help", style=hlp_st),
