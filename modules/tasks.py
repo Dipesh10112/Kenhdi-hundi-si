@@ -27,6 +27,7 @@ from modules.appx_master import (
     RateLimitError,
 )
 
+from modules import captions as _captions_mod
 from modules.captions import (  # noqa: F401
     DEV_BRAND,
     IST,
@@ -852,12 +853,13 @@ async def start_live_stream_batch(
 
     mode_icon = "♻️" if force_reupload else "⚡"
     mode_label = "FULL RECOVERY" if force_reupload else "LIVE STREAM"
+    brand_label = _captions_mod.DEV_BRAND
     if not status_msg and chat_id:
         try:
             status_msg = await send_progress_card(
                 bot,
                 int(chat_id),
-                f"<blockquote><b>{mode_icon} {DEV_BRAND} • {mode_label}</b></blockquote>\n\n"
+                f"<blockquote><b>{mode_icon} {html.escape(brand_label)} • {mode_label}</b></blockquote>\n\n"
                 f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
                 f"🔍 <b>Status:</b> Scanning lectures &amp; preparing queue...</blockquote>",
                 photo=report_thumb,
@@ -906,8 +908,9 @@ async def start_live_stream_batch(
         header_icon = "♻️" if force_reupload else "⚡"
         header_label = "FULL RECOVERY" if force_reupload else "LIVE STREAM"
 
+        brand_label = _captions_mod.DEV_BRAND
         return (
-            f"<b>{header_icon} {DEV_BRAND} • {header_label}</b>\n"
+            f"<b>{header_icon} {html.escape(brand_label)} • {header_label}</b>\n"
             f"📚 {html.escape(str(course_name)[:65])} (<code>{course_id}</code>)\n\n"
             f"📊 [{overall_bar}] <b>{overall_pct:.1f}%</b> (<code>{counters['processed']}/{total_scanned}</code>)\n"
             f"⏱️ <code>{elapsed_str}</code> • 📡 {scan_state}\n\n"
@@ -1382,7 +1385,15 @@ async def start_live_stream_batch(
         topic_links = await _build_topic_links_for_batch(bot, course_id, chat_id) if chat_id else []
         if not scheduled:
             try:
-                summary_msg = msg.LAST_BATCH_COMPLETED.format(
+                class _SafePosFmt:
+                    @staticmethod
+                    def format(tpl: str, *args):
+                        count = len(__import__("re").findall(r"(?<!\{)\{\}(?!\})", tpl))
+                        if count > len(args):
+                            args = args + ("",) * (count - len(args))
+                        return tpl.format(*args)
+                summary_msg = _SafePosFmt.format(
+                    msg.LAST_BATCH_COMPLETED,
                     html.escape(str(course_id)),
                     html.escape(str(course_name)),
                     counters["pdf"],

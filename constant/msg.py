@@ -40,6 +40,7 @@ HELP_MSG = """<blockquote><b>📖 HELP &amp; COMMAND GUIDE</b>
 • <code>/deluser &lt;user_id&gt;</code> — Revoke user access
 • <code>/users</code> — List authorized users &amp; validity
 • <code>/shortener</code> — Manage URL shortener verification
+• <code>/ui</code> — Live UI customizer (texts, captions, buttons, colors)
 • <code>/restart</code> — Restart the bot</blockquote>"""
 
 

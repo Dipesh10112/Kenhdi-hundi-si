@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 from config import Config
 from constant import msg
-from constant.buttom import KB, KM
+from constant.buttom import KB, KM, get_ui_btn
 from logger import LOGGER
 from modules.thumbnails import _download_image_as_jpeg
 
@@ -59,7 +59,8 @@ def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include
         ],
     ]
     if include_back:
-        rows.append([KB("🔙 Back", callback_data=f"manage_batch:{cid}", style="primary")])
+        b_txt, b_st = get_ui_btn("back", "🔙 Back", "primary")
+        rows.append([KB(b_txt, callback_data=f"manage_batch:{cid}", style=b_st)])
     return KM(rows)
 
 
@@ -351,9 +352,14 @@ def _format_item_captions(
         "quiz_details": f"Interactive HTML Quiz ({int(question_count or 0)} Questions)",
     }
 
-    v_cap = msg.FIXED_VIDEO_CAPTION.format(**fmt_ctx)
-    p_cap = msg.FIXED_PDF_CAPTION.format(**fmt_ctx)
-    q_cap = msg.FIXED_QUIZ_CAPTION.format(**fmt_ctx)
+    class _SafeFmtDict(dict):
+        def __missing__(self, key):
+            return ""
+
+    safe_ctx = _SafeFmtDict(fmt_ctx)
+    v_cap = msg.FIXED_VIDEO_CAPTION.format_map(safe_ctx)
+    p_cap = msg.FIXED_PDF_CAPTION.format_map(safe_ctx)
+    q_cap = msg.FIXED_QUIZ_CAPTION.format_map(safe_ctx)
     return v_cap, p_cap, q_cap
 
 

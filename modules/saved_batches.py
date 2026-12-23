@@ -13,7 +13,7 @@ import base64
 import html
 import json
 
-from constant.buttom import KB, KM, edit_ui_message, send_ui_message
+from constant.buttom import KB, KM, edit_ui_message, get_ui_btn, send_ui_message
 from listener import ListenerCancelled
 from master.database import db_instance
 from modules.appx_master import fetch_batch_subjects
@@ -38,7 +38,9 @@ _BATCH_SUBJECTS_CACHE: dict[tuple[str, str], list[str]] = {}
 
 
 def back_close_keyboard() -> KM:
-    return KM([[KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")]])
+    h_txt, h_st = get_ui_btn("home", "🏠 Home", "primary")
+    c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
+    return KM([[KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)]])
 
 
 def can_view_batch(user_id: int, batch_doc: dict | None) -> bool:
@@ -500,11 +502,15 @@ async def handle_batch_manager(client, query):
             f"📡 <b>Status:</b> <code>{status}</code>"
             f"{extra_note}</blockquote>"
         )
+        res_txt, res_st = get_ui_btn("resume", "▶️ Resume", "success")
+        reu_txt, reu_st = get_ui_btn("reupload", "♻️ Full Re-Upload", "primary")
+        stp_txt, stp_st = get_ui_btn("stop", "🛑 Stop", "danger")
+        del_txt, del_st = get_ui_btn("delete", "🗑️ Delete", "danger")
         buttons = KM(
             [
                 [
-                    KB("▶️ Resume", callback_data=f"batch_action:resume:{cid}", style="success"),
-                    KB("♻️ Full Re-Upload", callback_data=f"batch_action:reupload:{cid}", style="primary"),
+                    KB(res_txt, callback_data=f"batch_action:resume:{cid}", style=res_st),
+                    KB(reu_txt, callback_data=f"batch_action:reupload:{cid}", style=reu_st),
                 ],
                 [
                     KB("🎞️ Quality", callback_data=f"batch_action:resolution:{cid}"),
@@ -515,8 +521,8 @@ async def handle_batch_manager(client, query):
                     KB("🏷 Credit / Link", callback_data=f"batch_action:credit:{cid}"),
                 ],
                 [
-                    KB("🛑 Stop", callback_data=f"batch_action:stop:{cid}", style="danger"),
-                    KB("🗑️ Delete", callback_data=f"batch_action:delete:{cid}", style="danger"),
+                    KB(stp_txt, callback_data=f"batch_action:stop:{cid}", style=stp_st),
+                    KB(del_txt, callback_data=f"batch_action:delete:{cid}", style=del_st),
                 ],
                 [KB("🔙 Back to Batches", callback_data="show_batch_list", style="primary")],
             ]

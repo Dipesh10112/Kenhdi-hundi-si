@@ -26,6 +26,7 @@ from modules.shortener import (
     render_shortener_admin_panel,
 )
 from modules.tasks import stop_and_cleanup_batch
+from modules.ui_editor import render_ui_panel
 
 
 def _is_admin(user_id: int) -> bool:
@@ -398,6 +399,14 @@ async def shortener_config_cmd(client, message):
         cfg = await db_instance.get_shortener_config()
 
     text, kb = render_shortener_admin_panel(cfg, notice=notice)
+    await send_ui_message(client, message, text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@Client.on_message(filters.command(["ui", "uieditor", "setui"]), group=-1)
+async def ui_editor_cmd(client, message):
+    if not message.from_user or not _is_admin(message.from_user.id):
+        return
+    text, kb = render_ui_panel()
     await send_ui_message(client, message, text, reply_markup=kb, disable_web_page_preview=True)
 
 

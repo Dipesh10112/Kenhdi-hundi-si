@@ -27,6 +27,7 @@ from modules.saved_batches import (
 )
 from modules.shortener import build_verification_prompt, handle_shortener_callback
 from modules.tasks import ACTIVE_BATCHES
+from modules.ui_editor import handle_ui_callback
 
 _CACHED_APPS: list[dict] = []
 
@@ -396,3 +397,8 @@ async def cb_caption_style(client, query):
 @Client.on_callback_query(filters.regex(r"^shortener_cb:"), group=-1)
 async def cb_shortener_admin(client, query):
     await handle_shortener_callback(client, query)
+
+
+@Client.on_callback_query(filters.regex(r"^ui_cb:"), group=-1)
+async def cb_ui_editor_admin(client, query):
+    await handle_ui_callback(client, query)

@@ -30,6 +30,7 @@ from config import Config
 from logger import LOGGER
 from master.database import db_instance
 from modules.scheduler import start_daily_schedulers
+from modules.ui_editor import load_and_apply_ui_config
 from upload_appxapis import sync_appxapis_to_db
 
 from flask import Flask
@@ -119,6 +120,10 @@ async def main():
                 print(f"STARTUP MESSAGE FAILED: {e!r}", flush=True)
 
         # Startup auto-recovery disabled to prevent 429 rate limits on restart; use /reupload <batch_id> manually
+        try:
+            await load_and_apply_ui_config()
+        except Exception as ui_err:
+            LOGGER.warning(f"Failed to load saved UI config on startup: {ui_err}")
         tasks.append(asyncio.create_task(keep_alive_ping()))
         tasks.append(asyncio.create_task(start_daily_schedulers(bot)))
         tasks.append(asyncio.create_task(sync_appxapis_to_db(db_instance.client)))

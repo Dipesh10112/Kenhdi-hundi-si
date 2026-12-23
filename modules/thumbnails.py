@@ -202,16 +202,20 @@ async def _pick_best_video_frame(filename: str, raw_thumb: str) -> str | None:
                     pass
 
 
-async def watermark_image(image_path, watermark=THUMB_WATERMARK):
+async def watermark_image(image_path, watermark=None):
     try:
+        wm_text = str(watermark if watermark is not None else THUMB_WATERMARK)
+        if not wm_text.strip():
+            return image_path
         with Image.open(image_path) as img:
             _, height = img.size
         font_size = max(int(height * 0.05), 12)
 
         output_path = f"wm_{os.path.basename(image_path)}"
+        safe_wm = wm_text.replace("'", "").replace(":", " ")
         cmd = (
             f'ffmpeg -i {shlex.quote(image_path)} '
-            f'-vf "drawtext=text=\'{watermark}\':fontsize={font_size}:fontcolor=white:x=10:y=H-th-10" '
+            f'-vf "drawtext=text=\'{safe_wm}\':fontsize={font_size}:fontcolor=white:x=10:y=H-th-10" '
             f'{shlex.quote(output_path)} -y'
         )
         proc = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)

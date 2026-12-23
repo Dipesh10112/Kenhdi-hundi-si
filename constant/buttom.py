@@ -13,6 +13,30 @@ from logger import LOGGER
 
 VALID_BUTTON_STYLES = ("primary", "success", "danger")
 _BOT_API_SESSIONS: dict[int, aiohttp.ClientSession] = {}
+UI_BUTTON_OVERRIDES: dict[str, dict] = {}
+
+
+def set_ui_button_overrides(overrides: dict | None):
+    """Replace active in-memory button label/style overrides."""
+    UI_BUTTON_OVERRIDES.clear()
+    if isinstance(overrides, dict):
+        for k, v in overrides.items():
+            if isinstance(v, dict):
+                UI_BUTTON_OVERRIDES[str(k)] = dict(v)
+
+
+def get_ui_btn(key: str, default_text: str, default_style: str | None = None) -> tuple[str, str | None]:
+    """Return effective (label, style) for a UI button key."""
+    ov = UI_BUTTON_OVERRIDES.get(key)
+    if not isinstance(ov, dict):
+        return default_text, default_style
+    text = str(ov.get("text") or "").strip() or default_text
+    if "style" in ov:
+        raw_style = ov.get("style")
+        style = raw_style if raw_style in VALID_BUTTON_STYLES else None
+    else:
+        style = default_style
+    return text, style
 
 
 class KB(_PyroKB):
@@ -251,69 +275,88 @@ def get_contact_url() -> str:
 
 def get_contact_button(label: str = "💬 Contact Admin", style: str | None = "primary") -> KB:
     """Inline button pointing to the configured USERLINK/Contact Admin URL."""
-    return KB(label, url=get_contact_url(), style=style)
+    btn_text, btn_style = get_ui_btn("contact", label, style)
+    return KB(btn_text, url=get_contact_url(), style=btn_style)
 
 
 def contact():
     """Contact/support keyboard."""
+    h_txt, h_st = get_ui_btn("home", "🏠 Home", "primary")
+    c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     keyboard = KM([
         [get_contact_button("📞 Contact Admin", style="primary")],
         [KB("📺 Tutorial", url=Config.TUTORIAL_VIDEO, style="success")],
-        [KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")]
+        [KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)]
     ])
     return keyboard
 
 
 def help_keyboard():
     """Help menu keyboard."""
+    a_txt, a_st = get_ui_btn("select_app", "📱 Add Batch", "primary")
+    b_txt, b_st = get_ui_btn("my_batches", "📊 My Batches", "success")
+    h_txt, h_st = get_ui_btn("home", "🏠 Home", "primary")
+    c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     keyboard = KM([
-        [KB("📱 Add Batch", callback_data="appxlist", style="primary")],
-        [KB("📊 My Batches", callback_data="show_batch", style="success")],
+        [KB(a_txt, callback_data="appxlist", style=a_st)],
+        [KB(b_txt, callback_data="show_batch", style=b_st)],
         [KB("⚙️ Manage Batch", callback_data="manage_batch")],
         [KB("🗑️ Delete Batch", callback_data="delete_batch", style="danger")],
         [get_contact_button("📞 Contact", style="primary")],
-        [KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")]
+        [KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)]
     ])
     return keyboard
 
 
 def home():
     """Home/start screen keyboard."""
+    c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     keyboard = KM([
         [KB("📱 Add Batch", callback_data="appxlist", style="primary")],
         [KB("📊 My Batches", callback_data="show_batch", style="success"), KB("⚙️ Manage", callback_data="manage_batch")],
         [KB("🗑️ Delete Batch", callback_data="delete_batch", style="danger")],
         [KB("📚 Help", callback_data="help"), KB("⚖️ Legal", callback_data="legal")],
-        [KB("❌ Close", callback_data="close", style="danger")]
+        [KB(c_txt, callback_data="close", style=c_st)]
     ])
     return keyboard
 
 
 def get_start_menu_keyboard(is_admin: bool = False) -> KM:
-    """Role-aware main menu keyboard (Bot Stats & Shortener Settings visible to Admin only)."""
+    """Role-aware main menu keyboard (Bot Stats, Shortener & UI Editor visible to Admin only)."""
+    sel_txt, sel_st = get_ui_btn("select_app", "📚 Select AppX / ClassX App", "primary")
+    bat_txt, bat_st = get_ui_btn("my_batches", "📋 My Batches", "success")
+    hlp_txt, hlp_st = get_ui_btn("help", "📖 Help & Guide", None)
+    leg_txt, leg_st = get_ui_btn("legal", "⚖️ Legal Disclaimer", None)
     rows = [
-        [KB("📚 Select AppX / ClassX App", callback_data="appxlist", style="primary")],
+        [KB(sel_txt, callback_data="appxlist", style=sel_st)],
         [
-            KB("📋 My Batches", callback_data="show_batch_list", style="success"),
-            KB("📖 Help & Guide", callback_data="help"),
+            KB(bat_txt, callback_data="show_batch_list", style=bat_st),
+            KB(hlp_txt, callback_data="help", style=hlp_st),
         ],
     ]
     if is_admin:
+        st_txt, st_st = get_ui_btn("stats", "📊 Bot Stats", "primary")
+        sh_txt, sh_st = get_ui_btn("shortener", "🔐 Shortener", "primary")
+        ui_txt, ui_st = get_ui_btn("ui_editor", "🎨 UI Editor", "primary")
         rows.append(
             [
-                KB("📊 Bot Stats", callback_data="stats", style="primary"),
-                KB("🔐 Shortener", callback_data="shortener_cb:panel", style="primary"),
+                KB(st_txt, callback_data="stats", style=st_st),
+                KB(sh_txt, callback_data="shortener_cb:panel", style=sh_st),
             ]
         )
-    rows.append([KB("⚖️ Legal Disclaimer", callback_data="legal")])
+        rows.append([KB(ui_txt, callback_data="ui_cb:panel", style=ui_st)])
+    rows.append([KB(leg_txt, callback_data="legal", style=leg_st)])
     return KM(rows)
 
 
 def yt_keyboard(watchurl, downloadurl):
     """YouTube video action keyboard."""
+    w_txt, w_st = get_ui_btn("yt_watch", "▶️ Watch on YouTube", "danger")
+    o_txt, o_st = get_ui_btn("yt_open", "📥 Open Direct Link", "primary")
+    c_txt, c_st = get_ui_btn("close", "✖️ Close", "danger")
     keyboard = KM([
-        [KB("▶️ Watch on YouTube", url=watchurl, style="danger")],
-        [KB("📥 Open Direct Link", url=downloadurl, style="primary")],
-        [KB("✖️ Close", callback_data="close", style="danger")]
+        [KB(w_txt, url=watchurl, style=w_st)],
+        [KB(o_txt, url=downloadurl, style=o_st)],
+        [KB(c_txt, callback_data="close", style=c_st)]
     ])
     return keyboard

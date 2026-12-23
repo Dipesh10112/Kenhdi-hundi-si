@@ -143,6 +143,38 @@ class Database:
             await self.settings.update_one({"_id": "shortener"}, {"$set": updates}, upsert=True)
         return await self.get_shortener_config()
 
+    # ==========================================
+    # 1C. LIVE BOT UI CUSTOMIZATION CONFIG
+    # ==========================================
+    async def get_ui_config(self) -> dict:
+        """Load saved UI customization overrides (messages, buttons, brand) from settings."""
+        try:
+            doc = await self.settings.find_one({"_id": "ui_config"})
+            if isinstance(doc, dict):
+                return {
+                    "messages": dict(doc.get("messages") or {}),
+                    "buttons": dict(doc.get("buttons") or {}),
+                    "brand": dict(doc.get("brand") or {}),
+                }
+        except Exception as e:
+            LOGGER.warning(f"Failed loading ui_config from DB: {e}")
+        return {"messages": {}, "buttons": {}, "brand": {}}
+
+    async def save_ui_config(self, ui_doc: dict) -> dict:
+        """Persist UI customization overrides into settings collection."""
+        clean = {
+            "messages": dict(ui_doc.get("messages") or {}),
+            "buttons": dict(ui_doc.get("buttons") or {}),
+            "brand": dict(ui_doc.get("brand") or {}),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await self.settings.update_one({"_id": "ui_config"}, {"$set": clean}, upsert=True)
+        return clean
+
+    async def reset_ui_config(self) -> None:
+        """Delete all saved UI overrides and restore factory defaults."""
+        await self.settings.delete_one({"_id": "ui_config"})
+
     async def create_verify_token(self, user_id: int) -> str:
         """Create a single-use shortener verification token bound to user_id."""
         uid = int(user_id)
