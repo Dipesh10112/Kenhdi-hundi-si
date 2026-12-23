@@ -28,7 +28,7 @@ from modules.saved_batches import (
 )
 from modules.shortener import build_verification_prompt, handle_shortener_callback
 from modules.tasks import ACTIVE_BATCHES
-from modules.ui_editor import handle_ui_callback
+from modules.ui_editor import handle_ui_callback, send_start_screen
 
 _CACHED_APPS: list[dict] = []
 
@@ -222,13 +222,7 @@ async def cb_main_menu(client, query):
 
     if data == "home":
         is_adm = db_instance.is_admin(query.from_user.id)
-        await edit_ui_message(
-            client,
-            query.message,
-            msg.START_MSG,
-            reply_markup=get_start_menu_keyboard(is_admin=is_adm),
-            disable_web_page_preview=True,
-        )
+        await send_start_screen(client, query.message.chat.id, is_admin=is_adm, replace_msg=query.message)
 
     elif data == "help":
         await edit_ui_message(client, query.message, msg.HELP_MSG, reply_markup=_back_close_keyboard(), disable_web_page_preview=True)

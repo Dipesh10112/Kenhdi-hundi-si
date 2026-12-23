@@ -3,6 +3,9 @@ constant/buttom.py - Keyboard button layouts & Telegram Bot API 9.4 color style 
 Supports native Telegram button colors ('primary', 'success', 'danger') via Bot API
 while remaining 100% compatible with Pyrofork 2.3.61 MTProto fallback.
 """
+import json
+import os
+import re
 from types import SimpleNamespace
 import aiohttp
 from pyrogram.errors import MessageNotModified
@@ -13,6 +16,7 @@ from logger import LOGGER
 
 VALID_BUTTON_STYLES = ("primary", "success", "danger")
 _BOT_API_SESSIONS: dict[int, aiohttp.ClientSession] = {}
+_MEDIA_FILE_ID_CACHE: dict[str, tuple[str, str]] = {}
 UI_BUTTON_OVERRIDES: dict[str, dict] = {}
 
 
@@ -126,15 +130,85 @@ async def _call_bot_api(method: str, payload: dict) -> tuple[bool, dict | str]:
         return False, str(e)
 
 
+async def _call_bot_api_multipart(method: str, form: aiohttp.FormData) -> tuple[bool, dict | str]:
+    token = str(getattr(Config, "BOT_TOKEN", "") or "").strip()
+    if not token:
+        return False, "Missing BOT_TOKEN"
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    try:
+        session = await _get_bot_api_session()
+        async with session.post(url, data=form) as resp:
+            data = await resp.json(content_type=None)
+            if isinstance(data, dict) and data.get("ok"):
+                return True, data.get("result") or {}
+            desc = str(data.get("description") if isinstance(data, dict) else data)
+            return False, desc
+    except Exception as e:
+        return False, str(e)
+
+
+def _message_has_media(msg_obj) -> bool:
+    """Return True if msg_obj carries a photo/animation/video/document attachment."""
+    if not msg_obj:
+        return False
+    return bool(
+        getattr(msg_obj, "is_media", False)
+        or getattr(msg_obj, "photo", None)
+        or getattr(msg_obj, "animation", None)
+        or getattr(msg_obj, "video", None)
+        or getattr(msg_obj, "document", None)
+    )
+
+
+def _infer_media_kind(media_source: str, media_type: str = "auto") -> str:
+    mt = str(media_type or "auto").strip().lower()
+    if mt in ("animation", "gif"):
+        return "animation"
+    if mt == "photo":
+        return "photo"
+    src_clean = str(media_source or "").split("?", 1)[0].split("#", 1)[0].lower()
+    if src_clean.endswith((".gif", ".mp4")):
+        return "animation"
+    return "photo"
+
+
+def _extract_bot_api_file_id(res: dict, kind: str) -> str:
+    if not isinstance(res, dict):
+        return ""
+    if kind == "animation":
+        anim = res.get("animation") or res.get("document") or {}
+        if isinstance(anim, dict) and anim.get("file_id"):
+            return str(anim["file_id"])
+    photos = res.get("photo")
+    if isinstance(photos, list) and photos:
+        best = photos[-1]
+        if isinstance(best, dict) and best.get("file_id"):
+            return str(best["file_id"])
+    return ""
+
+
 class _BotApiMessageProxy:
     """Lightweight Message-compatible proxy returned when sending/editing colored-button messages via Bot API."""
 
-    def __init__(self, client, chat_id: int, message_id: int, text: str = ""):
+    def __init__(
+        self,
+        client,
+        chat_id: int,
+        message_id: int,
+        text: str = "",
+        is_media: bool = False,
+        media_kind: str | None = None,
+    ):
         self._client = client
         self.id = int(message_id)
         self.chat = SimpleNamespace(id=int(chat_id))
-        self.text = text
-        self.photo = None
+        self.text = "" if is_media else text
+        self.caption = text if is_media else ""
+        self.is_media = bool(is_media)
+        self.photo = True if (is_media and media_kind == "photo") else None
+        self.animation = True if (is_media and media_kind == "animation") else None
+        self.video = None
+        self.document = None
 
     async def edit_text(self, text: str, reply_markup=None, disable_web_page_preview: bool | None = None, **kwargs):
         return await edit_ui_message(
@@ -158,6 +232,152 @@ class _BotApiMessageProxy:
         if self._client:
             return await self._client.delete_messages(self.chat.id, self.id)
         return False
+
+
+async def send_ui_media_message(
+    client,
+    target,
+    media: str,
+    caption: str = "",
+    reply_markup=None,
+    media_type: str = "auto",
+    message_thread_id: int | None = None,
+):
+    """Send a Photo or GIF/Animation with optional colored inline buttons (Bot API + Pyrofork fallback)."""
+    chat_id = int(target.chat.id) if hasattr(target, "chat") else int(target)
+    kind = _infer_media_kind(media, media_type)
+    method = "sendAnimation" if kind == "animation" else "sendPhoto"
+    field = "animation" if kind == "animation" else "photo"
+    plain_len = len(re.sub(r"<[^>]+>", "", str(caption or "")))
+
+    # If caption exceeds Telegram's 1024-char media caption limit, send media alone then full text + buttons
+    if plain_len > 1000:
+        await send_ui_media_message(
+            client,
+            chat_id,
+            media,
+            caption="",
+            reply_markup=None,
+            media_type=kind,
+            message_thread_id=message_thread_id,
+        )
+        return await send_ui_message(
+            client,
+            chat_id,
+            caption,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+            message_thread_id=message_thread_id,
+        )
+
+    is_local = bool(media and os.path.isfile(media))
+    cache_key = ""
+    if is_local:
+        try:
+            abs_p = os.path.abspath(media)
+            cache_key = f"{abs_p}:{os.path.getmtime(abs_p)}:{kind}"
+        except OSError:
+            cache_key = os.path.abspath(media)
+
+    cached_entry = _MEDIA_FILE_ID_CACHE.get(cache_key) if cache_key else None
+    send_ref = cached_entry[0] if cached_entry else media
+    use_multipart = is_local and not cached_entry
+
+    markup_dict = serialize_markup_for_bot_api(reply_markup) if has_styled_buttons(reply_markup) else None
+
+    if has_styled_buttons(reply_markup) or is_local:
+        if use_multipart:
+            with open(media, "rb") as fh:
+                raw_bytes = fh.read()
+            form = aiohttp.FormData()
+            form.add_field("chat_id", str(chat_id))
+            if caption:
+                form.add_field("caption", caption)
+                form.add_field("parse_mode", "HTML")
+            if message_thread_id and int(message_thread_id) > 1:
+                form.add_field("message_thread_id", str(int(message_thread_id)))
+            if markup_dict is not None:
+                form.add_field("reply_markup", json.dumps(markup_dict))
+            elif isinstance(reply_markup, KM):
+                ser = serialize_markup_for_bot_api(reply_markup)
+                if ser is not None:
+                    form.add_field("reply_markup", json.dumps(ser))
+            form.add_field(
+                field,
+                raw_bytes,
+                filename=os.path.basename(media),
+                content_type="image/gif" if kind == "animation" else "application/octet-stream",
+            )
+            ok, res = await _call_bot_api_multipart(method, form)
+        else:
+            payload: dict = {"chat_id": chat_id, field: send_ref}
+            if caption:
+                payload["caption"] = caption
+                payload["parse_mode"] = "HTML"
+            if message_thread_id and int(message_thread_id) > 1:
+                payload["message_thread_id"] = int(message_thread_id)
+            if markup_dict is not None:
+                payload["reply_markup"] = markup_dict
+            elif isinstance(reply_markup, KM):
+                ser = serialize_markup_for_bot_api(reply_markup)
+                if ser is not None:
+                    payload["reply_markup"] = ser
+            ok, res = await _call_bot_api(method, payload)
+            # Retry once with fresh local upload if cached file_id became invalid
+            if not ok and cached_entry and is_local:
+                _MEDIA_FILE_ID_CACHE.pop(cache_key, None)
+                with open(media, "rb") as fh:
+                    raw_bytes = fh.read()
+                form = aiohttp.FormData()
+                form.add_field("chat_id", str(chat_id))
+                if caption:
+                    form.add_field("caption", caption)
+                    form.add_field("parse_mode", "HTML")
+                if message_thread_id and int(message_thread_id) > 1:
+                    form.add_field("message_thread_id", str(int(message_thread_id)))
+                if markup_dict is not None:
+                    form.add_field("reply_markup", json.dumps(markup_dict))
+                form.add_field(
+                    field,
+                    raw_bytes,
+                    filename=os.path.basename(media),
+                    content_type="image/gif" if kind == "animation" else "application/octet-stream",
+                )
+                ok, res = await _call_bot_api_multipart(method, form)
+
+        if ok and isinstance(res, dict) and res.get("message_id"):
+            fid = _extract_bot_api_file_id(res, kind)
+            if cache_key and fid:
+                _MEDIA_FILE_ID_CACHE[cache_key] = (fid, kind)
+            return _BotApiMessageProxy(
+                client,
+                chat_id,
+                int(res["message_id"]),
+                text=caption,
+                is_media=True,
+                media_kind=kind,
+            )
+        LOGGER.debug(f"[Styled UI media fallback] {res}")
+
+    # MTProto / Pyrofork fallback
+    kwargs: dict = {}
+    if caption:
+        kwargs["caption"] = caption
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if message_thread_id and int(message_thread_id) > 1:
+        kwargs["message_thread_id"] = int(message_thread_id)
+
+    if kind == "animation":
+        sent = await client.send_animation(chat_id, send_ref, **kwargs)
+    else:
+        sent = await client.send_photo(chat_id, send_ref, **kwargs)
+    if cache_key and sent:
+        att = getattr(sent, "animation", None) if kind == "animation" else getattr(sent, "photo", None)
+        fid = getattr(att, "file_id", "") if att else ""
+        if fid:
+            _MEDIA_FILE_ID_CACHE[cache_key] = (fid, kind)
+    return sent
 
 
 async def send_ui_message(
@@ -209,11 +429,29 @@ async def edit_ui_message(
     reply_markup=None,
     disable_web_page_preview: bool | None = None,
 ):
-    """Edit a message using Bot API when colored buttons (`style`) are present, else Pyrofork."""
+    """Edit a message using Bot API when colored buttons (`style`) are present, else Pyrofork.
+    If msg_obj is a media message (e.g. /start GIF/Photo), replace it cleanly with a text message."""
     if not msg_obj:
         return None
     chat_id = int(msg_obj.chat.id)
     msg_id = int(msg_obj.id)
+
+    if _message_has_media(msg_obj):
+        try:
+            await msg_obj.delete()
+        except Exception:
+            try:
+                if client:
+                    await client.delete_messages(chat_id, msg_id)
+            except Exception:
+                pass
+        return await send_ui_message(
+            client,
+            chat_id,
+            text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=disable_web_page_preview,
+        )
 
     if has_styled_buttons(reply_markup):
         payload: dict = {

@@ -26,7 +26,7 @@ from modules.shortener import (
     render_shortener_admin_panel,
 )
 from modules.tasks import stop_and_cleanup_batch
-from modules.ui_editor import render_ui_panel
+from modules.ui_editor import render_ui_panel, send_start_screen
 
 
 def _is_admin(user_id: int) -> bool:
@@ -101,16 +101,17 @@ async def start_msg(client, message):
         if v_res.get("ok"):
             hrs_lbl = format_hours_label(v_res.get("hours", 4.0))
             exp_lbl = format_ist_datetime(v_res.get("expires_at"))
-            await edit_ui_message(
+            await send_start_screen(
                 client,
-                check_msg,
-                f"<blockquote><b>✅ VERIFICATION SUCCESSFUL</b>\n"
-                f"👤 <b>User:</b> {user_name} (<code>{user_id}</code>)\n"
-                f"⏳ <b>Access:</b> <code>{hrs_lbl}</code>\n"
-                f"🕒 <b>Valid Till:</b> <code>{exp_lbl}</code></blockquote>\n\n"
-                f"{msg.START_MSG}",
-                reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
-                disable_web_page_preview=True,
+                message,
+                is_admin=_is_admin(user_id),
+                caption_prefix=(
+                    f"<blockquote><b>✅ VERIFICATION SUCCESSFUL</b>\n"
+                    f"👤 <b>User:</b> {user_name} (<code>{user_id}</code>)\n"
+                    f"⏳ <b>Access:</b> <code>{hrs_lbl}</code>\n"
+                    f"🕒 <b>Valid Till:</b> <code>{exp_lbl}</code></blockquote>\n\n"
+                ),
+                replace_msg=check_msg,
             )
             return
 
@@ -122,13 +123,7 @@ async def start_msg(client, message):
         }
         notice = reason_map.get(v_res.get("reason"), reason_map["invalid"])
         if await db_instance.is_user_authorized(user_id):
-            await edit_ui_message(
-                client,
-                check_msg,
-                msg.START_MSG,
-                reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
-                disable_web_page_preview=True,
-            )
+            await send_start_screen(client, message, is_admin=_is_admin(user_id), replace_msg=check_msg)
             return
         await _require_verified_or_prompt(client, message, edit_msg=check_msg, extra_notice=notice)
         return
@@ -138,13 +133,7 @@ async def start_msg(client, message):
     if not await _require_verified_or_prompt(client, message, edit_msg=check_msg):
         return
 
-    await edit_ui_message(
-        client,
-        check_msg,
-        msg.START_MSG,
-        reply_markup=get_start_menu_keyboard(is_admin=_is_admin(user_id)),
-        disable_web_page_preview=True,
-    )
+    await send_start_screen(client, message, is_admin=_is_admin(user_id), replace_msg=check_msg)
 
 
 @Client.on_message(filters.command("help"), group=-1)

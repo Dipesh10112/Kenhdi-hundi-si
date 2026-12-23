@@ -147,7 +147,7 @@ class Database:
     # 1C. LIVE BOT UI CUSTOMIZATION CONFIG
     # ==========================================
     async def get_ui_config(self) -> dict:
-        """Load saved UI customization overrides (messages, buttons, brand) from settings."""
+        """Load saved UI customization overrides (messages, buttons, brand, start_media) from settings."""
         try:
             doc = await self.settings.find_one({"_id": "ui_config"})
             if isinstance(doc, dict):
@@ -155,10 +155,11 @@ class Database:
                     "messages": dict(doc.get("messages") or {}),
                     "buttons": dict(doc.get("buttons") or {}),
                     "brand": dict(doc.get("brand") or {}),
+                    "start_media": dict(doc.get("start_media") or {}),
                 }
         except Exception as e:
             LOGGER.warning(f"Failed loading ui_config from DB: {e}")
-        return {"messages": {}, "buttons": {}, "brand": {}}
+        return {"messages": {}, "buttons": {}, "brand": {}, "start_media": {}}
 
     async def save_ui_config(self, ui_doc: dict) -> dict:
         """Persist UI customization overrides into settings collection."""
@@ -166,6 +167,7 @@ class Database:
             "messages": dict(ui_doc.get("messages") or {}),
             "buttons": dict(ui_doc.get("buttons") or {}),
             "brand": dict(ui_doc.get("brand") or {}),
+            "start_media": dict(ui_doc.get("start_media") or {}),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         await self.settings.update_one({"_id": "ui_config"}, {"$set": clean}, upsert=True)

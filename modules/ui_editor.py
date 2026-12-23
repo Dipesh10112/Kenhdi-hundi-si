@@ -14,7 +14,16 @@ from pyrogram.parser.html import HTML as _PyroHTML
 
 from config import Config
 from constant import msg
-from constant.buttom import KB, KM, VALID_BUTTON_STYLES, edit_ui_message, send_ui_message, set_ui_button_overrides
+from constant.buttom import (
+    KB,
+    KM,
+    VALID_BUTTON_STYLES,
+    edit_ui_message,
+    get_start_menu_keyboard,
+    send_ui_media_message,
+    send_ui_message,
+    set_ui_button_overrides,
+)
 from listener import ListenerCancelled
 from logger import LOGGER
 from master.database import db_instance
@@ -140,9 +149,112 @@ _DEFAULT_BRAND: dict[str, str] = {
     "tutorial_url": str(getattr(Config, "TUTORIAL_VIDEO", "") or ""),
 }
 
-_ACTIVE_UI_CONFIG: dict = {"messages": {}, "buttons": {}, "brand": {}}
+DEFAULT_START_MEDIA = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "assets",
+    "start_banner.gif",
+)
+
+_ACTIVE_UI_CONFIG: dict = {"messages": {}, "buttons": {}, "brand": {}, "start_media": {}}
 _TAG_SCAN_RE = re.compile(r"<(/?)(b|i|u|s|code|pre|blockquote|a)(?:\s+[^>]*)?>", re.I)
 _RAW_HTML_CHECK_RE = re.compile(r"<(?:b|i|u|s|code|pre|blockquote|a)\b[^>]*>", re.I)
+
+
+def _clone_active_cfg() -> dict:
+    return {
+        "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
+        "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
+        "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
+        "start_media": dict(_ACTIVE_UI_CONFIG.get("start_media") or {}),
+    }
+
+
+def _clean_start_media_cfg(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    src = str(raw.get("source") or "").strip()
+    mtype = str(raw.get("type") or "").strip().lower()
+    if not src:
+        return {}
+    if src.lower() == "none" or mtype == "none":
+        return {"source": "none", "type": "none"}
+    if mtype not in ("animation", "photo"):
+        mtype = "animation" if src.split("?", 1)[0].lower().endswith((".gif", ".mp4")) else "photo"
+    return {"source": src, "type": mtype}
+
+
+def get_start_media_config() -> tuple[str | None, str]:
+    """Return effective (media_source_or_none, 'animation'|'photo'|'none') for /start."""
+    ov = _ACTIVE_UI_CONFIG.get("start_media") or {}
+    src = str(ov.get("source") or "").strip()
+    mtype = str(ov.get("type") or "").strip().lower()
+    if src.lower() == "none" or mtype == "none":
+        return None, "none"
+    if src:
+        return src, (mtype if mtype in ("animation", "photo") else "photo")
+    if os.path.isfile(DEFAULT_START_MEDIA):
+        return DEFAULT_START_MEDIA, "animation"
+    return None, "none"
+
+
+def _start_media_summary() -> str:
+    ov = _ACTIVE_UI_CONFIG.get("start_media") or {}
+    src = str(ov.get("source") or "").strip()
+    mtype = str(ov.get("type") or "").strip().lower()
+    if src.lower() == "none" or mtype == "none":
+        return "Disabled (Text Only)"
+    if src:
+        if src.startswith(("http://", "https://")):
+            return f"Custom URL ({mtype.upper()})"
+        return f"Custom Telegram {mtype.upper()}"
+    if os.path.isfile(DEFAULT_START_MEDIA):
+        return "Default GIF (Royal Neon)"
+    return "None (Text Only)"
+
+
+async def send_start_screen(
+    client,
+    target,
+    is_admin: bool = False,
+    caption_prefix: str = "",
+    replace_msg=None,
+):
+    """Send the /start screen with configured GIF/Photo banner (or text fallback)."""
+    chat_id = int(target.chat.id) if hasattr(target, "chat") else int(target)
+    caption = f"{caption_prefix}{msg.START_MSG}" if caption_prefix else msg.START_MSG
+    kb = get_start_menu_keyboard(is_admin=is_admin)
+    media_src, media_type = get_start_media_config()
+
+    if replace_msg:
+        try:
+            await replace_msg.delete()
+        except Exception:
+            try:
+                if client and hasattr(replace_msg, "id"):
+                    await client.delete_messages(chat_id, int(replace_msg.id))
+            except Exception:
+                pass
+
+    if media_src:
+        try:
+            return await send_ui_media_message(
+                client,
+                chat_id,
+                media_src,
+                caption=caption,
+                reply_markup=kb,
+                media_type=media_type,
+            )
+        except Exception as e:
+            LOGGER.warning(f"[Start banner fallback to text] {e}")
+
+    return await send_ui_message(
+        client,
+        chat_id,
+        caption,
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
 
 
 def _style_badge(style: str | None) -> str:
@@ -262,11 +374,13 @@ def apply_ui_config(cfg: dict | None) -> dict:
         for k, v in (cfg.get("brand") or {}).items()
         if k in UI_BRAND_SPECS and isinstance(v, str) and v.strip()
     }
+    clean_start_media = _clean_start_media_cfg(cfg.get("start_media"))
 
     _ACTIVE_UI_CONFIG = {
         "messages": clean_msgs,
         "buttons": clean_btns,
         "brand": clean_brand,
+        "start_media": clean_start_media,
     }
 
     # 1. Apply message & caption strings onto constant.msg
@@ -296,11 +410,17 @@ async def load_and_apply_ui_config() -> dict:
     """Load persisted UI overrides from MongoDB at startup and apply immediately."""
     cfg = await db_instance.get_ui_config()
     applied = apply_ui_config(cfg)
-    total = len(applied["messages"]) + len(applied["buttons"]) + len(applied["brand"])
+    total = (
+        len(applied["messages"])
+        + len(applied["buttons"])
+        + len(applied["brand"])
+        + (1 if applied.get("start_media") else 0)
+    )
     if total:
         LOGGER.info(
             f"[UI Config Loaded] messages={len(applied['messages'])} "
-            f"buttons={len(applied['buttons'])} brand={len(applied['brand'])}"
+            f"buttons={len(applied['buttons'])} brand={len(applied['brand'])} "
+            f"start_media={bool(applied.get('start_media'))}"
         )
     return applied
 
@@ -320,7 +440,35 @@ def _build_export_payload() -> dict:
             for k, spec in UI_BUTTON_SPECS.items()
         },
         "brand": {k: cur["brand"].get(k, _DEFAULT_BRAND[k]) for k in UI_BRAND_SPECS},
+        "start_media": dict(cur.get("start_media") or {}),
     }
+
+
+def _render_start_media_panel(notice: str = "") -> tuple[str, KM]:
+    ov = _ACTIVE_UI_CONFIG.get("start_media") or {}
+    is_custom = bool(ov.get("source"))
+    summary = _start_media_summary()
+    prefix = f"<blockquote>{notice}</blockquote>\n\n" if notice else ""
+    text = (
+        f"{prefix}"
+        f"<blockquote><b>🖼 /START BANNER / GIF</b>\n"
+        f"<i>Change the photo or animated GIF shown on /start</i></blockquote>\n\n"
+        f"<blockquote>📌 <b>Active:</b> <code>{html.escape(summary)}</code>\n"
+        f"⚙️ <b>Mode:</b> {'🟢 Custom Override' if is_custom else '⚪ Default Bundled GIF'}</blockquote>\n\n"
+        f"<i>Upload a Telegram Photo/GIF, paste a direct image/GIF URL, disable it, or reset back to default:</i>"
+    )
+    rows = [
+        [KB("📤 Upload Photo / GIF / URL", callback_data="ui_cb:smedia_set", style="success")],
+        [
+            KB("🚫 Text Only (Off)", callback_data="ui_cb:smedia_off", style="danger"),
+            KB("🔄 Default GIF", callback_data="ui_cb:smedia_rst", style="primary"),
+        ],
+        [
+            KB("👁 Preview /start", callback_data="ui_cb:preview_start"),
+            KB("🔙 Back to UI Editor", callback_data="ui_cb:panel", style="primary"),
+        ],
+    ]
+    return text, KM(rows)
 
 
 def render_ui_panel(notice: str = "") -> tuple[str, KM]:
@@ -339,6 +487,7 @@ def render_ui_panel(notice: str = "") -> tuple[str, KM]:
         f"<i>Update texts, captions, button labels &amp; colors live inside Telegram</i></blockquote>\n\n"
         f"<blockquote>🏷 <b>Brand:</b> <code>{brand_val}</code>\n"
         f"🖼 <b>Watermark:</b> <code>{wm_val}</code>\n"
+        f"🎬 <b>Start Banner:</b> <code>{html.escape(_start_media_summary())}</code>\n"
         f"📝 <b>Custom Messages:</b> <code>{msg_custom}/17</code>\n"
         f"🎬 <b>Custom Captions:</b> <code>{cap_custom}/3</code>\n"
         f"🔘 <b>Custom Buttons:</b> <code>{btn_custom}/{len(UI_BUTTON_SPECS)}</code></blockquote>\n\n"
@@ -355,13 +504,14 @@ def render_ui_panel(notice: str = "") -> tuple[str, KM]:
                 KB("🏷 Brand & Links", callback_data="ui_cb:cat:brand", style="primary"),
             ],
             [
+                KB("🖼 Start Banner / GIF", callback_data="ui_cb:smedia", style="primary"),
+                KB("👁 Preview /start", callback_data="ui_cb:preview_start"),
+            ],
+            [
                 KB("📤 Export JSON", callback_data="ui_cb:export", style="success"),
                 KB("📥 Import JSON", callback_data="ui_cb:import", style="success"),
             ],
-            [
-                KB("👁 Preview /start", callback_data="ui_cb:preview_start"),
-                KB("♻️ Reset All UI", callback_data="ui_cb:reset_ask", style="danger"),
-            ],
+            [KB("♻️ Reset All UI", callback_data="ui_cb:reset_ask", style="danger")],
             [
                 KB("🏠 Home", callback_data="home", style="primary"),
                 KB("❌ Close", callback_data="close", style="danger"),
@@ -561,11 +711,7 @@ async def handle_ui_callback(client, query):
 
     if action == "rst" and len(parts) >= 3 and parts[2] in UI_FIELD_SPECS:
         fk = parts[2]
-        new_cfg = {
-            "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
-            "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
-            "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
-        }
+        new_cfg = _clone_active_cfg()
         new_cfg["messages"].pop(fk, None)
         await _persist_and_apply(new_cfg)
         await query.answer("🔄 Restored to default!")
@@ -608,11 +754,7 @@ async def handle_ui_callback(client, query):
             await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
             return
 
-        new_cfg = {
-            "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
-            "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
-            "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
-        }
+        new_cfg = _clone_active_cfg()
         if low == "reset":
             new_cfg["messages"].pop(fk, None)
             await _persist_and_apply(new_cfg)
@@ -645,11 +787,7 @@ async def handle_ui_callback(client, query):
     if action == "bcol" and len(parts) >= 4 and parts[2] in UI_BUTTON_SPECS:
         bkey, raw_col = parts[2], parts[3]
         new_style = raw_col if raw_col in VALID_BUTTON_STYLES else None
-        new_cfg = {
-            "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
-            "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
-            "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
-        }
+        new_cfg = _clone_active_cfg()
         cur_ov = dict(new_cfg["buttons"].get(bkey) or {})
         cur_ov["style"] = new_style
         new_cfg["buttons"][bkey] = cur_ov
@@ -661,11 +799,7 @@ async def handle_ui_callback(client, query):
 
     if action == "brst" and len(parts) >= 3 and parts[2] in UI_BUTTON_SPECS:
         bkey = parts[2]
-        new_cfg = {
-            "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
-            "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
-            "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
-        }
+        new_cfg = _clone_active_cfg()
         new_cfg["buttons"].pop(bkey, None)
         await _persist_and_apply(new_cfg)
         await query.answer("🔄 Button reset!")
@@ -710,11 +844,7 @@ async def handle_ui_callback(client, query):
             )
             return
 
-        new_cfg = {
-            "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
-            "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
-            "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
-        }
+        new_cfg = _clone_active_cfg()
         cur_ov = dict(new_cfg["buttons"].get(bkey) or {})
         cur_ov["text"] = new_label
         new_cfg["buttons"][bkey] = cur_ov
@@ -754,11 +884,7 @@ async def handle_ui_callback(client, query):
             await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
             return
 
-        new_cfg = {
-            "messages": dict(_ACTIVE_UI_CONFIG["messages"]),
-            "buttons": dict(_ACTIVE_UI_CONFIG["buttons"]),
-            "brand": dict(_ACTIVE_UI_CONFIG["brand"]),
-        }
+        new_cfg = _clone_active_cfg()
         if raw_val.lower() == "reset":
             new_cfg["brand"].pop(bkey, None)
         else:
@@ -790,16 +916,128 @@ async def handle_ui_callback(client, query):
         await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
         return
 
-    if action == "preview_start":
-        from constant.buttom import get_start_menu_keyboard
-        await query.answer("👁 Sending live /start preview...")
-        await send_ui_message(
+    if action == "smedia":
+        await query.answer()
+        text, kb = _render_start_media_panel()
+        await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if action == "smedia_off":
+        new_cfg = _clone_active_cfg()
+        new_cfg["start_media"] = {"source": "none", "type": "none"}
+        await _persist_and_apply(new_cfg)
+        await query.answer("🚫 Start banner disabled (text only)")
+        text, kb = _render_start_media_panel(notice="🚫 <b>Start banner disabled — /start will send text only.</b>")
+        await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if action == "smedia_rst":
+        new_cfg = _clone_active_cfg()
+        new_cfg["start_media"] = {}
+        await _persist_and_apply(new_cfg)
+        await query.answer("🔄 Default GIF restored!")
+        text, kb = _render_start_media_panel(notice="🔄 <b>Default Royal Neon GIF restored!</b>")
+        await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if action == "smedia_set":
+        await query.answer()
+        back_kb = KM([[KB("🔙 Cancel", callback_data="ui_cb:smedia", style="danger")]])
+        await edit_ui_message(
             client,
-            query.message.chat.id,
-            msg.START_MSG,
-            reply_markup=get_start_menu_keyboard(is_admin=True),
+            query.message,
+            "<blockquote><b>📤 SET /START BANNER / GIF</b></blockquote>\n\n"
+            "Send any of the following below:\n"
+            "<blockquote>• 🖼 <b>Photo</b> — Upload any Telegram photo\n"
+            "• 🎬 <b>GIF / Animation</b> — Upload an animated GIF\n"
+            "• 🔗 <b>Direct Image/GIF URL</b> — <code>https://...jpg / .png / .gif</code>\n"
+            "• <code>off</code> — Text-only /start (no banner)\n"
+            "• <code>reset</code> — Restore default Royal Neon GIF</blockquote>\n\n"
+            "<i>Send <code>/cancel</code> to abort (3m timeout).</i>",
+            reply_markup=back_kb,
             disable_web_page_preview=True,
         )
+        try:
+            inp = await client.listen(chat_id=query.message.chat.id, timeout=180)
+        except (ListenerCancelled, asyncio.TimeoutError):
+            text, kb = _render_start_media_panel(notice="❌ <b>Update cancelled or timed out.</b>")
+            await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+
+        new_media: dict | None = None
+        err_note = ""
+        if inp and getattr(inp, "animation", None) and getattr(inp.animation, "file_id", None):
+            new_media = {"source": str(inp.animation.file_id), "type": "animation"}
+        elif inp and getattr(inp, "photo", None) and getattr(inp.photo, "file_id", None):
+            new_media = {"source": str(inp.photo.file_id), "type": "photo"}
+        elif inp and getattr(inp, "document", None) and getattr(inp.document, "file_id", None):
+            mime = str(getattr(inp.document, "mime_type", "") or "").lower()
+            fname = str(getattr(inp.document, "file_name", "") or "").lower()
+            if mime == "image/gif" or fname.endswith(".gif"):
+                new_media = {"source": str(inp.document.file_id), "type": "animation"}
+            elif mime.startswith("image/") or fname.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                new_media = {"source": str(inp.document.file_id), "type": "photo"}
+            else:
+                err_note = "Unsupported document type. Send a Photo, GIF, or image file (.jpg/.png/.webp/.gif)."
+        elif inp and getattr(inp, "text", None):
+            raw_val = str(inp.text or "").strip()
+            low = raw_val.lower()
+            if low in {"/cancel", "cancel"}:
+                try:
+                    await inp.delete()
+                except Exception:
+                    pass
+                text, kb = _render_start_media_panel()
+                await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+                return
+            if low == "reset":
+                new_media = {}
+            elif low in {"off", "none", "disable"}:
+                new_media = {"source": "none", "type": "none"}
+            elif low.startswith(("http://", "https://")) and " " not in raw_val:
+                if "chatgpt.com/s/" in low:
+                    err_note = "Please send the downloaded image/GIF directly (or a direct .gif/.png/.jpg URL), not a ChatGPT share page link."
+                else:
+                    inferred = "animation" if low.split("?", 1)[0].endswith((".gif", ".mp4")) else "photo"
+                    new_media = {"source": raw_val, "type": inferred}
+            else:
+                err_note = "Send a Photo, GIF, direct https:// image URL, <code>off</code>, or <code>reset</code>."
+        else:
+            err_note = "No supported media detected. Send a Photo, GIF, or direct image URL."
+
+        try:
+            await inp.delete()
+        except Exception:
+            pass
+
+        if new_media is None:
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>❌ INVALID BANNER INPUT</b></blockquote>\n\n{err_note}",
+                reply_markup=back_kb,
+            )
+            return
+
+        new_cfg = _clone_active_cfg()
+        new_cfg["start_media"] = new_media
+        await _persist_and_apply(new_cfg)
+        msg_ok = (
+            "🔄 <b>Default Royal Neon GIF restored!</b>"
+            if not new_media
+            else (
+                "🚫 <b>Start banner disabled (text only)!</b>"
+                if new_media.get("type") == "none"
+                else f"✅ <b>Start banner updated ({html.escape(new_media.get('type', 'photo').upper())})!</b>"
+            )
+        )
+        text, kb = _render_start_media_panel(notice=msg_ok)
+        await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if action == "preview_start":
+        await query.answer("👁 Sending live /start preview...")
+        await send_start_screen(client, query.message.chat.id, is_admin=True)
         return
 
     if action == "export":
@@ -877,7 +1115,12 @@ async def handle_ui_callback(client, query):
             )
             return
 
-        new_cfg = {"messages": {}, "buttons": {}, "brand": {}}
+        new_cfg = {
+            "messages": {},
+            "buttons": {},
+            "brand": {},
+            "start_media": _clean_start_media_cfg(parsed.get("start_media")),
+        }
         for fk, val in (parsed.get("messages") or {}).items():
             if fk in UI_FIELD_SPECS and isinstance(val, str) and val.strip() != _DEFAULT_MESSAGES[fk]:
                 ok, err = await _validate_template_text(fk, val)
@@ -927,7 +1170,7 @@ async def handle_ui_callback(client, query):
 
     if action == "reset_yes":
         await db_instance.reset_ui_config()
-        apply_ui_config({"messages": {}, "buttons": {}, "brand": {}})
+        apply_ui_config({"messages": {}, "buttons": {}, "brand": {}, "start_media": {}})
         await query.answer("♻️ Full UI reset to defaults!")
         text, kb = render_ui_panel(notice="♻️ <b>All UI settings reset to factory defaults!</b>")
         await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
