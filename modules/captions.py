@@ -64,6 +64,38 @@ def get_resolution_selector_keyboard(course_id, prefix: str = "set_res", include
     return KM(rows)
 
 
+def get_caption_style_selector_keyboard(course_id, current_style: str = "1", include_back: bool = True) -> KM:
+    """Build inline keyboard for picking among configured CAPTION_STYLES."""
+    cid = str(course_id)
+    cur = str(current_style or "1").strip()
+    styles = getattr(msg, "CAPTION_STYLES", {}) or {}
+    if cur not in styles:
+        cur = "1"
+    icons = {"1": "✨", "2": "📜", "3": "🏛", "4": "🪪"}
+    rows = []
+    pair = []
+    for skey, sdata in styles.items():
+        sname = str((sdata or {}).get("name") or f"Style {skey}")
+        is_active = skey == cur
+        mark = "✅ " if is_active else f"{icons.get(skey, '🎨')} "
+        pair.append(
+            KB(
+                f"{mark}{sname}",
+                callback_data=f"cap_style:{skey}:{cid}",
+                style="success" if is_active else None,
+            )
+        )
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    if include_back:
+        b_txt, b_st = get_ui_btn("back", "🔙 Back", "primary")
+        rows.append([KB(b_txt, callback_data=f"manage_batch:{cid}", style=b_st)])
+    return KM(rows)
+
+
 def _format_caption_date(raw_ts, converted_ts: str = "") -> str:
     """Format lecture/file timestamp cleanly as YYYY-MM-DD (or N/A)."""
     from datetime import datetime as _dt, timezone as _tz
@@ -356,10 +388,44 @@ def _format_item_captions(
         def __missing__(self, key):
             return ""
 
-    safe_ctx = _SafeFmtDict(fmt_ctx)
-    v_cap = msg.FIXED_VIDEO_CAPTION.format_map(safe_ctx)
-    p_cap = msg.FIXED_PDF_CAPTION.format_map(safe_ctx)
-    q_cap = msg.FIXED_QUIZ_CAPTION.format_map(safe_ctx)
+    styles = getattr(msg, "CAPTION_STYLES", {}) or {}
+    skey = str(style_key or "1").strip()
+    style_entry = styles.get(skey) or styles.get("1") or {}
+    if skey == "1" or not style_entry:
+        v_tpl = msg.FIXED_VIDEO_CAPTION
+        p_tpl = msg.FIXED_PDF_CAPTION
+        q_tpl = msg.FIXED_QUIZ_CAPTION
+    else:
+        v_tpl = style_entry.get("video") or msg.FIXED_VIDEO_CAPTION
+        p_tpl = style_entry.get("pdf") or msg.FIXED_PDF_CAPTION
+        q_tpl = style_entry.get("quiz") or msg.FIXED_QUIZ_CAPTION
+
+    def _render_bounded(tpl: str, ctx: dict) -> str:
+        rendered = tpl.format_map(_SafeFmtDict(ctx))
+        if len(re.sub(r"<[^>]+>", "", rendered)) <= 980 and len(rendered) <= 1020:
+            return rendered
+        # Progressively shrink variable fields so neither HTML nor plain text exceeds Telegram limits
+        limits = (
+            (70, 90, 60, 55, 55),
+            (45, 60, 45, 40, 40),
+            (30, 40, 30, 28, 28),
+            (18, 25, 20, 18, 18),
+        )
+        for flim, tlim, blim, tplim, slim in limits:
+            trimmed = dict(ctx)
+            trimmed["folder"] = html.escape(clean_folder[:flim])
+            trimmed["title"] = html.escape(clean_title[:tlim])
+            trimmed["batch"] = html.escape(clean_batch[:blim])
+            trimmed["topic"] = html.escape(clean_topic[:tplim])
+            trimmed["subject"] = html.escape(clean_sub[:slim])
+            rendered = tpl.format_map(_SafeFmtDict(trimmed))
+            if len(re.sub(r"<[^>]+>", "", rendered)) <= 980 and len(rendered) <= 1020:
+                return rendered
+        return rendered
+
+    v_cap = _render_bounded(v_tpl, fmt_ctx)
+    p_cap = _render_bounded(p_tpl, fmt_ctx)
+    q_cap = _render_bounded(q_tpl, fmt_ctx)
     return v_cap, p_cap, q_cap
 
 

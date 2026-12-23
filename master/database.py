@@ -374,7 +374,10 @@ class Database:
         resolution: str = "best",
         batch_thumb=None,
         userid: str = "",
+        caption_style: str | None = None,
     ):
+        existing_doc = await self.get_batch(course_id)
+        eff_style = str(caption_style or (existing_doc or {}).get("caption_style") or "1").strip()
         batch_data = {
             "user_id": user_id,
             "userid": str(userid or ""),
@@ -391,6 +394,7 @@ class Database:
             "batch_thumb": batch_thumb,
             "selected_subjects": list(selected_subjects or []),
             "resolution": str(resolution or "best"),
+            "caption_style": eff_style,
             "user_deleted": False,
             "deleted_by_users": [],
             "status": "running",
@@ -415,6 +419,20 @@ class Database:
             {
                 "$set": {
                     "resolution": str(resolution or "best"),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
+    async def update_batch_caption_style(self, course_id, caption_style: str):
+        """Persist selected caption style ('1'|'2'|'3'|'4') for a saved batch."""
+        cid_str = str(course_id).strip()
+        query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [cid_str]
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "caption_style": str(caption_style or "1").strip(),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
             },

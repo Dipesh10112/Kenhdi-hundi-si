@@ -21,6 +21,7 @@ from modules.saved_batches import (
     back_close_keyboard as _back_close_keyboard,
     get_schedule_selector_keyboard,
     handle_batch_manager,
+    handle_set_caption_style,
     handle_set_resolution,
     handle_set_schedule,
     handle_set_subjects,
@@ -391,7 +392,9 @@ async def cb_set_subjects(client, query):
 
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)
 async def cb_caption_style(client, query):
-    await query.answer("✅ Fixed default caption format is active.", show_alert=False)
+    if not await _check_cb_auth(query, client):
+        return
+    await handle_set_caption_style(client, query)
 
 
 @Client.on_callback_query(filters.regex(r"^shortener_cb:"), group=-1)

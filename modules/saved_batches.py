@@ -13,11 +13,17 @@ import base64
 import html
 import json
 
+from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_ui_btn, send_ui_message
 from listener import ListenerCancelled
 from master.database import db_instance
 from modules.appx_master import fetch_batch_subjects
-from modules.captions import extract_credit_from_message, format_credit_display
+from modules.captions import (
+    _format_item_captions,
+    extract_credit_from_message,
+    format_credit_display,
+    get_caption_style_selector_keyboard,
+)
 from modules.scheduler import (
     cancel_batch_scheduler,
     get_next_run_time,
@@ -485,6 +491,9 @@ async def handle_batch_manager(client, query):
         sched_label = f"{sched_val} IST" if sched_val else "Not Set"
         topics_label = html.escape(format_topics_label(b.get("selected_subjects")))
         credit_disp = format_credit_display(b.get("credit") or "", fallback_label="Telegram Name")
+        cap_key = str(b.get("caption_style") or "1").strip()
+        cap_styles = getattr(msg, "CAPTION_STYLES", {}) or {}
+        cap_name = html.escape(str((cap_styles.get(cap_key) or cap_styles.get("1") or {}).get("name") or "Classic Hybrid"))
 
         extra_note = ""
         if db_instance.is_admin(uid) and b.get("user_deleted"):
@@ -496,6 +505,7 @@ async def handle_batch_manager(client, query):
             f"📚 <b>Batch:</b> {cname}\n"
             f"👥 <b>Target:</b> <code>{gid}</code>\n"
             f"🎞 <b>Quality:</b> <code>{res_label}</code>\n"
+            f"🎨 <b>Caption:</b> <code>{cap_name}</code>\n"
             f"⏰ <b>Auto-Upload:</b> <code>{sched_label}</code>\n"
             f"🗂 <b>Topics:</b> <code>{topics_label}</code>\n"
             f"🏷 <b>Credit:</b> {credit_disp}\n"
@@ -514,10 +524,13 @@ async def handle_batch_manager(client, query):
                 ],
                 [
                     KB("🎞️ Quality", callback_data=f"batch_action:resolution:{cid}"),
-                    KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
+                    KB("🎨 Caption Style", callback_data=f"batch_action:capstyle:{cid}"),
                 ],
                 [
-                    KB("📚 Topics / Subjects", callback_data=f"batch_action:subjects:{cid}"),
+                    KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
+                    KB("📚 Topics", callback_data=f"batch_action:subjects:{cid}"),
+                ],
+                [
                     KB("🏷 Credit / Link", callback_data=f"batch_action:credit:{cid}"),
                 ],
                 [
@@ -582,6 +595,35 @@ async def handle_batch_manager(client, query):
                 f"📌 <b>Current:</b> <code>{cur_label}</code>\n\n"
                 f"<i>Select preferred quality for upcoming videos:</i>",
                 reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
+            )
+            return
+
+        if action == "capstyle":
+            cur_style = str(b.get("caption_style") or "1").strip()
+            styles = getattr(msg, "CAPTION_STYLES", {}) or {}
+            if cur_style not in styles:
+                cur_style = "1"
+            cur_name = html.escape(str((styles.get(cur_style) or {}).get("name") or "Classic Hybrid"))
+            sample_v, _, _ = _format_item_captions(
+                cur_style,
+                "Lecture 01 - Number System Basics",
+                b.get("select", "Foundation Batch"),
+                "Mathematics",
+                "Number System",
+                "2026-12-23",
+                b.get("credit") or "",
+                file_seq_id=1,
+                raw_ts="2026-12-23",
+                folder_path="Mathematics ▸ Number System",
+            )
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🎨 CAPTION STYLE SELECTOR</b></blockquote>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code> • 📌 <b>Active:</b> <code>{cur_name}</code>\n\n"
+                f"<b>Live Preview:</b>\n{sample_v}",
+                reply_markup=get_caption_style_selector_keyboard(cid, current_style=cur_style, include_back=True),
+                disable_web_page_preview=True,
             )
             return
 
@@ -758,6 +800,48 @@ async def handle_set_resolution(query, client=None):
         f"🎞 <b>Resolution:</b> <code>{res_label}</code></blockquote>\n\n"
         f"<i>All upcoming videos in this batch will download at this quality.</i>",
         reply_markup=get_resolution_selector_keyboard(cid, prefix="set_res", include_back=True),
+    )
+
+
+async def handle_set_caption_style(client, query):
+    """Handle cap_style:<style_key>:<cid> inline selection."""
+    parts = query.data.split(":", 2)
+    if len(parts) != 3:
+        await query.answer("❌ Invalid selection.", show_alert=True)
+        return
+    _, style_key, cid = parts
+    b = await find_batch_by_cid(cid)
+    if not can_view_batch(query.from_user.id, b):
+        await query.answer("❌ Batch not found.", show_alert=True)
+        return
+
+    styles = getattr(msg, "CAPTION_STYLES", {}) or {}
+    if style_key not in styles:
+        style_key = "1"
+    style_name = str((styles.get(style_key) or {}).get("name") or f"Style {style_key}")
+    await db_instance.update_batch_caption_style(cid, style_key)
+    await query.answer(f"🎨 Caption Style: {style_name}", show_alert=False)
+
+    sample_v, _, _ = _format_item_captions(
+        style_key,
+        "Lecture 01 - Number System Basics",
+        b.get("select", "Foundation Batch"),
+        "Mathematics",
+        "Number System",
+        "2026-12-23",
+        b.get("credit") or "",
+        file_seq_id=1,
+        raw_ts="2026-12-23",
+        folder_path="Mathematics ▸ Number System",
+    )
+    await edit_ui_message(
+        client,
+        query.message,
+        f"<blockquote><b>✅ CAPTION STYLE UPDATED</b></blockquote>\n\n"
+        f"🆔 <b>Batch ID:</b> <code>{cid}</code> • 🎨 <b>Active:</b> <code>{html.escape(style_name)}</code>\n\n"
+        f"<b>Live Preview:</b>\n{sample_v}",
+        reply_markup=get_caption_style_selector_keyboard(cid, current_style=style_key, include_back=True),
+        disable_web_page_preview=True,
     )
 
 

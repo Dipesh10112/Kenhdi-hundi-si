@@ -1517,7 +1517,7 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
             if is_batch_stopped(batch_key):
                 break
             counters["processed"] += 1
-            item["caption_style"] = "1"
+            item["caption_style"] = str(data.get("caption_style") or "1")
             await process_single_item(
                 bot,
                 course_id,

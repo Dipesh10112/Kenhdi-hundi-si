@@ -139,55 +139,190 @@ CONFIRM_CONFIG = """<blockquote><b>✅ BATCH CONFIGURATION SAVED</b></blockquote
 
 
 # ==========================================
-# FIXED DEFAULT MEDIA CAPTIONS
+# MEDIA CAPTION STYLES (1: Classic Hybrid, 2: Original Classic, 3: Academy Box, 4: Modern Card)
 # ==========================================
 FIXED_VIDEO_CAPTION = (
-    "<b>🎥 VIDEO #{file_id}</b>\n"
-    "━━━━━━━━━━━━━━━\n"
+    "<blockquote>🎥 <b>VIDEO ID: #{file_id}</b>  •  <code>{date}</code></blockquote>\n\n"
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
     "<blockquote expandable>"
-    "📂 <b>Topic:</b> {topic}\n"
-    "📁 <b>Folder:</b> {folder}\n"
-    "📖 <b>Subject:</b> {subject}\n"
-    "📚 <b>Batch:</b> {batch}"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
     "</blockquote>\n\n"
-    "⚡ <b>Downloaded by:</b> {downloaded_by}"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
 )
 
 FIXED_PDF_CAPTION = (
-    "<b>📄 FILE #{file_id}</b>\n"
-    "━━━━━━━━━━━━━━━\n"
+    "<blockquote>📄 <b>FILE ID: #{file_id}</b>  •  <code>{date}</code></blockquote>\n\n"
     "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+FIXED_QUIZ_CAPTION = (
+    "<blockquote>📝 <b>HTML ID: #{file_id}</b>  •  <code>{date}</code></blockquote>\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}\n\n"
+    "<b>🧠 Quiz Details :</b> {quiz_details}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+CLASSIC_VIDEO_CAPTION = (
+    "╭━━━━━━━━━━━╮\n"
+    "<b>🎥 VIDEO ID: {file_id}</b>\n"
+    "╰━━━━━━━━━━━╯\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+CLASSIC_PDF_CAPTION = (
+    "╭━━━━━━━━━━━╮\n"
+    "<b>📄 FILE ID: {file_id}</b>\n"
+    "╰━━━━━━━━━━━╯\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+CLASSIC_QUIZ_CAPTION = (
+    "╭━━━━━━━━━━━╮\n"
+    "<b>📝 HTML ID: {file_id}</b>\n"
+    "╰━━━━━━━━━━━╯\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}\n\n"
+    "<b>🧠 Quiz Details :</b> {quiz_details}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+BOXED_VIDEO_CAPTION = (
+    "<b>╭─ 🎥 VIDEO ID: #{file_id} ─╮</b>\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].mp4\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+BOXED_PDF_CAPTION = (
+    "<b>╭─ 📄 FILE ID: #{file_id} ─╮</b>\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].pdf\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+BOXED_QUIZ_CAPTION = (
+    "<b>╭─ 📝 HTML ID: #{file_id} ─╮</b>\n\n"
+    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
+    "<blockquote expandable>"
+    "<b>📂 Topic Name :</b> {topic}\n\n"
+    "<b>📁 Folder :</b> {folder}\n\n"
+    "<b>📖 Subject Name :</b> {subject}\n\n"
+    "<b>📚 Batch Name :</b> {batch}\n\n"
+    "<b>🧠 Quiz Details :</b> {quiz_details}"
+    "</blockquote>\n\n"
+    "<b>⚡ Downloaded by:</b> {downloaded_by}"
+)
+
+MODERN_VIDEO_CAPTION = (
+    "<blockquote>🎬 <b>LECTURE #{file_id}</b>  •  <code>{date}</code></blockquote>\n\n"
+    "<b>{title}</b>\n"
+    "<i>{subject} ▸ {topic}</i>\n\n"
     "<blockquote expandable>"
     "📂 <b>Topic:</b> {topic}\n"
     "📁 <b>Folder:</b> {folder}\n"
     "📖 <b>Subject:</b> {subject}\n"
     "📚 <b>Batch:</b> {batch}"
     "</blockquote>\n\n"
-    "⚡ <b>Downloaded by:</b> {downloaded_by}"
+    "⚡ <b>Uploaded by:</b> {downloaded_by}"
 )
 
-FIXED_QUIZ_CAPTION = (
-    "<b>📝 QUIZ #{file_id}</b>\n"
-    "━━━━━━━━━━━━━━━\n"
-    "<b>📌 Title:</b> ({topic}) {title} [{date}] [{uploader_link}].html\n\n"
+MODERN_PDF_CAPTION = (
+    "<blockquote>📄 <b>NOTES #{file_id}</b>  •  <code>{date}</code></blockquote>\n\n"
+    "<b>{title}</b>\n"
+    "<i>{subject} ▸ {topic}</i>\n\n"
+    "<blockquote expandable>"
+    "📂 <b>Topic:</b> {topic}\n"
+    "📁 <b>Folder:</b> {folder}\n"
+    "📖 <b>Subject:</b> {subject}\n"
+    "📚 <b>Batch:</b> {batch}"
+    "</blockquote>\n\n"
+    "⚡ <b>Uploaded by:</b> {downloaded_by}"
+)
+
+MODERN_QUIZ_CAPTION = (
+    "<blockquote>📝 <b>QUIZ #{file_id}</b>  •  <code>{date}</code></blockquote>\n\n"
+    "<b>{title}</b>\n"
+    "<i>{subject} ▸ {topic}</i>\n\n"
     "<blockquote expandable>"
     "📂 <b>Topic:</b> {topic}\n"
     "📁 <b>Folder:</b> {folder}\n"
     "📖 <b>Subject:</b> {subject}\n"
     "📚 <b>Batch:</b> {batch}\n"
-    "🧠 <b>Details:</b> {quiz_details}"
+    "🧠 <b>Quiz:</b> {quiz_details}"
     "</blockquote>\n\n"
-    "⚡ <b>Downloaded by:</b> {downloaded_by}"
+    "⚡ <b>Uploaded by:</b> {downloaded_by}"
 )
 
 CAPTION_STYLES = {
     "1": {
-        "name": "Fixed Default",
+        "name": "Classic Hybrid",
         "video": FIXED_VIDEO_CAPTION,
         "pdf": FIXED_PDF_CAPTION,
         "quiz": FIXED_QUIZ_CAPTION,
-    }
+    },
+    "2": {
+        "name": "Original Classic",
+        "video": CLASSIC_VIDEO_CAPTION,
+        "pdf": CLASSIC_PDF_CAPTION,
+        "quiz": CLASSIC_QUIZ_CAPTION,
+    },
+    "3": {
+        "name": "Academy Box",
+        "video": BOXED_VIDEO_CAPTION,
+        "pdf": BOXED_PDF_CAPTION,
+        "quiz": BOXED_QUIZ_CAPTION,
+    },
+    "4": {
+        "name": "Modern Card",
+        "video": MODERN_VIDEO_CAPTION,
+        "pdf": MODERN_PDF_CAPTION,
+        "quiz": MODERN_QUIZ_CAPTION,
+    },
 }
 
 VIDEO_CAPTION_V2 = FIXED_VIDEO_CAPTION
