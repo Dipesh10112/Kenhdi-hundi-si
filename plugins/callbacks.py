@@ -482,13 +482,15 @@ async def cb_appx_router(client, query):
         app_name = chosen["name"]
         api_url = chosen["api"]
 
-        await query.message.edit_text(
+        status_msg = await edit_ui_message(
+            client,
+            query.message,
             f"<blockquote><b>📱 SELECTED PLATFORM</b>\n"
             f"🏷 <b>App:</b> {html.escape(app_name)}\n"
             f"🔗 <b>API:</b> <code>{html.escape(api_url)}</code></blockquote>\n\n"
-            f"⏳ <i>Checking saved session...</i>"
+            f"⏳ <i>Checking saved session...</i>",
         )
-        asyncio.create_task(add_batch(client, query.message, api_url, app_name))
+        asyncio.create_task(add_batch(client, status_msg or query.message, api_url, app_name))
 
 
 @Client.on_callback_query(filters.regex(r"^appx_custom"), group=-1)

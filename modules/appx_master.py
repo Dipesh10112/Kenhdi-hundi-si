@@ -991,10 +991,11 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
 
 
 def _is_web_player_url(u: str) -> bool:
-    lu = u.lower()
+    lu = str(u or "").lower()
     return (
         "player.appx.co.in/" in lu
         or "appx-play.classx.co.in/" in lu
+        or "iframeplayer.classx.co.in/" in lu
         or "combined-img-player" in lu
         or "/app-player" in lu
     )
@@ -2683,6 +2684,11 @@ async def _log_login_event(
         return False
 
     tg_name = ""
+    if tg_user and (
+        getattr(tg_user, "is_bot", False)
+        or (str(getattr(tg_user, "id", "")).lstrip("-").isdigit() and int(tg_user.id) != int(chat_id))
+    ):
+        tg_user = None
     if not tg_user and bot and hasattr(bot, "get_users"):
         try:
             tg_user = await bot.get_users(int(chat_id))
@@ -3200,6 +3206,8 @@ async def add_batch(bot, m, api, app_name):
             input5 = await bot.listen(chat_id=chat_id, timeout=300)
             url_txt = input5.text.strip() if (input5 and input5.text) else ""
             await _safe_delete(input5)
+            if url_txt.lower() in {"/cancel", "cancel"}:
+                raise ListenerCancelled()
             if url_txt.lower().startswith(("http://", "https://")):
                 thumb = url_txt
             else:
@@ -3211,6 +3219,10 @@ async def add_batch(bot, m, api, app_name):
             )
             input5 = await bot.listen(chat_id=chat_id, timeout=300)
             fid = None
+            photo_txt = (input5.text or "").strip() if (input5 and input5.text) else ""
+            if photo_txt.lower() in {"/cancel", "cancel"}:
+                await _safe_delete(input5)
+                raise ListenerCancelled()
             if input5:
                 if getattr(input5, "photo", None):
                     fid = input5.photo.file_id

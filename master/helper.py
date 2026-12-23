@@ -805,7 +805,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 if is_yt:
                     continue
                 c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
-                if "player.appx.co.in/" in c_url.lower() or "appx-play.classx.co.in/" in c_url.lower():
+                if any(h in c_url.lower() for h in ("player.appx.co.in/", "appx-play.classx.co.in/", "iframeplayer.classx.co.in/")):
                     continue
                 c_dir = _hls_root_dir(c_url)
                 if c_dir and c_dir in failed_key_dirs:
@@ -834,7 +834,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if "*" in raw_url and not is_yt:
                 clean_url, dec_key = raw_url.split("*", 1)
 
-            if "player.appx.co.in/" in clean_url.lower() or "appx-play.classx.co.in/" in clean_url.lower():
+            if any(h in clean_url.lower() for h in ("player.appx.co.in/", "appx-play.classx.co.in/", "iframeplayer.classx.co.in/")):
                 continue
 
             header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base, cookie=cookie)
