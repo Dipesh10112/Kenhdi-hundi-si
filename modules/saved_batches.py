@@ -511,8 +511,8 @@ async def handle_batch_manager(client, query):
                     KB("⏰ Auto-Upload", callback_data=f"batch_action:schedule:{cid}"),
                 ],
                 [
-                    KB("📚 Topics", callback_data=f"batch_action:subjects:{cid}"),
-                    KB("🏷 Credit", callback_data=f"batch_action:credit:{cid}"),
+                    KB("📚 Topics / Subjects", callback_data=f"batch_action:subjects:{cid}"),
+                    KB("🏷 Credit / Link", callback_data=f"batch_action:credit:{cid}"),
                 ],
                 [
                     KB("🛑 Stop", callback_data=f"batch_action:stop:{cid}", style="danger"),

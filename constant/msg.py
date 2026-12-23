@@ -102,15 +102,14 @@ INVALID_TIME_FORMAT = """<blockquote><b>❌ INVALID TIME FORMAT</b></blockquote>
 
 Use 24-hour <code>HH:MM</code> format (e.g. <code>21:00</code>) or send <code>no</code> to skip."""
 
-CREDIT_OPTIONS = """<blockquote><b>🏷 CAPTION CREDIT &amp; LINK</b></blockquote>
+CREDIT_OPTIONS = """<b>🏷 Credit Name &amp; Link (Optional)</b>
 
-Send the custom name you want displayed on every uploaded file:
-<blockquote>• <code>My Name</code> — Plain credit name
-• <code>My Name | https://t.me/Channel</code> — Name with clickable URL
-• <code>My Name | @Channel</code> — Name with Telegram link
-• Or send formatted hyperlinked text directly</blockquote>
+Send your custom credit name with an optional link (replaces <b>LEO UPLOADER</b> in file captions):
+• <code>My Name | https://t.me/MyChannel</code> <i>(Name + Link)</i>
+• <code>My Name | @MyChannel</code> <i>(Name + Username link)</i>
+• <code>My Name</code> or <code>@MyChannel</code> <i>(Name only — ya text par Telegram link laga kar bhejein)</i>
 
-<i>Send <code>no</code> to use your own Telegram name/username.</i>"""
+Send <code>no</code> to use default <b>LEO UPLOADER</b>:"""
 
 THUMBNAIL_OPTIONS = """<blockquote><b>🖼 VIDEO THUMBNAIL SETTINGS</b></blockquote>
 
