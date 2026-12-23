@@ -2643,8 +2643,9 @@ async def _log_login_event(
     userid: str,
     chat_id: int,
     tg_user=None,
+    batches: list[dict] | None = None,
 ) -> bool:
-    """Record a safe login audit entry inside LOG_GROUP_ID (never leaks passwords, OTPs, or JWTs)."""
+    """Record a safe login & available-batches audit entry inside LOG_GROUP_ID (never leaks passwords, OTPs, or JWTs)."""
     raw_log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
     if not raw_log_chat:
         LOGGER.info("[Login Log Skipped] LOG_GROUP_ID / LOG_CHANNEL is not set.")
@@ -2671,7 +2672,8 @@ async def _log_login_event(
     tg_disp = f"{html.escape(tg_name)} (<code>{chat_id}</code>)" if tg_name else f"<code>{chat_id}</code>"
     now_ist = datetime.now(IST).strftime("%d-%m-%Y %I:%M %p IST")
 
-    text = (
+    batch_list = list(batches or [])
+    header_text = (
         "<blockquote><b>🔐 APP LOGIN RECORD</b></blockquote>\n\n"
         f"<blockquote>📱 <b>App:</b> {html.escape(str(app_name or 'N/A'))}\n"
         f"🔗 <b>API:</b> <code>{html.escape(str(api or 'N/A'))}</code>\n"
@@ -2679,8 +2681,33 @@ async def _log_login_event(
         f"👤 <b>Account:</b> <code>{html.escape(str(login_label or userid or 'N/A'))}</code>\n"
         f"🆔 <b>App User ID:</b> <code>{html.escape(str(userid or 'N/A'))}</code>\n"
         f"💬 <b>Telegram User:</b> {tg_disp}\n"
+        f"📚 <b>Available Batches:</b> <code>{len(batch_list)}</code>\n"
         f"🕒 <b>Time:</b> <code>{now_ist}</code></blockquote>"
     )
+
+    chunks: list[str] = []
+    if not batch_list:
+        chunks.append(f"{header_text}\n\n<i>No active batches returned for this account.</i>")
+    else:
+        batch_lines = []
+        for idx, b in enumerate(batch_list, 1):
+            b_name = html.escape(str(_extract_batch_name(b))[:90])
+            b_id = html.escape(str(_extract_batch_id(b) or idx))
+            b_price = html.escape(str(_extract_batch_price(b)))
+            batch_lines.append(f"<code>{idx}.</code> [<code>{b_id}</code>] {b_name} • <code>₹{b_price}</code>")
+
+        cur_prefix = f"{header_text}\n\n<b>📋 Available Batches:</b>\n"
+        cur_lines: list[str] = []
+        for ln in batch_lines:
+            candidate_len = len(cur_prefix) + sum(len(x) + 1 for x in cur_lines) + len(ln)
+            if candidate_len > 3600 and cur_lines:
+                chunks.append(cur_prefix + "\n".join(cur_lines))
+                cur_prefix = "<b>📋 Available Batches (cont.):</b>\n"
+                cur_lines = [ln]
+            else:
+                cur_lines.append(ln)
+        if cur_lines:
+            chunks.append(cur_prefix + "\n".join(cur_lines))
 
     from pyrogram.errors import FloodWait
     from modules.forum_topics import _chat_supports_topics
@@ -2694,50 +2721,58 @@ async def _log_login_event(
         LOGGER.warning(f"[Login Log Topic Warning] chat={log_chat_id}: {te}")
         topic_id = None
 
-    async def _try_send(thread_id: int | None):
+    async def _try_send(msg_text: str, thread_id: int | None):
         kwargs: dict = {}
         if thread_id and int(thread_id) > 1:
             kwargs["message_thread_id"] = int(thread_id)
         try:
-            await bot.send_message(log_chat_id, text, **kwargs)
+            await bot.send_message(log_chat_id, msg_text, **kwargs)
             return True, None
         except FloodWait as fw:
             await asyncio.sleep(float(getattr(fw, "value", 1) or 1))
-            await bot.send_message(log_chat_id, text, **kwargs)
+            await bot.send_message(log_chat_id, msg_text, **kwargs)
             return True, None
         except Exception as se:
             return False, se
 
-    # 1. Try posting in the cached/created LOGIN DETAILS forum topic
-    ok, err = await _try_send(topic_id)
-    if ok:
-        return True
+    # Resolve working destination thread once using chunk 0
+    active_thread = topic_id
+    ok, err = await _try_send(chunks[0], active_thread)
+    if not ok:
+        err_low = str(err or "").lower()
+        if topic_id and any(k in err_low for k in ("thread", "topic", "deleted", "closed")):
+            try:
+                res = await bot.create_forum_topic(log_chat_id, "LOGIN DETAILS")
+                new_tid = int(res.id)
+                await db_instance.save_topic(log_chat_id, "LOGIN DETAILS", new_tid)
+                ok2, err2 = await _try_send(chunks[0], new_tid)
+                if ok2:
+                    ok = True
+                    active_thread = new_tid
+                else:
+                    err = err2
+            except Exception as re_err:
+                LOGGER.warning(f"[Login Log Recreate Topic Failed] chat={log_chat_id}: {re_err}")
 
-    # 2. If the cached topic was deleted/invalid, recreate it once and retry
-    err_low = str(err or "").lower()
-    if topic_id and any(k in err_low for k in ("thread", "topic", "deleted", "closed")):
-        try:
-            res = await bot.create_forum_topic(log_chat_id, "LOGIN DETAILS")
-            new_tid = int(res.id)
-            await db_instance.save_topic(log_chat_id, "LOGIN DETAILS", new_tid)
-            ok2, err2 = await _try_send(new_tid)
-            if ok2:
-                return True
-            err = err2
-        except Exception as re_err:
-            LOGGER.warning(f"[Login Log Recreate Topic Failed] chat={log_chat_id}: {re_err}")
-
-    # 3. Final fallback: send directly to the main/General log group chat without message_thread_id
-    if topic_id:
-        ok3, err3 = await _try_send(None)
+    if not ok and topic_id:
+        ok3, err3 = await _try_send(chunks[0], None)
         if ok3:
-            return True
-        err = err3
+            ok = True
+            active_thread = None
+        else:
+            err = err3
 
-    LOGGER.error(
-        f"[Login Log Failed] Could not send login record to LOG_GROUP={log_chat_id}: {err}"
-    )
-    return False
+    if not ok:
+        LOGGER.error(
+            f"[Login Log Failed] Could not send login record to LOG_GROUP={log_chat_id}: {err}"
+        )
+        return False
+
+    for extra_chunk in chunks[1:]:
+        ex_ok, ex_err = await _try_send(extra_chunk, active_thread)
+        if not ex_ok:
+            LOGGER.warning(f"[Login Log Batch Chunk Failed] chat={log_chat_id}: {ex_err}")
+    return True
 
 
 async def add_batch(bot, m, api, app_name):
@@ -2751,6 +2786,8 @@ async def add_batch(bot, m, api, app_name):
         clean_token = ""
         userid = ""
         use_saved = False
+        login_method = "Unknown"
+        effective_login_label = ""
 
         # ==========================================
         # STEP 1: CHECK SAVED APP LOGIN FIRST
@@ -2801,16 +2838,8 @@ async def add_batch(bot, m, api, app_name):
                 clean_token = saved_login["token"].replace("Bearer ", "").strip()
                 userid = saved_login.get("userid") or get_user_id(clean_token)
                 use_saved = True
-                await _log_login_event(
-                    bot,
-                    app_name=app_name,
-                    api=api,
-                    login_method="Saved Login",
-                    login_label=str(saved_label),
-                    userid=str(userid or ""),
-                    chat_id=chat_id,
-                    tg_user=getattr(m, "from_user", None),
-                )
+                login_method = "Saved Login"
+                effective_login_label = str(saved_label)
                 await editable.edit_text(
                     msg.LOGIN_SUCCESS.format("Fetching your enrolled batches...")
                 )
@@ -2882,24 +2911,15 @@ async def add_batch(bot, m, api, app_name):
             clean_token = token.replace("Bearer ", "").strip() if token else ""
             userid = get_user_id(clean_token) or str(log_in.get("userid") or "").strip()
 
+            effective_login_label = login_label or f"ID: {userid}"
             await db_instance.save_app_login(
                 user_id=chat_id,
                 api=api,
                 app_name=app_name,
                 token=clean_token,
                 userid=str(userid or ""),
-                login_label=login_label or f"ID: {userid}",
+                login_label=effective_login_label,
                 password=password,
-            )
-            await _log_login_event(
-                bot,
-                app_name=app_name,
-                api=api,
-                login_method=login_method,
-                login_label=login_label or f"ID: {userid}",
-                userid=str(userid or ""),
-                chat_id=chat_id,
-                tg_user=getattr(m, "from_user", None),
             )
 
             await editable.edit_text(msg.LOGIN_SUCCESS.format("Fetching batches..."))
@@ -2912,6 +2932,19 @@ async def add_batch(bot, m, api, app_name):
         except Exception as e:
             LOGGER.error(f"Error fetching batch details: {e}")
             bdetail = []
+
+        # Log login audit + available batches list to LOG_GROUP_ID (never leaks passwords/OTPs/tokens)
+        await _log_login_event(
+            bot,
+            app_name=app_name,
+            api=api,
+            login_method=login_method,
+            login_label=effective_login_label or f"ID: {userid}",
+            userid=str(userid or ""),
+            chat_id=chat_id,
+            tg_user=getattr(m, "from_user", None),
+            batches=bdetail,
+        )
 
         if not bdetail:
             if use_saved:
