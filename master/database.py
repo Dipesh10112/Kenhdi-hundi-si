@@ -12,6 +12,19 @@ from config import Config
 from logger import LOGGER
 
 
+def _parse_utc_iso(raw_val) -> datetime | None:
+    """Parse ISO-8601 timestamp safely as timezone-aware UTC (handles legacy naive DB strings)."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class Database:
     def __init__(self, uri: str, db_name: str = "GutsMediaDownloader"):
         self.client = AsyncIOMotorClient(uri)
@@ -80,8 +93,8 @@ class Database:
         expires_at = doc.get("expires_at")
         if expires_at:
             try:
-                exp_dt = datetime.fromisoformat(expires_at)
-                if datetime.now(timezone.utc) > exp_dt:
+                exp_dt = _parse_utc_iso(expires_at)
+                if exp_dt and datetime.now(timezone.utc) > exp_dt:
                     await self.authorized_users.delete_one({"user_id": uid})
                     return False
             except Exception:
@@ -210,8 +223,8 @@ class Database:
 
         now = datetime.now(timezone.utc)
         try:
-            created_dt = datetime.fromisoformat(str(doc.get("created_at") or ""))
-            if (now - created_dt) > timedelta(minutes=60):
+            created_dt = _parse_utc_iso(doc.get("created_at"))
+            if created_dt and (now - created_dt) > timedelta(minutes=60):
                 return {"ok": False, "reason": "expired_link"}
         except Exception:
             pass
@@ -233,8 +246,8 @@ class Database:
             if ex_exp_raw is None:
                 return {"ok": True, "expires_at": None, "hours": hours}
             try:
-                ex_dt = datetime.fromisoformat(str(ex_exp_raw))
-                if ex_dt > new_exp:
+                ex_dt = _parse_utc_iso(ex_exp_raw)
+                if ex_dt and ex_dt > new_exp:
                     return {"ok": True, "expires_at": ex_dt, "hours": hours}
             except Exception:
                 pass
@@ -593,7 +606,7 @@ class Database:
     async def get_all_batches_with_schedule(self) -> list[dict]:
         return await self.batches.find(
             {
-                "time": {"$exists": True, "$ne": None, "$ne": ""},
+                "time": {"$exists": True, "$nin": [None, ""]},
                 "user_deleted": {"$ne": True},
             }
         ).to_list(length=200)

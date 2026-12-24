@@ -657,9 +657,11 @@ async def handle_batch_manager(client, query):
             return
 
         if action == "subjects":
-            await query.message.edit_text(
+            await edit_ui_message(
+                client,
+                query.message,
                 f"<blockquote><b>⏳ LOADING TOPICS...</b></blockquote>\n"
-                f"🆔 <b>Batch ID:</b> <code>{cid}</code>"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
             subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
             cur_sel = b.get("selected_subjects") or []
@@ -752,7 +754,11 @@ async def handle_batch_manager(client, query):
 
         if action in ("resume", "reupload"):
             if cid in ACTIVE_BATCHES:
-                await query.message.edit_text(f"<blockquote><b>⚠️ ALREADY RUNNING</b>\nBatch <code>{cid}</code> is currently active.</blockquote>")
+                await edit_ui_message(
+                    client,
+                    query.message,
+                    f"<blockquote><b>⚠️ ALREADY RUNNING</b>\nBatch <code>{cid}</code> is currently active.</blockquote>",
+                )
                 return
 
             api_base = b.get("api", "")
@@ -987,8 +993,11 @@ async def handle_reupload_command(client, message):
 
     query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
     if new_group_id and new_group_id.lstrip("-").isdigit():
+        update_filter = {"course_id": {"$in": query_ids}}
+        if batch_doc.get("user_id") is not None and not db_instance.is_admin(uid):
+            update_filter["user_id"] = batch_doc["user_id"]
         await db_instance.batches.update_many(
-            {"course_id": {"$in": query_ids}},
+            update_filter,
             {"$set": {"group_id": int(new_group_id)}},
         )
         target_group = new_group_id

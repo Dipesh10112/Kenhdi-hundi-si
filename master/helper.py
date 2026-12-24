@@ -427,11 +427,14 @@ async def _run_fast_ytdlp(
 
     referer_flag = f'--referer {shlex.quote(referer)} ' if referer else ''
     origin_val = headers_dict.get("Origin", "")
-    origin_flag = f'--add-header "Origin:{origin_val}" ' if origin_val else ''
+    origin_flag = f'--add-header {shlex.quote(f"Origin:{origin_val}")} ' if origin_val else ''
     extra_hdrs = ""
     for hk in ("Client-Service", "Auth-Key", "source", "Cookie"):
-        if headers_dict.get(hk):
-            extra_hdrs += f'--add-header "{hk}:{headers_dict[hk]}" '
+        hv = headers_dict.get(hk)
+        if hv:
+            extra_hdrs += f'--add-header {shlex.quote(f"{hk}:{hv}")} '
+    ua_val = headers_dict.get("User-Agent", "")
+    ua_flag = f'--add-header {shlex.quote(f"User-Agent:{ua_val}")} ' if ua_val else ''
 
     cmd_ytdlp = (
         f'yt-dlp --no-part --no-check-certificate --no-warnings '
@@ -441,7 +444,7 @@ async def _run_fast_ytdlp(
         f'{format_flag}'
         f'{aria_flags}'
         f'{referer_flag}'
-        f'--add-header "User-Agent:{headers_dict["User-Agent"]}" '
+        f'{ua_flag}'
         f'{origin_flag}{extra_hdrs}'
         f'--merge-output-format mkv '
         f'-o {safe_out} {safe_url}'

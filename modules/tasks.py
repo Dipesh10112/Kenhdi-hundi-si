@@ -174,12 +174,29 @@ def request_stop_batch(course_id=None) -> list[str]:
     return stopped
 
 
-async def stop_and_cleanup_batch(course_id=None, user_id=None) -> list[str]:
+async def stop_and_cleanup_batch(course_id=None, user_id=None, enforce_owner: bool = False) -> list[str]:
     """Stop active batch(es), cancel running tasks/subprocesses, delete live status cards & temp files."""
     if course_id:
         keys = [str(course_id).strip()]
     else:
         keys = list(set(list(STOP_FLAGS.keys()) + list(ACTIVE_BATCHES.keys())))
+
+    if enforce_owner and user_id is not None and not db_instance.is_admin(user_id):
+        uid_str = str(user_id)
+        allowed_keys = []
+        for k in keys:
+            ent = ACTIVE_BATCHES.get(k)
+            owner_id = ent.get("user_id") if isinstance(ent, dict) else None
+            if owner_id is not None and str(owner_id) != "":
+                if str(owner_id) == uid_str:
+                    allowed_keys.append(k)
+            else:
+                b_doc = await db_instance.get_batch(k)
+                if b_doc and db_instance.is_batch_visible(user_id, b_doc):
+                    allowed_keys.append(k)
+        keys = allowed_keys
+        if not keys:
+            return []
 
     snapshots = []
     for k in keys:
@@ -187,7 +204,12 @@ async def stop_and_cleanup_batch(course_id=None, user_id=None) -> list[str]:
         if isinstance(ent, dict):
             snapshots.append((k, dict(ent)))
 
-    stopped = request_stop_batch(course_id)
+    if enforce_owner and not course_id:
+        stopped = []
+        for k in keys:
+            stopped.extend(request_stop_batch(k))
+    else:
+        stopped = request_stop_batch(course_id)
     await asyncio.sleep(0)
 
     for k, ent in snapshots:

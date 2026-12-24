@@ -1043,7 +1043,7 @@ async def handle_ui_callback(client, query):
     if action == "export":
         await query.answer("📤 Exporting UI JSON...")
         os.makedirs("downloads", exist_ok=True)
-        tmp_path = os.path.join("downloads", f"ui_config_{int(time.time())}.json")
+        tmp_path = os.path.join("downloads", f"ui_config_{int(time.time() * 1000)}.json")
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(_build_export_payload(), f, ensure_ascii=False, indent=2)

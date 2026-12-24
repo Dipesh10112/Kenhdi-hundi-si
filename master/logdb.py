@@ -19,6 +19,7 @@ async def check_and_send_from_db(
     video_counter,
     forum_id=None,
     is_pdf: bool = False,
+    _attempt: int = 0,
 ):
     """Check if a file is already uploaded in LOG_CHANNEL DB and forward it into the target Forum Topic or Channel."""
     try:
@@ -41,7 +42,10 @@ async def check_and_send_from_db(
                 copied_msg = await bot.copy_message(**copy_kwargs)
                 return copied_msg or True
             except FloodWait as e:
-                LOGGER.warning(f"FloodWait: Sleeping {e.value}s")
+                if _attempt >= 3:
+                    LOGGER.error(f"FloodWait retry limit reached for msg_id={msg_id}")
+                    return False
+                LOGGER.warning(f"FloodWait: Sleeping {e.value}s (attempt {_attempt + 1}/3)")
                 await asyncio.sleep(e.value)
                 return await check_and_send_from_db(
                     bot,
@@ -53,6 +57,7 @@ async def check_and_send_from_db(
                     video_counter,
                     forum_id,
                     is_pdf=is_pdf,
+                    _attempt=_attempt + 1,
                 )
             except Exception as e:
                 LOGGER.warning(f"Log cache miss/error for msg_id={msg_id}: {e}")

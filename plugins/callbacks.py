@@ -18,7 +18,7 @@ from pyrogram import Client, filters
 from config import Config
 from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_contact_button, get_start_menu_keyboard, send_ui_message
-from listener import ListenerCancelled, cancel_waiters
+from listener import ListenerCancelled, cancel_waiters, has_active_waiters
 from master.database import db_instance
 from modules.appx_master import add_batch
 from modules.saved_batches import (
@@ -504,7 +504,11 @@ async def cb_appx_router(client, query):
         return
 
     if data.startswith(("alpha_action:", "page_action:")):
-        _, letter, page_str = data.split(":")
+        parts = data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            await query.answer("❌ Invalid selection.", show_alert=True)
+            return
+        _, letter, page_str = parts
         page = int(page_str)
         apps = await _load_apps()
         filtered = [a for a in apps if str(a.get("name", "")).upper().startswith(letter.upper())]
@@ -551,7 +555,11 @@ async def cb_appx_router(client, query):
         return
 
     if data.startswith("appx_action:"):
-        idx = int(data.split(":")[1])
+        parts = data.split(":", 1)
+        if len(parts) != 2 or not parts[1].strip().isdigit():
+            await query.answer("❌ Invalid app selection.", show_alert=True)
+            return
+        idx = int(parts[1].strip())
         apps = await _load_apps()
         if idx < 0 or idx >= len(apps):
             await query.message.edit_text(
@@ -630,7 +638,7 @@ async def cb_custom_appx_api(client, query):
     prompt_kb = KM(
         [
             [KB("📚 Browse A–Z List", callback_data="appx_custom_cancel:az", style="primary")],
-            [KB("🏠 Home", callback_data="appx_custom_cancel", style="danger")],
+            [KB("❌ Cancel", callback_data="appx_custom_cancel", style="danger")],
         ]
     )
     prompt_msg = await edit_ui_message(
@@ -822,6 +830,31 @@ async def cb_caption_style(client, query):
 @Client.on_callback_query(filters.regex(r"^shortener_cb:"), group=-1)
 async def cb_shortener_admin(client, query):
     await handle_shortener_callback(client, query)
+
+
+@Client.on_callback_query(filters.regex(r"^login_cancel$"), group=-1)
+async def cb_login_cancel(client, query):
+    """Cancel an active login/setup prompt WITHOUT stopping any running batch download."""
+    chat_id = query.message.chat.id if (query.message and getattr(query.message, "chat", None)) else None
+    if chat_id is None:
+        await query.answer("Cancelled")
+        return
+    if has_active_waiters(chat_id):
+        cancel_waiters(chat_id)
+        try:
+            await query.answer("❌ Login cancelled")
+        except Exception:
+            pass
+    else:
+        try:
+            await query.answer("No active login prompt")
+        except Exception:
+            pass
+    await edit_ui_message(
+        client,
+        query.message,
+        "<blockquote><b>❌ SETUP CANCELLED</b></blockquote>\n<i>Send /start anytime to begin again.</i>",
+    )
 
 
 @Client.on_callback_query(filters.regex(r"^ui_cb:"), group=-1)

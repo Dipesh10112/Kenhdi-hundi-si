@@ -10,6 +10,7 @@ import shutil
 import ssl
 import sys
 import time
+import uuid
 
 import aiohttp
 from PIL import Image, ImageStat
@@ -211,8 +212,18 @@ async def watermark_image(image_path, watermark=None):
             _, height = img.size
         font_size = max(int(height * 0.05), 12)
 
-        output_path = f"wm_{os.path.basename(image_path)}"
-        safe_wm = wm_text.replace("'", "").replace(":", " ")
+        output_path = os.path.join(
+            os.path.dirname(os.path.abspath(image_path)),
+            f"wm_{uuid.uuid4().hex[:8]}_{os.path.basename(image_path)}",
+        )
+        safe_wm = (
+            wm_text.replace("\\", "")
+            .replace("'", "")
+            .replace('"', "")
+            .replace(":", " ")
+            .replace("%", "")
+            .replace(";", " ")
+        )
         cmd = (
             f'ffmpeg -i {shlex.quote(image_path)} '
             f'-vf "drawtext=text=\'{safe_wm}\':fontsize={font_size}:fontcolor=white:x=10:y=H-th-10" '
@@ -231,7 +242,7 @@ async def watermark_image(image_path, watermark=None):
 
 async def thumbnail_gen(thumb, filename, bot=None):
     ts = int(time.time() * 1000)
-    raw_thumb = f"thumb_{ts}.jpg"
+    raw_thumb = f"thumb_{ts}_{uuid.uuid4().hex[:6]}.jpg"
     try:
         thumb_str = str(thumb or "").strip()
         if thumb_str.startswith("tgfile:") and bot is not None:

@@ -156,7 +156,8 @@ async def build_verification_prompt(
         )
         return text, KM(rows)
 
-    rows.append([KB("🔄 Retry /start", url=f"https://t.me/{bot_username}", style="primary")]) if bot_username else None
+    if bot_username:
+        rows.append([KB("🔄 Retry /start", url=f"https://t.me/{bot_username}", style="primary")])
     rows.append([get_contact_button()])
     err_text = (
         f"{notice_block}"

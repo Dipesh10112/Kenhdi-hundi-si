@@ -174,28 +174,35 @@ async def stop_batch_cmd(client, message):
 
     parts = (message.text or "").split()
     cid = parts[1].strip() if len(parts) >= 2 else None
+    uid = message.from_user.id
 
     if cid:
-        await stop_and_cleanup_batch(cid, user_id=message.from_user.id)
+        stopped = await stop_and_cleanup_batch(cid, user_id=uid, enforce_owner=True)
+        if not stopped:
+            await message.reply_text(
+                f"<blockquote><b>🚫 CANNOT STOP BATCH</b></blockquote>\n\n"
+                f"Batch <code>{html.escape(cid)}</code> nahi mila ya yeh aapka batch nahi hai."
+            )
+            return
         await message.reply_text(
             f"<blockquote><b>🛑 BATCH STOPPED</b></blockquote>\n\n"
-            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{html.escape(cid)}</code>\n"
             f"🔓 <b>Status:</b> Active download &amp; progress cards removed</blockquote>\n\n"
-            f"💡 <i>Aap kabhi bhi <code>/reupload {cid}</code> ya <b>Resume</b> kar sakte hain.</i>"
+            f"💡 <i>Aap kabhi bhi <code>/reupload {html.escape(cid)}</code> ya <b>Resume</b> kar sakte hain.</i>"
         )
     else:
-        stopped = await stop_and_cleanup_batch(None, user_id=message.from_user.id)
+        stopped = await stop_and_cleanup_batch(None, user_id=uid, enforce_owner=True)
         if stopped:
-            stopped_list = ", ".join(f"<code>{x}</code>" for x in stopped)
+            stopped_list = ", ".join(f"<code>{html.escape(x)}</code>" for x in stopped)
             await message.reply_text(
-                f"<blockquote><b>🛑 ALL RUNNING BATCHES STOPPED</b></blockquote>\n\n"
+                f"<blockquote><b>🛑 {'ALL ' if _is_admin(uid) else ''}RUNNING BATCHES STOPPED</b></blockquote>\n\n"
                 f"<blockquote>📌 <b>Batches:</b> {stopped_list}\n"
                 f"🧹 <b>Cleanup:</b> Progress cards &amp; temp files removed</blockquote>"
             )
         else:
             await message.reply_text(
                 "<blockquote><b>ℹ️ NO RUNNING BATCHES</b></blockquote>\n\n"
-                "<i>Abhi koi bhi batch download chal nahi raha hai.</i>"
+                "<i>Abhi aapka koi bhi batch download chal nahi raha hai.</i>"
             )
 
 

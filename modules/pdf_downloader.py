@@ -105,7 +105,7 @@ def _build_pdf_header_profiles(url_data: dict) -> list[dict]:
         parsed_api = urlparse(api_base if api_base.startswith("http") else f"https://{api_base}")
         if parsed_api.netloc:
             host = parsed_api.netloc
-            if "api." in host:
+            if "api." in host and not host.startswith("api."):
                 web_host = re.sub(r"api(?=\.)", "", host, count=1)
                 _add_web(f"https://{web_host}")
             _add_web(f"https://{host}")

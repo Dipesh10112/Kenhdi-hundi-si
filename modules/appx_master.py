@@ -28,6 +28,7 @@ import requests
 from bs4 import BeautifulSoup
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
+from pyrogram import StopPropagation
 from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.handlers import CallbackQueryHandler
 
@@ -363,6 +364,27 @@ def _extract_batch_id(item: dict):
     return item.get("id") or item.get("_id") or item.get("course_id") or ""
 
 
+_LOGIN_CANCEL_KB = KM([[KB("❌ Cancel", callback_data="login_cancel", style="danger")]])
+
+
+def _with_cancel_row(markup: KM) -> KM:
+    rows = list(getattr(markup, "inline_keyboard", []) or [])
+    rows.append([KB("❌ Cancel", callback_data="login_cancel", style="danger")])
+    return KM(rows)
+
+
+async def _edit_login_prompt(bot, editable, text: str, reply_markup=None, disable_web_page_preview: bool | None = None):
+    kb = reply_markup if reply_markup is not None else _LOGIN_CANCEL_KB
+    updated = await edit_ui_message(
+        bot,
+        editable,
+        text,
+        reply_markup=kb,
+        disable_web_page_preview=disable_web_page_preview,
+    )
+    return updated or editable
+
+
 async def _wait_for_button_click(
     bot,
     chat_id: int,
@@ -386,6 +408,8 @@ async def _wait_for_button_click(
                 pass
             if not future.done():
                 future.set_result(data)
+            if data == "login_cancel":
+                raise StopPropagation
 
     handler = bot.add_handler(CallbackQueryHandler(_cb_handler), group=-99)
     register_waiter(chat_id, future)
@@ -529,15 +553,21 @@ async def password_login(email, password, api):
         }
 
         login = await scraper.post(f"{api}/post/userLogin", data=payload, headers=hdr)
-        LOGGER.info(f"LOGIN DEBUG status={login.status_code} body={login.text[:250]!r}")
 
         try:
             login_data = login.json()
         except Exception:
+            LOGGER.info(f"LOGIN DEBUG status={login.status_code} json=invalid")
             return {
                 "success": False,
                 "message": f"Invalid server response ({login.status_code})",
             }
+
+        has_tok = False
+        if isinstance(login_data, dict):
+            d_obj = login_data.get("data") if isinstance(login_data.get("data"), dict) else {}
+            has_tok = bool(login_data.get("token") or d_obj.get("token"))
+        LOGGER.info(f"LOGIN DEBUG status={login.status_code} has_token={has_tok}")
 
         if isinstance(login_data, dict):
             data_obj = (
@@ -630,7 +660,7 @@ async def otp_login(phNum, api, editable, bot, m):
 
         otp_userid = str(r1_data.get("data", "")) if isinstance(r1_data, dict) else ""
 
-        await editable.edit_text(msg.OTP_SENT)
+        await _edit_login_prompt(bot, editable, msg.OTP_SENT)
 
         input2 = await bot.listen(chat_id=m.chat.id, timeout=120)
         otp = input2.text.strip() if (input2 and input2.text) else ""
@@ -676,13 +706,17 @@ async def otp_login(phNum, api, editable, bot, m):
             else:
                 r2 = await scraper.post(url, data=payload, headers=hdr)
 
-            LOGGER.info(
-                f"VERIFY OTP ({method} {url}) status={r2.status_code} body={r2.text[:250]!r}"
-            )
             try:
                 res_json = r2.json()
             except Exception:
+                LOGGER.info(f"VERIFY OTP ({method} {url}) status={r2.status_code} json=invalid")
                 continue
+
+            has_tok = False
+            if isinstance(res_json, dict):
+                d_obj = res_json.get("data") if isinstance(res_json.get("data"), dict) else {}
+                has_tok = bool(res_json.get("token") or d_obj.get("token"))
+            LOGGER.info(f"VERIFY OTP ({method} {url}) status={r2.status_code} has_token={has_tok}")
 
             if isinstance(res_json, dict):
                 login_data = res_json
@@ -2922,16 +2956,18 @@ async def add_batch(bot, m, api, app_name):
                 )
             elif choice == "slogin:remove":
                 await db_instance.delete_app_login(chat_id, api)
-                await editable.edit_text(
-                    f"<blockquote><b>🗑️ SAVED LOGIN REMOVED</b>\n📱 {html.escape(str(app_name))}</blockquote>\n\n{msg.LOGIN_OPTIONS}"
+                editable = await _edit_login_prompt(
+                    bot,
+                    editable,
+                    f"<blockquote><b>🗑️ SAVED LOGIN REMOVED</b>\n📱 {html.escape(str(app_name))}</blockquote>\n\n{msg.LOGIN_OPTIONS}",
                 )
             else:
-                await editable.edit_text(msg.LOGIN_OPTIONS)
+                editable = await _edit_login_prompt(bot, editable, msg.LOGIN_OPTIONS)
         else:
             editable = (
-                await m.reply_text(msg.LOGIN_OPTIONS)
+                await send_ui_message(bot, m, msg.LOGIN_OPTIONS, reply_markup=_LOGIN_CANCEL_KB)
                 if hasattr(m, "reply_text")
-                else await m.edit_text(msg.LOGIN_OPTIONS)
+                else await edit_ui_message(bot, m, msg.LOGIN_OPTIONS, reply_markup=_LOGIN_CANCEL_KB)
             )
             active_editable = editable
 
@@ -3072,7 +3108,7 @@ async def add_batch(bot, m, api, app_name):
             sent_message = await bot.send_message(chat_id, current_chunk.rstrip())
             sent_messages.append(sent_message)
 
-        await editable.edit_text(msg.BATCH_SELECTION)
+        editable = await _edit_login_prompt(bot, editable, msg.BATCH_SELECTION)
 
         # ==========================================
         # STEP 3: BATCH SELECTION
@@ -3128,7 +3164,7 @@ async def add_batch(bot, m, api, app_name):
                 f"<blockquote>{subject_lines}</blockquote>\n\n"
                 "Send subject numbers (e.g. <code>1,3,4</code>) or <code>all</code> for every subject:"
             )
-            await editable1.edit_text(subject_text)
+            editable1 = await _edit_login_prompt(bot, editable1, subject_text)
             subject_input = await bot.listen(chat_id=chat_id, timeout=300)
             subject_choice = (
                 (subject_input.text or "all").strip().lower()
@@ -3166,7 +3202,7 @@ async def add_batch(bot, m, api, app_name):
         # ==========================================
         # STEP 4-7: SCHEDULE, CREDIT, THUMBNAIL & GROUP
         # ==========================================
-        await editable1.edit_text(msg.SCHEDULE_TIME)
+        editable1 = await _edit_login_prompt(bot, editable1, msg.SCHEDULE_TIME)
         input3 = await bot.listen(chat_id=chat_id, timeout=300)
         time_input = input3.text.strip() if (input3 and input3.text) else "no"
         await _safe_delete(input3)
@@ -3182,7 +3218,7 @@ async def add_batch(bot, m, api, app_name):
 
         from modules.captions import extract_credit_from_message
 
-        await editable1.edit_text(msg.CREDIT_OPTIONS, disable_web_page_preview=True)
+        editable1 = await _edit_login_prompt(bot, editable1, msg.CREDIT_OPTIONS, disable_web_page_preview=True)
         input4 = await bot.listen(chat_id=chat_id, timeout=300)
         credit_filename = extract_credit_from_message(input4)
         await _safe_delete(input4)
@@ -3204,15 +3240,20 @@ async def add_batch(bot, m, api, app_name):
                     KB("📱 App Thumbnail", callback_data="thumb_sel:app", style="success"),
                     KB("🚫 Without Thumb", callback_data="thumb_sel:none", style="danger"),
                 ],
+                [KB("❌ Cancel", callback_data="login_cancel", style="danger")],
             ]
         )
-        await edit_ui_message(bot, editable1, msg.THUMBNAIL_OPTIONS, reply_markup=thumb_kb)
-        thumb_choice = await _wait_for_button_click(bot, chat_id, editable1.id, ("thumb_sel:",), timeout=300)
+        editable1 = await _edit_login_prompt(bot, editable1, msg.THUMBNAIL_OPTIONS, reply_markup=thumb_kb)
+        thumb_choice = await _wait_for_button_click(bot, chat_id, editable1.id, ("thumb_sel:", "login_cancel"), timeout=300)
+        if thumb_choice == "login_cancel":
+            raise ListenerCancelled()
         thumb = None
         if thumb_choice == "thumb_sel:url":
-            await editable1.edit_text(
+            editable1 = await _edit_login_prompt(
+                bot,
+                editable1,
                 "<blockquote><b>🔗 DIRECT IMAGE URL</b></blockquote>\n\n"
-                "Send your custom thumbnail image link (<code>https://...</code>):"
+                "Send your custom thumbnail image link (<code>https://...</code>):",
             )
             input5 = await bot.listen(chat_id=chat_id, timeout=300)
             url_txt = input5.text.strip() if (input5 and input5.text) else ""
@@ -3224,9 +3265,11 @@ async def add_batch(bot, m, api, app_name):
             else:
                 thumb = None
         elif thumb_choice == "thumb_sel:photo":
-            await editable1.edit_text(
+            editable1 = await _edit_login_prompt(
+                bot,
+                editable1,
                 "<blockquote><b>🖼 SEND THUMBNAIL PHOTO</b></blockquote>\n\n"
-                "Send any photo (or image file) here in chat:"
+                "Send any photo (or image file) here in chat:",
             )
             input5 = await bot.listen(chat_id=chat_id, timeout=300)
             fid = None
@@ -3250,22 +3293,24 @@ async def add_batch(bot, m, api, app_name):
             # thumb_sel:app or timeout -> default to app video thumbnail
             thumb = None
 
-        await edit_ui_message(
+        editable1 = await _edit_login_prompt(
             bot,
             editable1,
             "<blockquote><b>🎞 SELECT VIDEO RESOLUTION</b></blockquote>\n\n"
             "<i>Choose preferred video quality for this batch:</i>",
-            reply_markup=get_resolution_selector_keyboard(bid, prefix="res_sel", include_back=False),
+            reply_markup=_with_cancel_row(get_resolution_selector_keyboard(bid, prefix="res_sel", include_back=False)),
         )
         res_choice = await _wait_for_button_click(
-            bot, chat_id, editable1.id, ("res_sel:",), timeout=180
+            bot, chat_id, editable1.id, ("res_sel:", "login_cancel"), timeout=180
         )
+        if res_choice == "login_cancel":
+            raise ListenerCancelled()
         if not res_choice:
             await editable1.edit_text("<blockquote><b>⏰ QUALITY SELECTION TIMED OUT</b>\n<i>Please try again.</i></blockquote>")
             return
         resolution = res_choice.split(":")[1] if ":" in res_choice else "best"
 
-        await editable1.edit_text(msg.GROUP_SETUP)
+        editable1 = await _edit_login_prompt(bot, editable1, msg.GROUP_SETUP)
         input6 = await bot.listen(chat_id=chat_id, timeout=300)
         group_id = input6.text.strip() if (input6 and input6.text) else ""
         await _safe_delete(input6)
