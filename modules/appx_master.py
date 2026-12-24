@@ -1019,13 +1019,16 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
 
     ordered = []
     seen = set()
-    prioritized_non_drm = sorted(matched_non_drm + active_non_drm, key=_cdn_host_rank)
+    all_non_drm = matched_non_drm + active_non_drm
+    prioritized_non_drm = sorted([u for u in all_non_drm if not _is_web_player_url(u)], key=_cdn_host_rank)
+    prioritized_web = [u for u in all_non_drm if _is_web_player_url(u)]
     prioritized_drm = sorted(matched_drm + active_drm, key=_cdn_host_rank)
     # Keep top candidates from EACH category so multiple qualities never push out file_link/legacy fallbacks
     candidate_pool = (
         prioritized_non_drm[:12]
         + prioritized_drm[:12]
         + legacy_links[:4]
+        + ([] if (prioritized_non_drm or prioritized_drm or legacy_links) else prioritized_web[:2])
     )
     for u in candidate_pool:
         if u not in seen:
@@ -1039,9 +1042,11 @@ def _is_web_player_url(u: str) -> bool:
     lu = str(u or "").lower()
     return (
         "player.appx.co.in/" in lu
+        or "player.classx.co.in/" in lu
         or "appx-play.classx.co.in/" in lu
         or "iframeplayer.classx.co.in/" in lu
         or "combined-img-player" in lu
+        or "/secure-player" in lu
         or "/app-player" in lu
     )
 
@@ -1055,6 +1060,9 @@ def _is_drm_stream_url(u: str) -> bool:
         or "drm-hls" in lu
         or "hls-drm" in lu
         or path_only.endswith(".mpd")
+        or "transcoded-videos-drm." in lu
+        or "live-serve-wm." in lu
+        or ("appx-play." in lu and "/s/" in lu)
     )
 
 

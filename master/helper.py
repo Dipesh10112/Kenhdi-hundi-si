@@ -138,6 +138,9 @@ def _build_classx_header_profiles(
         or "drm-hls" in stream_url.lower()
         or "hls-drm" in stream_url.lower()
         or stream_url.lower().split("?", 1)[0].endswith(".mpd")
+        or "transcoded-videos-drm." in stream_url.lower()
+        or "live-serve-wm." in stream_url.lower()
+        or ("appx-play." in stream_url.lower() and "/s/" in stream_url.lower())
     )
     is_appx_player_cdn = is_drm_stream or "static-mgv." in stream_url.lower()
     if is_appx_player_cdn:
@@ -603,15 +606,9 @@ async def _prepare_hls_manifest(
 
             key_match = re.search(r'#EXT-X-KEY:[^\n]*URI="([^"]+)"', manifest)
             if not key_match:
-                if "SAMPLE-AES" in manifest.upper():
-                    return None, [], "HLS DRM protected (SAMPLE-AES)"
                 return None, [], ""
 
             raw_key_uri = key_match.group(1).strip()
-            key_line_full = next((ln.strip() for ln in manifest.splitlines() if ln.strip().startswith("#EXT-X-KEY:")), "")
-            if "SAMPLE-AES" in key_line_full.upper() or raw_key_uri.lower().startswith("data:"):
-                LOGGER.warning(f"[HLS Key Tag] {key_line_full[:160]}")
-                return None, [], f"HLS DRM protected (SAMPLE-AES/PSSH) at {stream_url}"
             abs_key_url = urljoin(base_u, raw_key_uri)
             parsed_k = urlparse(abs_key_url)
             key_cands = []
@@ -773,8 +770,6 @@ async def _download_from_hits(
             return found, ""
         last_err = err
         LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[-220:]}")
-        if "drm protected" in err.lower():
-            return None, f"DRM protected (Widevine/CENC) on {cand[:120]}"
 
     if not is_yt:
         for cand, h_dict, h_str, ref in hls_checked[:4]:
@@ -806,6 +801,21 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
         attempted_fast_urls: set[str] = set()
         failed_key_dirs: set[str] = set()
 
+        def _is_web_player_wrapper(u: str) -> bool:
+            lu = str(u or "").lower()
+            return any(
+                h in lu
+                for h in (
+                    "player.appx.co.in/",
+                    "player.classx.co.in/",
+                    "appx-play.classx.co.in/",
+                    "iframeplayer.classx.co.in/",
+                    "combined-img-player",
+                    "/secure-player",
+                    "/app-player",
+                )
+            )
+
         def _hls_root_dir(u: str) -> str:
             d = urlparse(u).path.rsplit("/", 1)[0]
             return re.sub(r"/(?:1080p|720p|480p|360p|240p|144p)$", "", d, flags=re.I)
@@ -817,10 +827,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 if is_yt:
                     continue
                 c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
-                if any(h in c_url.lower() for h in ("player.appx.co.in/", "appx-play.classx.co.in/", "iframeplayer.classx.co.in/")):
-                    continue
-                c_dir = _hls_root_dir(c_url)
-                if c_dir and c_dir in failed_key_dirs:
+                if _is_web_player_wrapper(c_url):
+                    if not last_err:
+                        last_err = "Only web-player wrapper URL (no direct stream)"
                     continue
                 attempted_fast_urls.add(c_url)
                 h_profs = _build_classx_header_profiles(c_url, api_base=api_base, cookie=cookie)
@@ -833,8 +842,6 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     if downloaded:
                         return downloaded
                     last_err = err
-                    if any(tok in err for tok in ("HLS key missing", "DRM protected", "SAMPLE-AES")) and c_dir:
-                        failed_key_dirs.add(c_dir)
 
         probed_candidates: set[str] = set(attempted_fast_urls)
 
@@ -846,7 +853,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if "*" in raw_url and not is_yt:
                 clean_url, dec_key = raw_url.split("*", 1)
 
-            if any(h in clean_url.lower() for h in ("player.appx.co.in/", "appx-play.classx.co.in/", "iframeplayer.classx.co.in/")):
+            if _is_web_player_wrapper(clean_url):
+                if not last_err:
+                    last_err = "Only web-player wrapper URL (no direct stream)"
                 continue
 
             header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base, cookie=cookie)
@@ -857,7 +866,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             else:
                 raw_candidates = [
                     u for u in _generate_candidate_urls(clean_url, resolution=resolution)
-                    if u not in probed_candidates and _hls_root_dir(u) not in failed_key_dirs
+                    if u not in probed_candidates
                 ]
                 probed_candidates.update(raw_candidates)
                 if not raw_candidates:
@@ -880,11 +889,6 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if downloaded:
                 return downloaded
             last_err = err
-            if any(tok in err for tok in ("HLS key missing", "DRM protected", "SAMPLE-AES")):
-                for vh_u, _, _, _ in verified_hits:
-                    v_dir = _hls_root_dir(vh_u)
-                    if v_dir:
-                        failed_key_dirs.add(v_dir)
 
         LOGGER.error(f"All downloaders failed for {video_name} | Last Error: {last_err}")
         return None
