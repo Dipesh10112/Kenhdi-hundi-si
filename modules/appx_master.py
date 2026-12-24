@@ -319,11 +319,22 @@ async def _safe_delete(message_obj):
 
 
 def _normalize_api(api: str) -> str:
-    """Ensure API base URL has https:// and no trailing slash."""
-    api = api.strip().rstrip("/")
-    if not api.startswith("http"):
-        api = f"https://{api}"
-    return api
+    """Ensure API base URL has https:// for AppX domains, clean scheme casing, and no trailing slash."""
+    api = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff]", "", str(api or "")).strip().rstrip("/")
+    if not api:
+        return ""
+    low = api.lower()
+    if low.startswith("http://"):
+        rest = api[7:]
+        host_port = rest.split("/", 1)[0].split("?", 1)[0]
+        host = host_port.split(":", 1)[0].lower()
+        if any(host == d or host.endswith(f".{d}") for d in ("classx.co.in", "appx.co.in", "teachx.in", "akamai.net.in")):
+            rest = re.sub(r":80(?=/|\?|$)", "", rest, count=1)
+            return f"https://{rest}"
+        return f"http://{rest}"
+    if low.startswith("https://"):
+        return f"https://{api[8:]}"
+    return f"https://{api}"
 
 
 def _extract_batch_name(item: dict) -> str:

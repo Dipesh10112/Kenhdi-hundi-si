@@ -488,12 +488,13 @@ async def _run_ffmpeg_hls(
     stream_url: str, save_dir: str, video_name: str, output_path: str, headers_arg: str, progress_cb=None
 ) -> tuple[bool, str]:
     """Direct ffmpeg HLS / AES-128 fallback downloader."""
+    is_mpd = stream_url.split("?", 1)[0].lower().endswith(".mpd")
+    hls_opts = "" if is_mpd else "-allowed_extensions ALL -allowed_segment_extensions ALL "
     cmd = (
         f'ffmpeg -y -loglevel error '
         f'-rw_timeout 15000000 '
         f'-headers {shlex.quote(headers_arg)} '
-        f'-allowed_extensions ALL '
-        f'-allowed_segment_extensions ALL '
+        f'{hls_opts}'
         f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
         f'-i {shlex.quote(stream_url)} '
         f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
@@ -558,7 +559,7 @@ async def _prepare_hls_manifest(
     """
     low_u = stream_url.lower()
     if ".m3u8" not in low_u or not (
-        "edge-cache-token=" in low_u or "hls-drm" in low_u or "/drm/" in low_u or "drm-hls" in low_u
+        "edge-cache-token=" in low_u or "hls-drm" in low_u or "/drm/" in low_u or "/drm-" in low_u or "drm-hls" in low_u
     ):
         return None, [], ""
 
@@ -599,9 +600,15 @@ async def _prepare_hls_manifest(
 
             key_match = re.search(r'#EXT-X-KEY:[^\n]*URI="([^"]+)"', manifest)
             if not key_match:
+                if "SAMPLE-AES" in manifest.upper():
+                    return None, [], "HLS DRM protected (SAMPLE-AES)"
                 return None, [], ""
 
             raw_key_uri = key_match.group(1).strip()
+            key_line_full = next((ln.strip() for ln in manifest.splitlines() if ln.strip().startswith("#EXT-X-KEY:")), "")
+            if "SAMPLE-AES" in key_line_full.upper() or raw_key_uri.lower().startswith("data:"):
+                LOGGER.warning(f"[HLS Key Tag] {key_line_full[:160]}")
+                return None, [], f"HLS DRM protected (SAMPLE-AES/PSSH) at {stream_url}"
             abs_key_url = urljoin(base_u, raw_key_uri)
             parsed_k = urlparse(abs_key_url)
             key_cands = []
@@ -763,6 +770,8 @@ async def _download_from_hits(
             return found, ""
         last_err = err
         LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[-220:]}")
+        if "drm protected" in err.lower():
+            return None, f"DRM protected (Widevine/CENC) on {cand[:120]}"
 
     if not is_yt:
         for cand, h_dict, h_str, ref in hls_checked[:4]:
@@ -821,7 +830,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     if downloaded:
                         return downloaded
                     last_err = err
-                    if "HLS key missing" in err and c_dir:
+                    if any(tok in err for tok in ("HLS key missing", "DRM protected", "SAMPLE-AES")) and c_dir:
                         failed_key_dirs.add(c_dir)
 
         probed_candidates: set[str] = set(attempted_fast_urls)
@@ -855,7 +864,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     last_err = f"{probe_status} on {clean_url[:160]}"
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
                     # If blocked by non-404 (e.g. 403/timeout/TLS), still attempt mobile ffmpeg/yt-dlp on primary URL
-                    if "404" not in probe_status:
+                    if "404" not in probe_status and not clean_url.split("?", 1)[0].lower().endswith(".mpd"):
                         m_dict, m_str, m_ref = header_profiles[-1]
                         verified_hits = [(clean_url, m_dict, m_str, m_ref)]
                     else:
@@ -868,7 +877,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             if downloaded:
                 return downloaded
             last_err = err
-            if "HLS key missing" in err:
+            if any(tok in err for tok in ("HLS key missing", "DRM protected", "SAMPLE-AES")):
                 for vh_u, _, _, _ in verified_hits:
                     v_dir = _hls_root_dir(vh_u)
                     if v_dir:

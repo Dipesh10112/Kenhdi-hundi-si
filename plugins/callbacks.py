@@ -38,8 +38,22 @@ from modules.ui_editor import handle_ui_callback, send_start_screen
 _CACHED_APPS: list[dict] = []
 _CUSTOM_API_CHOICES: dict[int, list[dict]] = {}
 _HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
-_URL_SCAN_RE = re.compile(r"https?://[^\s<>\"]+", re.I)
+_URL_SCAN_RE = re.compile(r"https?://[^\s<>\"'`\]}]+", re.I)
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_APPX_BASE_DOMAINS = ("classx.co.in", "appx.co.in", "teachx.in", "akamai.net.in")
+_APPX_RESERVED_SUBDOMAINS = {"api", "player", "appx-play", "iframeplayer", "cdn", "static", "appx-content", "appx-static"}
 _MAX_API_FILE_BYTES = 512 * 1024
+
+
+def _appx_base_domain(host: str) -> str | None:
+    for base in _APPX_BASE_DOMAINS:
+        if host.endswith(f".{base}"):
+            return base
+    return None
+
+
+def _clean_raw_input(val: str) -> str:
+    return _INVISIBLE_CHARS_RE.sub("", str(val or "")).strip()
 
 
 def _derive_app_name(api_url: str) -> str:
@@ -55,7 +69,7 @@ def _derive_app_name(api_url: str) -> str:
 
 def _validate_custom_api_url(raw_url: str) -> str | None:
     """Validate and normalize a user-supplied AppX API URL while blocking local/internal SSRF targets."""
-    val = str(raw_url or "").strip().strip("<>\"'")
+    val = _clean_raw_input(raw_url).strip("<>\"'`()[]{}")
     if not val or any(ch.isspace() for ch in val):
         return None
     if val.lower().startswith(("javascript:", "data:", "file:", "ftp:", "vbscript:", "mailto:")):
@@ -94,14 +108,82 @@ def _validate_custom_api_url(raw_url: str) -> str | None:
         if not _HOST_RE.match(host):
             return None
 
-    port_part = f":{port}" if port in (80, 443) and ((scheme == "http" and port != 80) or (scheme == "https" and port != 443)) else ""
-    path_part = re.sub(r"/(?:get|post)/.*$", "", (parsed.path or "").rstrip("/"), flags=re.I)
+    if host.startswith("www.") and host.count(".") >= 2:
+        host = host[4:]
+
+    base_domain = _appx_base_domain(host)
+    if base_domain:
+        scheme = "https"
+        sub = host[: -(len(base_domain) + 1)]
+        if (
+            "." not in sub
+            and "api" not in sub
+            and sub not in _APPX_RESERVED_SUBDOMAINS
+            and not sub.startswith(("transcoded-", "appx-"))
+        ):
+            host = f"{sub}api.{base_domain}"
+        path_part = ""
+        port_part = ""
+    else:
+        port_part = f":{port}" if port in (80, 443) and ((scheme == "http" and port != 80) or (scheme == "https" and port != 443)) else ""
+        path_part = re.sub(
+            r"/(?:get|post|courses|new-courses|test-series|content|login|purchases|free-content)(?:/.*)?$",
+            "",
+            (parsed.path or "").rstrip("/"),
+            flags=re.I,
+        )
     return f"{scheme}://{host}{port_part}{path_part}"
+
+
+def _resolve_custom_api_with_apps(entry: dict, apps: list[dict]) -> dict:
+    """Resolve non-API website URLs (e.g. parmaracademy.in) to their exact AppX API from A-Z directory."""
+    api = str(entry.get("api") or "")
+    name = str(entry.get("name") or "")
+    parsed = urlparse(api)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    base_domain = _appx_base_domain(host)
+
+    # Keep explicit *api.<appx_domain> URLs untouched so we never override a user's chosen API domain.
+    if base_domain:
+        first = host.split(".", 1)[0]
+        if "api" in first:
+            for a in apps or []:
+                a_api = _validate_custom_api_url(str(a.get("api") or ""))
+                if a_api and a_api.lower() == api.lower():
+                    return {"name": name or a.get("name") or _derive_app_name(a_api), "api": a_api}
+            return entry
+
+    if not apps or not host:
+        return entry
+
+    stem = host[4:] if host.startswith("www.") else host
+    stem_label = re.sub(r"[^a-z0-9]", "", stem.split(".", 1)[0].lower())
+    if len(stem_label) < 4:
+        return entry
+
+    matches: dict[str, dict] = {}
+    for a in apps:
+        a_api = _validate_custom_api_url(str(a.get("api") or ""))
+        if not a_api:
+            continue
+        a_host = (urlparse(a_api).hostname or "").lower()
+        a_sub = a_host.split(".", 1)[0]
+        if a_sub.endswith("api") and len(a_sub) > 5:
+            a_sub = a_sub[:-3]
+        a_sub_clean = re.sub(r"[^a-z0-9]", "", a_sub)
+        a_name_clean = re.sub(r"[^a-z0-9]", "", str(a.get("name") or "").lower())
+        if stem_label in (a_sub_clean, a_name_clean):
+            matches[a_api.lower()] = {"name": str(a.get("name") or name or _derive_app_name(a_api)), "api": a_api}
+
+    if len(matches) == 1:
+        resolved = next(iter(matches.values()))
+        return {"name": resolved["name"], "api": resolved["api"]}
+    return entry
 
 
 def _parse_custom_appx_entries(raw_text: str) -> list[dict]:
     """Parse one or more {name, api} entries from raw text, URL, .txt lines, or .json payload."""
-    text = str(raw_text or "").strip()
+    text = _clean_raw_input(raw_text)
     if not text:
         return []
 
@@ -159,8 +241,8 @@ def _parse_custom_appx_entries(raw_text: str) -> list[dict]:
                     continue
             m = _URL_SCAN_RE.search(ln)
             if m:
-                url_part = m.group(0).rstrip("),.;")
-                rest_name = (ln[: m.start()] + " " + ln[m.end() :]).strip(" \t-|:,;")
+                url_part = m.group(0).rstrip("),.;`'\"]}")
+                rest_name = (ln[: m.start()] + " " + ln[m.end() :]).strip(" \t-|:,;`'\"()[]{}")
                 _add(rest_name or None, url_part)
                 continue
             _add(None, ln)
@@ -539,7 +621,7 @@ async def cb_custom_appx_api(client, query):
             f"🔗 <b>API:</b> <code>{html.escape(chosen['api'])}</code></blockquote>\n\n"
             f"⏳ <i>Checking saved session...</i>",
         )
-        asyncio.create_task(add_batch(client, status_msg, chosen["api"], chosen["name"]))
+        asyncio.create_task(add_batch(client, status_msg or query.message, chosen["api"], chosen["name"]))
         return
 
     # Entry point: appx_custom
@@ -651,6 +733,13 @@ async def cb_custom_appx_api(client, query):
         return
 
     entries = _parse_custom_appx_entries(raw_text)
+    if entries:
+        known_apps = await _load_apps()
+        dedup_resolved: dict[str, dict] = {}
+        for item in entries:
+            resolved = _resolve_custom_api_with_apps(item, known_apps)
+            dedup_resolved.setdefault(resolved["api"].lower(), resolved)
+        entries = list(dedup_resolved.values())[:12]
     if not entries:
         await edit_ui_message(
             client,
@@ -673,7 +762,7 @@ async def cb_custom_appx_api(client, query):
             f"🔗 <b>API:</b> <code>{html.escape(chosen['api'])}</code></blockquote>\n\n"
             f"⏳ <i>Checking saved session...</i>",
         )
-        asyncio.create_task(add_batch(client, status_msg, chosen["api"], chosen["name"]))
+        asyncio.create_task(add_batch(client, status_msg or prompt_msg, chosen["api"], chosen["name"]))
         return
 
     _CUSTOM_API_CHOICES[chat_id] = entries
