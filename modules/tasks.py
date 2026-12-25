@@ -1216,7 +1216,7 @@ async def start_live_stream_batch(
                 queue.task_done()
                 break
 
-            latest_doc = await db_instance.batches.find_one({"course_id": course_id}) or data
+            latest_doc = await db_instance.get_batch(course_id) or data
             item["caption_style"] = str(latest_doc.get("caption_style") or "1")
             item["resolution"] = str(latest_doc.get("resolution") or resolution or "best")
             item_credit = latest_doc.get("credit") if "credit" in latest_doc else credit
@@ -1225,7 +1225,10 @@ async def start_live_stream_batch(
             topc = item.get("topicName", "General")
             chap = item.get("chapterName", "")
             raw_item_chat = db_instance.resolve_subject_group(
-                latest_doc.get("subject_groups"), subj, chat_id
+                latest_doc.get("subject_groups"),
+                subj,
+                chat_id,
+                fallback_names=(chap, str(topc or "").split("▸")[0].strip()),
             )
             item_chat_id = (
                 int(str(raw_item_chat).strip())

@@ -494,13 +494,52 @@ class Database:
         return out
 
     @classmethod
-    def resolve_subject_group(cls, raw_groups, subject_name: str, default_group_id):
-        """Return custom target group_id mapped for subject_name, else default_group_id."""
-        clean_key = " ".join(str(subject_name or "").split()).strip().casefold()
-        if clean_key and raw_groups:
-            mapped = cls.normalize_subject_groups_map(raw_groups)
-            if clean_key in mapped:
-                return mapped[clean_key][1]
+    def resolve_subject_group(
+        cls,
+        raw_groups,
+        subject_name: str,
+        default_group_id,
+        fallback_names=(),
+    ):
+        """Return custom target group_id mapped for subject_name (or fallback chapter/series names), else default_group_id."""
+        if not raw_groups:
+            return default_group_id
+        mapped = cls.normalize_subject_groups_map(raw_groups)
+        if not mapped:
+            return default_group_id
+
+        candidates: list[str] = []
+        for raw_cand in (subject_name, *(fallback_names or ())):
+            ck = " ".join(str(raw_cand or "").split()).strip().casefold()
+            if ck and ck not in candidates:
+                candidates.append(ck)
+        if not candidates:
+            return default_group_id
+
+        # 1. Exact case-insensitive match across primary subjectName, then fallback names
+        for ck in candidates:
+            if ck in mapped:
+                return mapped[ck][1]
+
+        # 2. Tests & Quizzes alias match (handles "Tests & Quizzes" vs "Quizzes & Tests")
+        quiz_aliases = {"tests & quizzes", "quizzes & tests", "tests", "quizzes"}
+        if any(ck in quiz_aliases for ck in candidates):
+            for ak in quiz_aliases:
+                if ak in mapped:
+                    return mapped[ak][1]
+
+        # 3. Unambiguous word-boundary match on PRIMARY subject_name only (avoids misrouting e.g. Physics ch "Basic Maths")
+        primary_ck = " ".join(str(subject_name or "").split()).strip().casefold()
+        if primary_ck:
+            hits = {
+                gid
+                for mk, (_, gid) in mapped.items()
+                if len(mk) >= 4
+                and re.search(rf"(?<![a-z0-9]){re.escape(mk)}(?![a-z0-9])", primary_ck)
+            }
+            if len(hits) == 1:
+                return next(iter(hits))
+
         return default_group_id
 
     async def update_batch_subject_group(
@@ -513,7 +552,8 @@ class Database:
         key = clean_name.casefold()
         batch_doc = await self.get_batch(course_id)
         cur_map = self.normalize_subject_groups_map((batch_doc or {}).get("subject_groups"))
-        if group_id is None or str(group_id).strip().lower() in ("", "off", "none", "null", "default", "reset"):
+        is_reset = group_id is None or str(group_id).strip().lower() in ("", "off", "none", "null", "default", "reset")
+        if is_reset:
             cur_map.pop(key, None)
         else:
             cur_map[key] = (clean_name, str(group_id).strip())
@@ -521,17 +561,22 @@ class Database:
             {"subject": disp, "group_id": gid}
             for disp, gid in cur_map.values()
         ]
+        set_fields: dict = {
+            "subject_groups": entries,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        # If the batch uses a filtered selected_subjects list, auto-include the routed subject so it isn't skipped.
+        cur_sel = [" ".join(str(s).split()).strip() for s in ((batch_doc or {}).get("selected_subjects") or []) if str(s).strip()]
+        if not is_reset and cur_sel and key not in {s.casefold() for s in cur_sel}:
+            cur_sel.append(clean_name)
+            set_fields["selected_subjects"] = cur_sel
+
         query_ids = (
             [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
         )
         await self.batches.update_many(
             {"course_id": {"$in": query_ids}},
-            {
-                "$set": {
-                    "subject_groups": entries,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-            },
+            {"$set": set_fields},
         )
         return entries
 

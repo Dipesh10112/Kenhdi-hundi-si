@@ -760,7 +760,7 @@ async def _emit_course_test_entry(
 
     clean_series_title = " ".join(str(series_title or "").split())
     chap_label = clean_series_title or t_topic or t_subj or "Tests & Quizzes"
-    subj_label = t_subj or clean_series_title or "Quizzes & Tests"
+    subj_label = t_subj or clean_series_title or "Tests & Quizzes"
     display_topic = (
         f"{clean_series_title} ▸ {t_topic}"
         if (clean_series_title and t_topic and t_topic.lower() != clean_series_title.lower())

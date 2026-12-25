@@ -2563,6 +2563,11 @@ async def stream_batch_apnaex_logic(
                 )
                 return
 
+            selected_norm = {
+                " ".join(str(x).split()).casefold()
+                for x in (selected_subjects or [])
+                if str(x).strip()
+            }
             for subject in subjects:
                 if stop_check and stop_check():
                     stats["stopped"] = True
@@ -2571,7 +2576,7 @@ async def stream_batch_apnaex_logic(
                 si = subject.get("subjectid")
                 sn = " ".join(str(subject.get("subject_name") or "General").split())
                 subj_thumb = extract_topic_thumbnail(subject)
-                if selected_subjects and sn.casefold() not in {str(x).casefold() for x in selected_subjects}:
+                if selected_norm and sn.casefold() not in selected_norm:
                     continue
 
                 topics_url = f"{api_base}/get/alltopicfrmlivecourseclass?courseid={batch_id}&subjectid={si}&start=-1"

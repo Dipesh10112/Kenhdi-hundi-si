@@ -37,17 +37,30 @@ async def set_chat(bot, GROUP_ID, editable1):
         bot_member = await bot.get_chat_member(int(GROUP_ID), (await bot.get_me()).id)
 
         if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
-            is_admin = bool(getattr(bot_member, "privileges", None)) or (
-                getattr(bot_member, "status", None) in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
-            )
-            if is_admin:
-                return True
-            else:
+            member_status = getattr(bot_member, "status", None)
+            privs = getattr(bot_member, "privileges", None)
+            is_owner = member_status == ChatMemberStatus.OWNER
+            is_admin = bool(privs) or (member_status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER))
+            if not is_admin:
                 await editable1.edit_text(
                     "<blockquote><b>❌ ADMIN PERMISSION REQUIRED</b></blockquote>\n\n"
                     "Make sure this bot is an <b>Admin</b> in the target Group or Channel."
                 )
                 return False
+            if not is_owner and privs is not None:
+                if chat.type == ChatType.CHANNEL and getattr(privs, "can_post_messages", None) is False:
+                    await editable1.edit_text(
+                        "<blockquote><b>❌ POST PERMISSION REQUIRED</b></blockquote>\n\n"
+                        "Target Channel me bot ko <b>Post Messages</b> admin permission dein."
+                    )
+                    return False
+                if getattr(chat, "is_forum", False) and getattr(privs, "can_manage_topics", None) is False:
+                    await editable1.edit_text(
+                        "<blockquote><b>❌ MANAGE TOPICS PERMISSION REQUIRED</b></blockquote>\n\n"
+                        "Target Forum Group me bot ko <b>Manage Topics</b> admin permission dein, warna topics create nahi honge."
+                    )
+                    return False
+            return True
         else:
             await editable1.edit_text(
                 "<blockquote><b>❌ INVALID CHAT ID</b></blockquote>\n\n"

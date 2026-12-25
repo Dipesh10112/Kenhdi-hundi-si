@@ -23,8 +23,10 @@ async def check_and_send_from_db(
 ):
     """Check if a file is already uploaded in LOG_CHANNEL DB and forward it into the target Forum Topic or Channel."""
     try:
-        if not Config.LOG_GROUP_ID:
+        raw_log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+        if not raw_log_chat:
             return False
+        log_chat_id = int(str(raw_log_chat).strip())
 
         file_data = await db_instance.get_msg_id(url)
         if file_data:
@@ -33,7 +35,7 @@ async def check_and_send_from_db(
             try:
                 copy_kwargs = {
                     "chat_id": int(group_id),
-                    "from_chat_id": int(Config.LOG_GROUP_ID),
+                    "from_chat_id": log_chat_id,
                     "message_id": msg_id,
                     "caption": target_caption,
                 }
