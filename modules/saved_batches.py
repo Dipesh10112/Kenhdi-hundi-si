@@ -24,6 +24,7 @@ from modules.captions import (
     format_credit_display,
     get_caption_style_selector_keyboard,
 )
+from modules.manager import set_chat
 from modules.scheduler import (
     cancel_batch_scheduler,
     get_next_run_time,
@@ -335,6 +336,347 @@ def build_topics_selector_keyboard(
     return KM(rows)
 
 
+# ==========================================
+# 2B. PER-SUBJECT TARGET GROUP ROUTING
+# ==========================================
+def format_subject_groups_label(raw_groups) -> str:
+    mapped = db_instance.normalize_subject_groups_map(raw_groups)
+    if not mapped:
+        return "Default Group"
+    if len(mapped) == 1:
+        disp, gid = next(iter(mapped.values()))
+        return f"{disp[:18]} -> {gid}"
+    return f"{len(mapped)} Custom"
+
+
+def build_subject_groups_keyboard(
+    cid, subject_names: list[str], raw_groups, page: int = 0
+) -> KM:
+    """Build inline selector to map individual subjects to custom Telegram groups/channels."""
+    mapped = db_instance.normalize_subject_groups_map(raw_groups)
+    rows = []
+    page_size = 8
+    total = len(subject_names)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * page_size
+    end = min(start + page_size, total)
+
+    for idx in range(start, end):
+        sname = subject_names[idx]
+        custom_entry = mapped.get(" ".join(sname.split()).casefold())
+        icon = "📍" if custom_entry else "📂"
+        suffix = f" ({custom_entry[1][-6:]})" if custom_entry else ""
+        max_name = max(12, 42 - len(suffix))
+        rows.append(
+            [
+                KB(
+                    f"{icon} {sname[:max_name]}{suffix}",
+                    callback_data=f"subj_grp:s:{idx}:{safe_page}:{cid}",
+                    style="success" if custom_entry else None,
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav_row = []
+        if safe_page > 0:
+            nav_row.append(KB("⬅️ Prev", callback_data=f"subj_grp:p:{safe_page - 1}:{cid}", style="primary"))
+        nav_row.append(KB(f"📄 {safe_page + 1}/{total_pages}", callback_data="noop_subj"))
+        if safe_page < total_pages - 1:
+            nav_row.append(KB("Next ➡️", callback_data=f"subj_grp:p:{safe_page + 1}:{cid}", style="primary"))
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            KB("🔄 Refresh List", callback_data=f"subj_grp:r:{cid}", style="primary"),
+            KB("⌨️ Manual Map", callback_data=f"batch_action:subj_grp_manual:{cid}"),
+        ]
+    )
+    rows.append([KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}", style="primary")])
+    return KM(rows)
+
+
+def format_subject_groups_text(
+    cid, batch_name: str, default_gid, subject_names: list[str], raw_groups
+) -> str:
+    """Format header & active mapping overview for per-subject group routing."""
+    mapped = db_instance.normalize_subject_groups_map(raw_groups)
+    cname = html.escape(str(batch_name or "Unknown"))
+    if mapped:
+        lines = "\n".join(
+            f"• <b>{html.escape(disp[:28])}</b> → <code>{html.escape(gid)}</code>"
+            for disp, gid in list(mapped.values())[:10]
+        )
+        more = f"\n<i>+{len(mapped) - 10} more...</i>" if len(mapped) > 10 else ""
+        map_block = f"{lines}{more}"
+    else:
+        map_block = "<i>Abhi koi custom subject group set nahi hai (sab default group me jayenge).</i>"
+
+    hint = (
+        "<i>Neeche kisi subject par tap karke uske liye alag Group/Channel ID set karein:</i>"
+        if subject_names
+        else "⚠️ <i>Live subjects load nahi hue — <b>Manual Map</b> use karein ya <b>Refresh List</b> dabayein.</i>"
+    )
+    return (
+        f"<blockquote><b>📍 SUBJECT-WISE GROUP ROUTING</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📚 <b>Batch:</b> {cname}\n"
+        f"🏠 <b>Default Group:</b> <code>{html.escape(str(default_gid or 'N/A'))}</code></blockquote>\n\n"
+        f"<blockquote>{map_block}</blockquote>\n\n"
+        f"{hint}"
+    )
+
+
+async def prompt_subject_group_id(
+    client, message, uid: int, cid: str, subject_name: str, default_gid
+):
+    """Listen for a custom target group_id (or 'default'/'off') for one subject."""
+    back_markup = KM([[KB("🔙 Back to Subject Groups", callback_data=f"batch_action:subj_groups:{cid}", style="primary")]])
+    try:
+        user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
+    except ListenerCancelled:
+        try:
+            await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
+    except asyncio.TimeoutError:
+        try:
+            await edit_ui_message(client, message, "⏰ <b>Timed out!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
+
+    raw_val = (user_msg.text or "").strip() if user_msg else ""
+    try:
+        await user_msg.delete()
+    except Exception:
+        pass
+
+    if raw_val.lower() in {"/cancel", "cancel"}:
+        b = await find_batch_by_cid(cid)
+        if b:
+            snames = await get_or_fetch_batch_subjects(uid, cid, b)
+            await edit_ui_message(
+                client,
+                message,
+                format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), snames, b.get("subject_groups")),
+                reply_markup=build_subject_groups_keyboard(cid, snames, b.get("subject_groups"), page=0),
+            )
+        return
+
+    if raw_val.lower() in {"off", "none", "null", "default", "reset", "remove", "clear"}:
+        updated = await db_instance.update_batch_subject_group(cid, subject_name, None)
+        b = await find_batch_by_cid(cid)
+        snames = await get_or_fetch_batch_subjects(uid, cid, b) if b else []
+        await edit_ui_message(
+            client,
+            message,
+            f"<blockquote><b>🏠 SUBJECT RESET TO DEFAULT GROUP</b>\n"
+            f"📖 <b>Subject:</b> {html.escape(subject_name)}\n"
+            f"👥 <b>Target:</b> <code>{html.escape(str(default_gid or 'N/A'))}</code></blockquote>",
+            reply_markup=build_subject_groups_keyboard(cid, snames, updated, page=0),
+        )
+        return
+
+    if not raw_val.lstrip("-").isdigit():
+        await edit_ui_message(
+            client,
+            message,
+            "<blockquote><b>❌ INVALID GROUP ID</b></blockquote>\n\n"
+            "Valid numeric Group/Channel ID bhejein (jaise <code>-1001234567890</code>) ya <code>default</code> bhejein.",
+            reply_markup=back_markup,
+        )
+        return
+
+    ok = await set_chat(client, raw_val, message)
+    if not ok:
+        return
+
+    updated = await db_instance.update_batch_subject_group(cid, subject_name, raw_val)
+    b = await find_batch_by_cid(cid)
+    snames = await get_or_fetch_batch_subjects(uid, cid, b) if b else []
+    await edit_ui_message(
+        client,
+        message,
+        f"<blockquote><b>✅ SUBJECT GROUP UPDATED</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📖 <b>Subject:</b> {html.escape(subject_name)}\n"
+        f"📍 <b>Target Group:</b> <code>{html.escape(raw_val)}</code></blockquote>\n\n"
+        f"<i>Ab is subject ke saare naye uploads, Resume, Auto-Upload &amp; Re-Upload isi group me jayenge.</i>",
+        reply_markup=build_subject_groups_keyboard(cid, snames, updated, page=0),
+    )
+
+
+async def prompt_manual_subject_group(client, message, uid: int, cid: str, default_gid):
+    """Listen for 'Subject Name | -1001234567890' or 'Subject Name | default'."""
+    back_markup = KM([[KB("🔙 Back to Subject Groups", callback_data=f"batch_action:subj_groups:{cid}", style="primary")]])
+    try:
+        user_msg = await client.listen(chat_id=message.chat.id, timeout=120)
+    except ListenerCancelled:
+        try:
+            await edit_ui_message(client, message, "❌ <b>Cancelled!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
+    except asyncio.TimeoutError:
+        try:
+            await edit_ui_message(client, message, "⏰ <b>Timed out!</b>", reply_markup=back_markup)
+        except Exception:
+            pass
+        return
+
+    raw_val = (user_msg.text or "").strip() if user_msg else ""
+    try:
+        await user_msg.delete()
+    except Exception:
+        pass
+
+    if raw_val.lower() in {"/cancel", "cancel"}:
+        b = await find_batch_by_cid(cid)
+        if b:
+            snames = await get_or_fetch_batch_subjects(uid, cid, b)
+            await edit_ui_message(
+                client,
+                message,
+                format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), snames, b.get("subject_groups")),
+                reply_markup=build_subject_groups_keyboard(cid, snames, b.get("subject_groups"), page=0),
+            )
+        return
+
+    if "|" not in raw_val:
+        await edit_ui_message(
+            client,
+            message,
+            "<blockquote><b>❌ INVALID FORMAT</b></blockquote>\n\n"
+            "Format: <code>Subject Name | -1001234567890</code>\n"
+            "Reset karne ke liye: <code>Subject Name | default</code>",
+            reply_markup=back_markup,
+        )
+        return
+
+    subj_part, gid_part = (x.strip() for x in raw_val.split("|", 1))
+    if not subj_part:
+        await edit_ui_message(
+            client,
+            message,
+            "<blockquote><b>❌ SUBJECT NAME EMPTY</b></blockquote>",
+            reply_markup=back_markup,
+        )
+        return
+
+    if gid_part.lower() in {"off", "none", "null", "default", "reset", "remove", "clear"}:
+        updated = await db_instance.update_batch_subject_group(cid, subj_part, None)
+        b = await find_batch_by_cid(cid)
+        snames = await get_or_fetch_batch_subjects(uid, cid, b) if b else []
+        await edit_ui_message(
+            client,
+            message,
+            f"<blockquote><b>🏠 SUBJECT RESET TO DEFAULT</b>\n"
+            f"📖 <b>Subject:</b> {html.escape(subj_part)}\n"
+            f"👥 <b>Target:</b> <code>{html.escape(str(default_gid or 'N/A'))}</code></blockquote>",
+            reply_markup=build_subject_groups_keyboard(cid, snames, updated, page=0),
+        )
+        return
+
+    if not gid_part.lstrip("-").isdigit():
+        await edit_ui_message(
+            client,
+            message,
+            "<blockquote><b>❌ INVALID GROUP ID</b></blockquote>\n\n"
+            "Valid numeric Group/Channel ID bhejein (jaise <code>-1001234567890</code>).",
+            reply_markup=back_markup,
+        )
+        return
+
+    ok = await set_chat(client, gid_part, message)
+    if not ok:
+        return
+
+    updated = await db_instance.update_batch_subject_group(cid, subj_part, gid_part)
+    b = await find_batch_by_cid(cid)
+    snames = await get_or_fetch_batch_subjects(uid, cid, b) if b else []
+    await edit_ui_message(
+        client,
+        message,
+        f"<blockquote><b>✅ SUBJECT GROUP SAVED</b></blockquote>\n\n"
+        f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+        f"📖 <b>Subject:</b> {html.escape(subj_part)}\n"
+        f"📍 <b>Target Group:</b> <code>{html.escape(gid_part)}</code></blockquote>",
+        reply_markup=build_subject_groups_keyboard(cid, snames, updated, page=0),
+    )
+
+
+async def handle_subject_groups_callback(client, query):
+    """Handle subj_grp:* inline callbacks (select, paginate, refresh)."""
+    parts = str(query.data or "").split(":")
+    sub_action = parts[1] if len(parts) > 1 else ""
+    cid = parts[-1]
+    uid = query.from_user.id
+
+    b = await find_batch_by_cid(cid)
+    if not can_view_batch(uid, b):
+        await query.answer("❌ Batch not found.", show_alert=True)
+        return
+
+    if sub_action == "r":
+        await query.answer("🔄 Refreshing subjects...", show_alert=False)
+        subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        await edit_ui_message(
+            client,
+            query.message,
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0),
+        )
+        return
+
+    subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+    if sub_action == "p" and len(parts) >= 4 and parts[2].isdigit():
+        safe_page = int(parts[2])
+        await query.answer()
+        await edit_ui_message(
+            client,
+            query.message,
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=safe_page),
+        )
+        return
+
+    if sub_action == "s" and len(parts) >= 5 and parts[2].isdigit():
+        idx = int(parts[2])
+        if 0 <= idx < len(subject_names):
+            target_subject = subject_names[idx]
+            mapped = db_instance.normalize_subject_groups_map(b.get("subject_groups"))
+            cur_entry = mapped.get(" ".join(target_subject.split()).casefold())
+            cur_gid_label = cur_entry[1] if cur_entry else f"Default ({b.get('group_id', 'N/A')})"
+            await query.answer()
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>📍 SET GROUP FOR SUBJECT</b></blockquote>\n\n"
+                f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"📖 <b>Subject:</b> {html.escape(target_subject)}\n"
+                f"📌 <b>Current:</b> <code>{html.escape(str(cur_gid_label))}</code></blockquote>\n\n"
+                f"Naya Group/Channel ID bhejein (e.g. <code>-1001234567890</code> — bot ko admin banayein pehle).\n"
+                f"Default batch group par wapas karne ke liye <code>default</code> bhejein <i>(120s timeout, <code>/cancel</code> to abort)</i>:",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subj_groups:{cid}", style="danger")]]),
+            )
+            asyncio.create_task(prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")))
+            return
+        await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
+        subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        await edit_ui_message(
+            client,
+            query.message,
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0),
+        )
+        return
+
+    await query.answer()
+
+
 def format_topics_selector_text(
     cid, batch_name: str, subject_names: list[str], selected_subjects: list[str] | None
 ) -> str:
@@ -490,6 +832,7 @@ async def handle_batch_manager(client, query):
         sched_val = str(b.get("time") or "").strip()
         sched_label = f"{sched_val} IST" if sched_val else "Not Set"
         topics_label = html.escape(format_topics_label(b.get("selected_subjects")))
+        subj_groups_label = html.escape(format_subject_groups_label(b.get("subject_groups")))
         credit_disp = format_credit_display(b.get("credit") or "", fallback_label="Telegram Name")
         cap_key = str(b.get("caption_style") or "1").strip()
         cap_styles = getattr(msg, "CAPTION_STYLES", {}) or {}
@@ -508,6 +851,7 @@ async def handle_batch_manager(client, query):
             f"🎨 <b>Caption:</b> <code>{cap_name}</code>\n"
             f"⏰ <b>Auto-Upload:</b> <code>{sched_label}</code>\n"
             f"🗂 <b>Topics:</b> <code>{topics_label}</code>\n"
+            f"📍 <b>Subj Groups:</b> <code>{subj_groups_label}</code>\n"
             f"🏷 <b>Credit:</b> {credit_disp}\n"
             f"📡 <b>Status:</b> <code>{status}</code>"
             f"{extra_note}</blockquote>"
@@ -532,6 +876,7 @@ async def handle_batch_manager(client, query):
                 ],
                 [
                     KB("🏷 Credit / Link", callback_data=f"batch_action:credit:{cid}"),
+                    KB("📍 Subject Groups", callback_data=f"batch_action:subj_groups:{cid}"),
                 ],
                 [
                     KB(stp_txt, callback_data=f"batch_action:stop:{cid}", style=stp_st),
@@ -690,6 +1035,37 @@ async def handle_batch_manager(client, query):
                 reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}", style="danger")]]),
             )
             asyncio.create_task(prompt_custom_subjects(client, query.message, uid, cid, subject_names))
+            return
+
+        if action == "subj_groups":
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>⏳ LOADING SUBJECTS...</b></blockquote>\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
+            )
+            subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+            await edit_ui_message(
+                client,
+                query.message,
+                format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
+                reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0),
+            )
+            return
+
+        if action == "subj_grp_manual":
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>⌨️ MANUAL SUBJECT GROUP MAP</b></blockquote>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"🏠 <b>Default Group:</b> <code>{html.escape(str(b.get('group_id', 'N/A')))}</code>\n\n"
+                f"<blockquote>• <code>Maths | -1001234567890</code> — Set custom group\n"
+                f"• <code>Maths | default</code> — Reset to default group</blockquote>\n\n"
+                f"<i>Bot ko target group me pehle Admin banayein (120s timeout, <code>/cancel</code> to abort).</i>",
+                reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subj_groups:{cid}", style="danger")]]),
+            )
+            asyncio.create_task(prompt_manual_subject_group(client, query.message, uid, cid, b.get("group_id")))
             return
 
         if action == "credit":

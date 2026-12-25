@@ -30,6 +30,7 @@ from modules.saved_batches import (
     handle_set_resolution,
     handle_set_schedule,
     handle_set_subjects,
+    handle_subject_groups_callback,
 )
 from modules.shortener import build_verification_prompt, handle_shortener_callback
 from modules.tasks import ACTIVE_BATCHES
@@ -818,6 +819,13 @@ async def cb_set_subjects(client, query):
     if not await _check_cb_auth(query, client):
         return
     await handle_set_subjects(query, client=client)
+
+
+@Client.on_callback_query(filters.regex(r"^subj_grp:"), group=-1)
+async def cb_subject_groups(client, query):
+    if not await _check_cb_auth(query, client):
+        return
+    await handle_subject_groups_callback(client, query)
 
 
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)

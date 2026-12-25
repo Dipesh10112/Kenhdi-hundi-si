@@ -901,6 +901,7 @@ async def start_live_stream_batch(
         "title": "⏳ Initializing...",
         "action": "⏳ Waiting for queue...",
         "active_topic_id": None,
+        "active_topic_key": None,
         "topic_status_msg": None,
     }
     last_render_ts = [0.0]
@@ -909,8 +910,13 @@ async def start_live_stream_batch(
     STOP_FLAGS[batch_key] = False
     scheduled_posted_keys: set[str] = set()
     scheduled_added_items: list[dict] = []
+    scheduled_added_by_chat: dict[str, list[dict]] = {}
+    touched_chat_ids: list[str] = [str(chat_id)] if chat_id else []
     if chat_id and str(chat_id).lstrip("-").isdigit():
         CHANNEL_LAST_TOPIC.pop(f"{int(chat_id)}:{course_id}", None)
+    for _, sg_gid in db_instance.normalize_subject_groups_map(data.get("subject_groups")).values():
+        if str(sg_gid).lstrip("-").isdigit():
+            CHANNEL_LAST_TOPIC.pop(f"{int(sg_gid)}:{course_id}", None)
     ACTIVE_BATCHES[batch_key] = {
         "name": course_name,
         "chat_id": chat_id,
@@ -1001,14 +1007,14 @@ async def start_live_stream_batch(
         except Exception as e:
             LOGGER.error(f"Producer stream error: {e}")
 
-    async def _repost_bottom_card(old_msg, text: str, thread_id: int | None = None):
+    async def _repost_bottom_card(old_msg, text: str, thread_id: int | None = None, target_chat_id=None):
         if old_msg:
             await _safe_delete_message(old_msg)
             if old_msg in ephemeral_msgs:
                 ephemeral_msgs.remove(old_msg)
         new_msg = await send_progress_card(
             bot,
-            int(chat_id),
+            int(target_chat_id or chat_id),
             text,
             photo=report_thumb,
             thread_id=thread_id,
@@ -1019,28 +1025,31 @@ async def start_live_stream_batch(
         last_render_ts[0] = time.time()
         return new_msg
 
-    async def _delete_stale_topic_docs(docs: list[dict]) -> str:
+    async def _delete_stale_topic_docs(docs: list[dict], target_chat_id=None) -> str:
         """Delete stale/duplicate Telegram topic messages and remove their DB upload records."""
         if not docs:
             return ""
-        del_mids = []
-        seen_mids = set()
+        mids_by_chat: dict[str, list[int]] = {}
+        seen_mids: set[tuple[str, int]] = set()
         first_url_key = ""
+        fallback_cid = str(target_chat_id or chat_id)
         for d in docs:
             if not first_url_key and d.get("url_key"):
                 first_url_key = str(d["url_key"])
             gmid_raw = d.get("group_msg_id")
             if gmid_raw and str(gmid_raw).isdigit() and int(gmid_raw) > 0:
                 gmid = int(gmid_raw)
-                if gmid not in seen_mids:
-                    seen_mids.add(gmid)
-                    del_mids.append(gmid)
-        for idx in range(0, len(del_mids), 100):
-            chunk = del_mids[idx : idx + 100]
-            try:
-                await bot.delete_messages(int(chat_id), chunk)
-            except Exception as de:
-                LOGGER.warning(f"Could not delete duplicate/stale messages {chunk}: {de}")
+                d_cid = str(d.get("chat_id") or fallback_cid)
+                if (d_cid, gmid) not in seen_mids:
+                    seen_mids.add((d_cid, gmid))
+                    mids_by_chat.setdefault(d_cid, []).append(gmid)
+        for d_cid, del_mids in mids_by_chat.items():
+            for idx in range(0, len(del_mids), 100):
+                chunk = del_mids[idx : idx + 100]
+                try:
+                    await bot.delete_messages(int(d_cid), chunk)
+                except Exception as de:
+                    LOGGER.warning(f"Could not delete duplicate/stale messages {chunk} in {d_cid}: {de}")
         doc_ids = [d["_id"] for d in docs if "_id" in d]
         if doc_ids:
             await db_instance.unmark_uploaded_files_by_ids(doc_ids)
@@ -1053,6 +1062,7 @@ async def start_live_stream_batch(
         title_key: str,
         forum_title: str,
         item_credit: str | None = None,
+        target_chat_id=None,
     ) -> bool:
         """Edit an existing message's ID caption in-place when its sequence ID shifted (no delete/copy)."""
         ex_gmid = int(existing_doc.get("group_msg_id") or 0)
@@ -1094,7 +1104,7 @@ async def start_live_stream_batch(
         ftype = str(item_doc.get("type") or "video").lower()
         new_cap = q_cap if ftype == "quiz_html" else (p_cap if ftype == "pdf" else v_cap)
         try:
-            await bot.edit_message_caption(chat_id=int(chat_id), message_id=ex_gmid, caption=new_cap)
+            await bot.edit_message_caption(chat_id=int(target_chat_id or chat_id), message_id=ex_gmid, caption=new_cap)
         except Exception as ee:
             err_up = str(ee).upper()
             if "MESSAGE_NOT_MODIFIED" not in err_up:
@@ -1109,10 +1119,10 @@ async def start_live_stream_batch(
 
     async def consumer():
         nonlocal status_msg
-        topic_last_kept_msg_id: dict[int, int] = {}
+        topic_last_kept_msg_id: dict[tuple[str, int], int] = {}
         reordered_url_keys: set[str] = set()
-        reordered_title_map: dict[tuple[int, str], str] = {}
-        seen_topic_title_keys: set[tuple[int, str]] = set()
+        reordered_title_map: dict[tuple[str, int, str], str] = {}
+        seen_topic_title_keys: set[tuple[str, int, str]] = set()
         while True:
             item = await queue.get()
             if item is None or is_batch_stopped(batch_key):
@@ -1129,20 +1139,34 @@ async def start_live_stream_batch(
             subj = item.get("subjectName", "General")
             topc = item.get("topicName", "General")
             chap = item.get("chapterName", "")
+            raw_item_chat = db_instance.resolve_subject_group(
+                latest_doc.get("subject_groups"), subj, chat_id
+            )
+            item_chat_id = (
+                int(str(raw_item_chat).strip())
+                if str(raw_item_chat or "").strip().lstrip("-").isdigit()
+                else chat_id
+            )
+            item_chat_str = str(item_chat_id)
+            if item_chat_str not in touched_chat_ids:
+                touched_chat_ids.append(item_chat_str)
+
             forum_title = _resolve_forum_topic_title(subj, topc, chap)
-            is_forum_chat = await _chat_supports_topics(bot, chat_id)
-            forum_id = await _get_or_create_forum_topic(bot, chat_id, forum_title) if is_forum_chat else None
+            is_forum_chat = await _chat_supports_topics(bot, item_chat_id)
+            forum_id = await _get_or_create_forum_topic(bot, item_chat_id, forum_title) if is_forum_chat else None
 
             topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+            topic_scope_key = (item_chat_str, topic_scope_id)
             clean_url_key = str(item.get("url", "")).split("||")[0].split("?")[0].strip()
             item_title_key = _build_item_title_key(item.get("name", ""), item.get("type", "video"))
             next_seq_num = counters["processed"] + 1
-            title_pair = (topic_scope_id, item_title_key)
+            title_pair = (item_chat_str, topic_scope_id, item_title_key)
             first_seen_title = bool(item_title_key and title_pair not in seen_topic_title_keys)
             if item_title_key:
                 seen_topic_title_keys.add(title_pair)
 
             existing_up = None
+            item_force_reupload = force_reupload
             is_reordered_item = bool(
                 (clean_url_key and clean_url_key in reordered_url_keys)
                 or (item_title_key and title_pair in reordered_title_map)
@@ -1160,11 +1184,21 @@ async def start_live_stream_batch(
                 if clean_url_key:
                     existing_up = await db_instance.get_uploaded_file(course_id, clean_url_key)
 
+                # If item was previously uploaded to a DIFFERENT group (subject routed elsewhere), forward it into new target without deleting old copy
+                if (
+                    existing_up is not None
+                    and str(existing_up.get("chat_id") or "")
+                    and str(existing_up.get("chat_id")) != item_chat_str
+                ):
+                    item["_force_log_forward"] = True
+                    item_force_reupload = True
+                    existing_up = None
+
                 # Look for duplicates / same file in the same topic (by title_key or URL)
                 title_matches = []
                 if first_seen_title:
                     title_matches = await db_instance.find_uploaded_files_by_title(
-                        course_id, chat_id, topic_scope_id, item_title_key
+                        course_id, item_chat_id, topic_scope_id, item_title_key
                     )
 
                 same_topic_docs = []
@@ -1172,9 +1206,9 @@ async def start_live_stream_batch(
                 for cand_doc in list(title_matches) + ([existing_up] if existing_up else []):
                     if not isinstance(cand_doc, dict):
                         continue
-                    c_chat = str(cand_doc.get("chat_id") or chat_id)
+                    c_chat = str(cand_doc.get("chat_id") or item_chat_str)
                     c_fid = int(cand_doc.get("forum_id") or 0)
-                    if c_chat != str(chat_id) or c_fid != topic_scope_id:
+                    if c_chat != item_chat_str or c_fid != topic_scope_id:
                         continue
                     dk = cand_doc.get("_id") or (cand_doc.get("url_key"), cand_doc.get("group_msg_id"))
                     if dk not in seen_doc_keys:
@@ -1184,29 +1218,29 @@ async def start_live_stream_batch(
 
                 if force_reupload:
                     if same_topic_docs:
-                        await _delete_stale_topic_docs(same_topic_docs)
+                        await _delete_stale_topic_docs(same_topic_docs, target_chat_id=item_chat_id)
                         LOGGER.info(
-                            f"[Reupload Dedup] Batch={course_id} | Topic={topic_scope_id} | Removed {len(same_topic_docs)} old msg(s) for '{item.get('name', '')[:40]}'"
+                            f"[Reupload Dedup] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Removed {len(same_topic_docs)} old msg(s) for '{item.get('name', '')[:40]}'"
                         )
                     existing_up = None
                 elif existing_up is None and same_topic_docs:
                     # Same file found in topic under a different URL -> delete old & re-upload ID-wise (no duplicate!)
-                    await _delete_stale_topic_docs(same_topic_docs)
+                    await _delete_stale_topic_docs(same_topic_docs, target_chat_id=item_chat_id)
                     LOGGER.info(
-                        f"[Topic Duplicate Replace] Batch={course_id} | Topic={topic_scope_id} | Replaced {len(same_topic_docs)} stale copy(s) for '{item.get('name', '')[:40]}'"
+                        f"[Topic Duplicate Replace] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Replaced {len(same_topic_docs)} stale copy(s) for '{item.get('name', '')[:40]}'"
                     )
                 elif existing_up is not None:
                     ex_gmid = int(existing_up.get("group_msg_id") or 0)
                     ex_fid = int(existing_up.get("forum_id") or 0)
-                    last_kept = topic_last_kept_msg_id.get(topic_scope_id, 0)
+                    last_kept = topic_last_kept_msg_id.get(topic_scope_key, 0)
                     out_of_order = bool(ex_fid == topic_scope_id and ex_gmid > 0 and last_kept > 0 and ex_gmid < last_kept)
                     if out_of_order:
-                        old_u = await _delete_stale_topic_docs(same_topic_docs or [existing_up])
+                        old_u = await _delete_stale_topic_docs(same_topic_docs or [existing_up], target_chat_id=item_chat_id)
                         item["_force_log_forward"] = True
                         if old_u:
                             item["_log_cache_url"] = old_u
                         LOGGER.info(
-                            f"[Resume Sequence Fix] Batch={course_id} | Topic={topic_scope_id} | Deleted out-of-order msg(s) (gmid={ex_gmid} < {last_kept}) for '{item.get('name', '')[:40]}'"
+                            f"[Resume Sequence Fix] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Deleted out-of-order msg(s) (gmid={ex_gmid} < {last_kept}) for '{item.get('name', '')[:40]}'"
                         )
                         existing_up = None
                     else:
@@ -1216,32 +1250,34 @@ async def start_live_stream_batch(
                             if not extras:
                                 extras = same_topic_docs[:-1]
                             if extras:
-                                await _delete_stale_topic_docs(extras)
+                                await _delete_stale_topic_docs(extras, target_chat_id=item_chat_id)
                                 LOGGER.info(
-                                    f"[Resume Dedup] Batch={course_id} | Topic={topic_scope_id} | Deleted {len(extras)} duplicate copy(s) for '{item.get('name', '')[:40]}'"
+                                    f"[Resume Dedup] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Deleted {len(extras)} duplicate copy(s) for '{item.get('name', '')[:40]}'"
                                 )
                         synced = await _sync_existing_caption_id(
-                            item, existing_up, next_seq_num, item_title_key, forum_title, item_credit=item_credit
+                            item, existing_up, next_seq_num, item_title_key, forum_title,
+                            item_credit=item_credit, target_chat_id=item_chat_id,
                         )
                         if not synced:
-                            old_u = await _delete_stale_topic_docs([existing_up])
+                            old_u = await _delete_stale_topic_docs([existing_up], target_chat_id=item_chat_id)
                             item["_force_log_forward"] = True
                             if old_u:
                                 item["_log_cache_url"] = old_u
                             existing_up = None
 
-            already_done = bool(not force_reupload and not is_reordered_item and existing_up)
+            already_done = bool(not item_force_reupload and not is_reordered_item and existing_up)
 
-            if forum_id and not already_done and forum_id != live_state.get("active_topic_id"):
+            if forum_id and not already_done and topic_scope_key != live_state.get("active_topic_key"):
                 old_t_msg = live_state.get("topic_status_msg")
                 live_state["active_topic_id"] = forum_id
+                live_state["active_topic_key"] = topic_scope_key
                 live_state["topic_status_msg"] = None
                 try:
                     live_state["topic_status_msg"] = await _repost_bottom_card(
-                        old_t_msg, _build_progress_text(), thread_id=int(forum_id)
+                        old_t_msg, _build_progress_text(), thread_id=int(forum_id), target_chat_id=item_chat_id
                     )
                 except Exception as te:
-                    LOGGER.warning(f"Could not post progress msg in topic {forum_id}: {te}")
+                    LOGGER.warning(f"Could not post progress msg in topic {forum_id} ({item_chat_id}): {te}")
 
             counters["processed"] += 1
             live_state["subject"] = subj
@@ -1255,17 +1291,16 @@ async def start_live_stream_batch(
             await render_status_card(force=not already_done)
 
             prev_uploaded_total = counters["video"] + counters["pdf"]
-            topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
             if existing_up:
                 ex_gmid = int(existing_up.get("group_msg_id") or 0)
                 ex_fid = int(existing_up.get("forum_id") or 0)
                 if ex_gmid > 0 and ex_fid == topic_scope_id:
-                    topic_last_kept_msg_id[topic_scope_id] = max(
-                        topic_last_kept_msg_id.get(topic_scope_id, 0), ex_gmid
+                    topic_last_kept_msg_id[topic_scope_key] = max(
+                        topic_last_kept_msg_id.get(topic_scope_key, 0), ex_gmid
                     )
                 await _record_batch_topic_safe(
                     course_id,
-                    chat_id,
+                    item_chat_id,
                     forum_title,
                     forum_id=topic_scope_id,
                     first_msg_id=ex_gmid if (ex_gmid > 0 and ex_fid == topic_scope_id) else 0,
@@ -1280,12 +1315,12 @@ async def start_live_stream_batch(
                     save_dir=save_dir,
                     credit=item_credit,
                     thumb=thumb,
-                    chat_id=chat_id,
+                    chat_id=item_chat_id,
                     counters=counters,
                     max_retries=DEFAULT_MAX_RETRIES,
                     progress_cb=update_live_action,
                     forum_id=forum_id,
-                    force_reupload=force_reupload,
+                    force_reupload=item_force_reupload,
                     log_forum_id=log_forum_id,
                     use_log_cache=use_log_cache,
                     scheduled=scheduled,
@@ -1304,17 +1339,17 @@ async def start_live_stream_batch(
             uploaded_now = (counters["video"] + counters["pdf"]) > prev_uploaded_total
             if uploaded_now and not stats.get("rate_limited") and not is_batch_stopped(batch_key):
                 if scheduled and not is_reordered_item:
-                    scheduled_added_items.append(
-                        {
-                            "name": item.get("name", "Untitled"),
-                            "type": item.get("type", "video"),
-                            "topic": forum_title or topc,
-                        }
-                    )
+                    added_entry = {
+                        "name": item.get("name", "Untitled"),
+                        "type": item.get("type", "video"),
+                        "topic": forum_title or topc,
+                    }
+                    scheduled_added_items.append(added_entry)
+                    scheduled_added_by_chat.setdefault(item_chat_str, []).append(added_entry)
                 new_mid = int(item.get("_uploaded_msg_id") or 0)
                 await _record_batch_topic_safe(
                     course_id,
-                    chat_id,
+                    item_chat_id,
                     forum_title,
                     forum_id=topic_scope_id,
                     first_msg_id=new_mid,
@@ -1322,10 +1357,10 @@ async def start_live_stream_batch(
                 has_log_group = bool(
                     getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
                 )
-                if not force_reupload and new_mid > 0 and has_log_group:
-                    after_mid = topic_last_kept_msg_id.get(topic_scope_id, 0)
+                if not item_force_reupload and new_mid > 0 and has_log_group:
+                    after_mid = topic_last_kept_msg_id.get(topic_scope_key, 0)
                     later_docs = await db_instance.get_topic_files_after_msg(
-                        course_id, chat_id, topic_scope_id, after_msg_id=after_mid, before_msg_id=new_mid
+                        course_id, item_chat_id, topic_scope_id, after_msg_id=after_mid, before_msg_id=new_mid
                     )
                     if later_docs:
                         del_msg_ids = [
@@ -1336,7 +1371,7 @@ async def start_live_stream_batch(
                         for idx in range(0, len(del_msg_ids), 100):
                             chunk = del_msg_ids[idx : idx + 100]
                             try:
-                                await bot.delete_messages(int(chat_id), chunk)
+                                await bot.delete_messages(int(item_chat_id), chunk)
                             except Exception as de:
                                 LOGGER.warning(
                                     f"Could not delete out-of-order messages in topic {topic_scope_id}: {de}"
@@ -1348,14 +1383,14 @@ async def start_live_stream_batch(
                             if d.get("url_key"):
                                 reordered_url_keys.add(d["url_key"])
                             if d.get("title_key") and d.get("url_key"):
-                                reordered_title_map[(topic_scope_id, d["title_key"])] = d["url_key"]
+                                reordered_title_map[(item_chat_str, topic_scope_id, d["title_key"])] = d["url_key"]
                         LOGGER.info(
-                            f"[Topic Sequence Reorder] Batch={course_id} | Topic={topic_scope_id} | "
+                            f"[Topic Sequence Reorder] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | "
                             f"Deleted & queued {len(later_docs)} item(s) for log-forward after msg {new_mid}"
                         )
                 if new_mid > 0:
-                    topic_last_kept_msg_id[topic_scope_id] = max(
-                        topic_last_kept_msg_id.get(topic_scope_id, 0), new_mid
+                    topic_last_kept_msg_id[topic_scope_key] = max(
+                        topic_last_kept_msg_id.get(topic_scope_key, 0), new_mid
                     )
 
                 live_state["action"] = "✅ Uploaded! Moving to next item..."
@@ -1365,15 +1400,15 @@ async def start_live_stream_batch(
                     live_state["topic_status_msg"] = None
                     try:
                         live_state["topic_status_msg"] = await _repost_bottom_card(
-                            old_t_msg, bottom_text, thread_id=int(forum_id)
+                            old_t_msg, bottom_text, thread_id=int(forum_id), target_chat_id=item_chat_id
                         )
                     except Exception as te:
                         LOGGER.warning(f"Could not move progress card to bottom in topic {forum_id}: {te}")
-                elif status_msg and chat_id:
+                elif status_msg and chat_id and item_chat_str == str(chat_id):
                     old_s_msg = status_msg
                     status_msg = None
                     try:
-                        status_msg = await _repost_bottom_card(old_s_msg, bottom_text)
+                        status_msg = await _repost_bottom_card(old_s_msg, bottom_text, target_chat_id=chat_id)
                     except Exception as se:
                         LOGGER.warning(f"Could not move progress card to bottom in chat {chat_id}: {se}")
 
@@ -1443,28 +1478,43 @@ async def start_live_stream_batch(
                         )
                     except Exception as idx_err:
                         LOGGER.warning(f"Could not post batch topics index: {idx_err}")
+            for extra_cid in touched_chat_ids:
+                if extra_cid == str(chat_id):
+                    continue
+                extra_links = await _build_topic_links_for_batch(bot, course_id, extra_cid)
+                for idx_chunk in _format_batch_topics_index_messages(course_name, course_id, extra_links):
+                    try:
+                        await bot.send_message(
+                            int(extra_cid),
+                            idx_chunk,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception as idx_err:
+                        LOGGER.warning(f"Could not post batch topics index to {extra_cid}: {idx_err}")
         elif chat_id:
             if scheduled_added_items:
-                try:
-                    summary_text = _format_scheduled_classes_summary_banner(
-                        scheduled_added_items,
-                        failed_count=counters["failed"],
-                        topic_links=topic_links,
-                    )
-                    await bot.send_message(
-                        int(chat_id),
-                        summary_text,
-                        disable_web_page_preview=True,
-                    )
-                    if topic_links and "Batch Topics (" not in summary_text:
-                        for idx_chunk in _format_batch_topics_index_messages(course_name, course_id, topic_links):
-                            await bot.send_message(
-                                int(chat_id),
-                                idx_chunk,
-                                disable_web_page_preview=True,
-                            )
-                except Exception as sum_err:
-                    LOGGER.warning(f"Could not post scheduled summary banner: {sum_err}")
+                for target_cid_str, group_items in scheduled_added_by_chat.items():
+                    try:
+                        target_links = await _build_topic_links_for_batch(bot, course_id, target_cid_str)
+                        summary_text = _format_scheduled_classes_summary_banner(
+                            group_items,
+                            failed_count=counters["failed"] if target_cid_str == str(chat_id) else 0,
+                            topic_links=target_links,
+                        )
+                        await bot.send_message(
+                            int(target_cid_str),
+                            summary_text,
+                            disable_web_page_preview=True,
+                        )
+                        if target_links and "Batch Topics (" not in summary_text:
+                            for idx_chunk in _format_batch_topics_index_messages(course_name, course_id, target_links):
+                                await bot.send_message(
+                                    int(target_cid_str),
+                                    idx_chunk,
+                                    disable_web_page_preview=True,
+                                )
+                    except Exception as sum_err:
+                        LOGGER.warning(f"Could not post scheduled summary banner to {target_cid_str}: {sum_err}")
             elif counters["failed"] > 0:
                 try:
                     await bot.send_message(

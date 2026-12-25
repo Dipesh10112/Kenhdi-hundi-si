@@ -393,6 +393,7 @@ class Database:
     ):
         existing_doc = await self.get_batch(course_id)
         eff_style = str(caption_style or (existing_doc or {}).get("caption_style") or "1").strip()
+        existing_subj_groups = (existing_doc or {}).get("subject_groups") or []
         batch_data = {
             "user_id": user_id,
             "userid": str(userid or ""),
@@ -408,6 +409,7 @@ class Database:
             "thumb": thumb,
             "batch_thumb": batch_thumb,
             "selected_subjects": list(selected_subjects or []),
+            "subject_groups": existing_subj_groups,
             "resolution": str(resolution or "best"),
             "caption_style": eff_style,
             "user_deleted": False,
@@ -470,6 +472,68 @@ class Database:
                 }
             },
         )
+
+    @staticmethod
+    def normalize_subject_groups_map(raw_groups) -> dict[str, tuple[str, str]]:
+        """Normalize stored subject_groups (list or dict) to {casefold_key: (display_name, group_id_str)}."""
+        out: dict[str, tuple[str, str]] = {}
+        if isinstance(raw_groups, dict):
+            for k, v in raw_groups.items():
+                disp = " ".join(str(k or "").split()).strip()
+                gid = str(v or "").strip()
+                if disp and gid:
+                    out[disp.casefold()] = (disp, gid)
+        elif isinstance(raw_groups, list):
+            for item in raw_groups:
+                if not isinstance(item, dict):
+                    continue
+                disp = " ".join(str(item.get("subject") or item.get("name") or "").split()).strip()
+                gid = str(item.get("group_id") or "").strip()
+                if disp and gid:
+                    out[disp.casefold()] = (disp, gid)
+        return out
+
+    @classmethod
+    def resolve_subject_group(cls, raw_groups, subject_name: str, default_group_id):
+        """Return custom target group_id mapped for subject_name, else default_group_id."""
+        clean_key = " ".join(str(subject_name or "").split()).strip().casefold()
+        if clean_key and raw_groups:
+            mapped = cls.normalize_subject_groups_map(raw_groups)
+            if clean_key in mapped:
+                return mapped[clean_key][1]
+        return default_group_id
+
+    async def update_batch_subject_group(
+        self, course_id, subject_name: str, group_id: str | int | None
+    ) -> list[dict]:
+        """Set or remove (group_id=None) a custom target group for a single subject (Mongo dot-safe)."""
+        clean_name = " ".join(str(subject_name or "").split()).strip()
+        if not clean_name:
+            return []
+        key = clean_name.casefold()
+        batch_doc = await self.get_batch(course_id)
+        cur_map = self.normalize_subject_groups_map((batch_doc or {}).get("subject_groups"))
+        if group_id is None or str(group_id).strip().lower() in ("", "off", "none", "null", "default", "reset"):
+            cur_map.pop(key, None)
+        else:
+            cur_map[key] = (clean_name, str(group_id).strip())
+        entries = [
+            {"subject": disp, "group_id": gid}
+            for disp, gid in cur_map.values()
+        ]
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "subject_groups": entries,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+        return entries
 
     async def update_batch_schedule(self, course_id, time_str: str | None):
         """Persist or clear daily IST auto-upload time for an existing batch."""
