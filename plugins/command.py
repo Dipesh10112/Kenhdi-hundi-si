@@ -15,6 +15,7 @@ from listener import cancel_waiters, has_active_waiters
 from master.database import db_instance
 from modules.saved_batches import (
     handle_autoupload_command,
+    handle_cleandups_command,
     handle_delbatch_command,
     handle_reupload_command,
 )
@@ -228,6 +229,13 @@ async def auto_upload_cmd(client, message):
     if not await _require_verified_or_prompt(client, message):
         return
     await handle_autoupload_command(client, message)
+
+
+@Client.on_message(filters.command(["cleandups", "dedup", "scandups"]), group=-1)
+async def clean_dups_cmd(client, message):
+    if not await _require_verified_or_prompt(client, message):
+        return
+    await handle_cleandups_command(client, message)
 
 
 # ==========================================

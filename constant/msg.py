@@ -31,6 +31,7 @@ HELP_MSG = """<blockquote><b>📖 HELP &amp; COMMAND GUIDE</b>
 • <code>/reupload &lt;batch_id&gt;</code> — Re-send batch to same group
 • <code>/reupload &lt;batch_id&gt; &lt;group_id&gt;</code> — Forward batch to new group
 • <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Daily IST auto-sync
+• <code>/cleandups &lt;batch_id&gt; [preview]</code> — Scan &amp; delete Telegram duplicates
 • <code>/delbatch &lt;batch_id&gt;</code> — Remove a saved batch (PM)
 • <code>/id</code> — View User ID, Chat ID &amp; Topic ID
 • <code>/legal</code> — View legal disclaimer</blockquote>

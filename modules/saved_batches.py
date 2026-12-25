@@ -39,6 +39,12 @@ from modules.tasks import (
     start_live_stream_batch,
     stop_and_cleanup_batch,
 )
+from modules.tg_dedup import (
+    collect_batch_target_chats,
+    format_dedup_report,
+    parse_msg_id_or_link,
+    scan_and_delete_telegram_duplicates,
+)
 
 SCHEDULE_PRESETS = ("06:00", "09:00", "12:00", "18:00", "21:00", "23:00")
 _BATCH_SUBJECTS_CACHE: dict[tuple[str, str], list[str]] = {}
@@ -879,6 +885,9 @@ async def handle_batch_manager(client, query):
                     KB("📍 Subject Groups", callback_data=f"batch_action:subj_groups:{cid}"),
                 ],
                 [
+                    KB("🧹 Scan & Clean Dups", callback_data=f"batch_action:cleandups:{cid}"),
+                ],
+                [
                     KB(stp_txt, callback_data=f"batch_action:stop:{cid}", style=stp_st),
                     KB(del_txt, callback_data=f"batch_action:delete:{cid}", style=del_st),
                 ],
@@ -1128,6 +1137,28 @@ async def handle_batch_manager(client, query):
             )
             return
 
+        if action == "cleandups":
+            target_chats = collect_batch_target_chats(b)
+            if not target_chats:
+                await edit_ui_message(
+                    client,
+                    query.message,
+                    f"<blockquote><b>❌ NO TARGET GROUP</b></blockquote>\n\n"
+                    f"Batch <code>{cid}</code> me koi valid Target Group ID configured nahi hai.",
+                    reply_markup=KM([[KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}", style="primary")]]),
+                )
+                return
+            await edit_ui_message(
+                client,
+                query.message,
+                f"<blockquote><b>🧹 SCANNING TELEGRAM FOR DUPLICATES...</b></blockquote>\n\n"
+                f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+                f"💬 <b>Target Chats:</b> <code>{len(target_chats)}</code>\n"
+                f"<i>Please wait — duplicate media scan chal raha hai...</i>",
+            )
+            asyncio.create_task(_run_batch_cleandups_ui(client, query.message, cid, target_chats))
+            return
+
         if action in ("resume", "reupload"):
             if cid in ACTIVE_BATCHES:
                 await edit_ui_message(
@@ -1327,6 +1358,176 @@ async def handle_set_subjects(query, client=None):
 # ==========================================
 # 4. SAVED BATCH TEXT COMMAND HANDLERS
 # ==========================================
+async def _run_batch_cleandups_ui(client, status_msg, cid: str, target_chats: list[str], dry_run: bool = False):
+    """Run Telegram duplicate scan/cleanup across target_chats and update status_msg live."""
+    results = []
+    for idx, tcid in enumerate(target_chats, 1):
+        async def _prog(scanned: int, total: int, media_seen: int, dups_found: int, _idx=idx, _tcid=tcid):
+            await edit_ui_message(
+                client,
+                status_msg,
+                f"<blockquote><b>🧹 SCANNING TELEGRAM ({_idx}/{len(target_chats)})</b></blockquote>\n\n"
+                f"<blockquote>💬 <b>Chat:</b> <code>{html.escape(_tcid)}</code>\n"
+                f"🔎 <b>Progress:</b> <code>{scanned}/{total}</code> IDs\n"
+                f"📦 <b>Media:</b> <code>{media_seen}</code> • ♻️ <b>Duplicates:</b> <code>{dups_found}</code></blockquote>",
+            )
+
+        res = await scan_and_delete_telegram_duplicates(
+            client,
+            tcid,
+            course_id=cid,
+            dry_run=dry_run,
+            progress_cb=_prog,
+        )
+        results.append(res)
+
+    await edit_ui_message(
+        client,
+        status_msg,
+        format_dedup_report(results, title=f"BATCH {cid} DUPLICATE SCAN"),
+        reply_markup=KM(
+            [
+                [KB("🔙 Back to Manage Batch", callback_data=f"manage_batch:{cid}", style="primary")],
+                [KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")],
+            ]
+        ),
+    )
+
+
+async def handle_cleandups_command(client, message):
+    """Handle /cleandups [batch_id|chat_id] [start_id|link] [end_id|link] [preview]."""
+    uid = message.from_user.id
+    raw_parts = (message.text or "").split()[1:]
+    dry_run = False
+    parts = []
+    for p in raw_parts:
+        if p.strip().lower() in ("preview", "dry", "dryrun", "scan"):
+            dry_run = True
+        else:
+            parts.append(p.strip())
+
+    if not parts:
+        batches = await db_instance.get_visible_batches(uid, limit=50)
+        lines = [
+            "<blockquote><b>🧹 TELEGRAM DUPLICATE SCANNER &amp; CLEANER</b></blockquote>\n",
+            "<i>Telegram group/channel me already uploaded duplicate Videos, PDFs, Quizzes &amp; Audio scan karke delete karein:</i>\n",
+            "<blockquote>• <code>/cleandups &lt;batch_id&gt;</code> — Auto-scan &amp; delete\n"
+            "• <code>/cleandups &lt;batch_id&gt; preview</code> — Sirf check karein (delete nahi)\n"
+            "• <code>/cleandups &lt;batch_id&gt; &lt;start_id|link&gt; [end_id|link]</code> — Exact range\n"
+            "• <code>/cleandups &lt;chat_id&gt; [start_id|link] [end_id|link]</code> — Direct group/channel</blockquote>",
+        ]
+        if batches:
+            lines.append("\n<b>📋 Your Batches</b>")
+            for b in batches[:15]:
+                bcid = b.get("course_id", "N/A")
+                bname = html.escape(str(b.get("select", "Unknown"))[:32])
+                lines.append(f"• <code>/cleandups {bcid}</code> — <b>{bname}</b>")
+        await message.reply_text("\n".join(lines), disable_web_page_preview=True)
+        return
+
+    target = parts[0]
+    start_id = parse_msg_id_or_link(parts[1]) if len(parts) >= 2 else None
+    end_id = parse_msg_id_or_link(parts[2]) if len(parts) >= 3 else None
+    if len(parts) >= 2 and start_id is None:
+        await message.reply_text(
+            f"<blockquote><b>❌ INVALID START ID / LINK</b>\n<code>{html.escape(parts[1])}</code> valid message ID ya <code>t.me/.../&lt;id&gt;</code> link nahi hai.</blockquote>"
+        )
+        return
+    if len(parts) >= 3 and end_id is None:
+        await message.reply_text(
+            f"<blockquote><b>❌ INVALID END ID / LINK</b>\n<code>{html.escape(parts[2])}</code> valid message ID ya <code>t.me/.../&lt;id&gt;</code> link nahi hai.</blockquote>"
+        )
+        return
+
+    b = await find_batch_by_cid(target)
+    if b and can_view_batch(uid, b):
+        target_chats = collect_batch_target_chats(b)
+        if not target_chats:
+            await message.reply_text(f"<blockquote><b>❌ NO TARGET GROUP</b>\nBatch <code>{html.escape(target)}</code> me valid Group ID nahi hai.</blockquote>")
+            return
+        if start_id or end_id:
+            target_chats = target_chats[:1]
+        status_msg = await message.reply_text(
+            f"<blockquote><b>🧹 SCANNING TELEGRAM FOR DUPLICATES...</b></blockquote>\n\n"
+            f"🆔 <b>Batch ID:</b> <code>{html.escape(str(b['course_id']))}</code>\n"
+            f"💬 <b>Target Chats:</b> <code>{len(target_chats)}</code> • "
+            f"<b>Mode:</b> <code>{'Preview' if dry_run else 'Scan & Delete'}</code>"
+        )
+        results = []
+        for idx, tcid in enumerate(target_chats, 1):
+            async def _prog(scanned: int, total: int, media_seen: int, dups_found: int, _idx=idx, _tcid=tcid):
+                await edit_ui_message(
+                    client,
+                    status_msg,
+                    f"<blockquote><b>🧹 SCANNING TELEGRAM ({_idx}/{len(target_chats)})</b></blockquote>\n\n"
+                    f"<blockquote>💬 <b>Chat:</b> <code>{html.escape(_tcid)}</code>\n"
+                    f"🔎 <b>Progress:</b> <code>{scanned}/{total}</code> IDs\n"
+                    f"📦 <b>Media:</b> <code>{media_seen}</code> • ♻️ <b>Duplicates:</b> <code>{dups_found}</code></blockquote>",
+                )
+
+            res = await scan_and_delete_telegram_duplicates(
+                client,
+                tcid,
+                course_id=b["course_id"],
+                start_id=start_id,
+                end_id=end_id,
+                dry_run=dry_run,
+                progress_cb=_prog,
+            )
+            results.append(res)
+        await edit_ui_message(
+            client,
+            status_msg,
+            format_dedup_report(results, title=f"BATCH {b['course_id']} DUPLICATE SCAN"),
+        )
+        return
+
+    # Direct numeric chat_id scan (Admin or owner of a visible batch pointing to that chat)
+    if target.lstrip("-").isdigit():
+        allowed = db_instance.is_admin(uid)
+        matched_course_id = None
+        if not allowed:
+            for vb in await db_instance.get_visible_batches(uid, limit=200):
+                if target in collect_batch_target_chats(vb):
+                    allowed = True
+                    matched_course_id = vb.get("course_id")
+                    break
+        if not allowed:
+            await message.reply_text("<blockquote><b>🚫 ACCESS DENIED</b>\nAap sirf apne saved batches ke groups ya Admin chats scan kar sakte hain.</blockquote>")
+            return
+        status_msg = await message.reply_text(
+            f"<blockquote><b>🧹 SCANNING CHAT FOR DUPLICATES...</b></blockquote>\n\n"
+            f"💬 <b>Chat:</b> <code>{html.escape(target)}</code> • "
+            f"<b>Mode:</b> <code>{'Preview' if dry_run else 'Scan & Delete'}</code>"
+        )
+
+        async def _chat_prog(scanned: int, total: int, media_seen: int, dups_found: int):
+            await edit_ui_message(
+                client,
+                status_msg,
+                f"<blockquote><b>🧹 SCANNING CHAT</b></blockquote>\n\n"
+                f"<blockquote>💬 <b>Chat:</b> <code>{html.escape(target)}</code>\n"
+                f"🔎 <b>Progress:</b> <code>{scanned}/{total}</code> IDs\n"
+                f"📦 <b>Media:</b> <code>{media_seen}</code> • ♻️ <b>Duplicates:</b> <code>{dups_found}</code></blockquote>",
+            )
+
+        res = await scan_and_delete_telegram_duplicates(
+            client,
+            target,
+            course_id=matched_course_id,
+            start_id=start_id,
+            end_id=end_id,
+            dry_run=dry_run,
+            progress_cb=_chat_prog,
+        )
+        await edit_ui_message(client, status_msg, format_dedup_report([res]))
+        return
+
+    await message.reply_text(
+        f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{html.escape(target)}</code> nahi mila. Usage dekhne ke liye <code>/cleandups</code> bhejein.</blockquote>"
+    )
+
+
 async def handle_reupload_command(client, message):
     """Handle /reupload [batch_id] [new_group_id] for saved batches."""
     uid = message.from_user.id

@@ -1025,10 +1025,16 @@ async def start_live_stream_batch(
         last_render_ts[0] = time.time()
         return new_msg
 
-    async def _delete_stale_topic_docs(docs: list[dict], target_chat_id=None) -> str:
-        """Delete stale/duplicate Telegram topic messages and remove their DB upload records."""
+    def _is_msg_already_gone_err(err_obj) -> bool:
+        eu = str(err_obj or "").upper()
+        return any(tok in eu for tok in ("MESSAGE_ID_INVALID", "MESSAGE_NOT_FOUND", "NOT FOUND"))
+
+    async def _delete_stale_topic_docs(
+        docs: list[dict], target_chat_id=None, unmark_on_failure: bool = False
+    ) -> tuple[str, bool]:
+        """Delete stale/duplicate Telegram topic messages and only unmark DB records when deleted (or missing)."""
         if not docs:
-            return ""
+            return "", True
         mids_by_chat: dict[str, list[int]] = {}
         seen_mids: set[tuple[str, int]] = set()
         first_url_key = ""
@@ -1043,17 +1049,33 @@ async def start_live_stream_batch(
                 if (d_cid, gmid) not in seen_mids:
                     seen_mids.add((d_cid, gmid))
                     mids_by_chat.setdefault(d_cid, []).append(gmid)
+
+        failed_mids: set[tuple[str, int]] = set()
+        all_deleted = True
         for d_cid, del_mids in mids_by_chat.items():
             for idx in range(0, len(del_mids), 100):
                 chunk = del_mids[idx : idx + 100]
                 try:
                     await bot.delete_messages(int(d_cid), chunk)
                 except Exception as de:
+                    if not _is_msg_already_gone_err(de):
+                        all_deleted = False
+                        for m in chunk:
+                            failed_mids.add((d_cid, m))
                     LOGGER.warning(f"Could not delete duplicate/stale messages {chunk} in {d_cid}: {de}")
-        doc_ids = [d["_id"] for d in docs if "_id" in d]
+
+        doc_ids = []
+        for d in docs:
+            if "_id" not in d:
+                continue
+            gmid_raw = d.get("group_msg_id")
+            d_cid = str(d.get("chat_id") or fallback_cid)
+            if not unmark_on_failure and gmid_raw and str(gmid_raw).isdigit() and (d_cid, int(gmid_raw)) in failed_mids:
+                continue
+            doc_ids.append(d["_id"])
         if doc_ids:
             await db_instance.unmark_uploaded_files_by_ids(doc_ids)
-        return first_url_key
+        return first_url_key, all_deleted
 
     async def _sync_existing_caption_id(
         item_doc: dict,
@@ -1109,7 +1131,7 @@ async def start_live_stream_batch(
             err_up = str(ee).upper()
             if "MESSAGE_NOT_MODIFIED" not in err_up:
                 LOGGER.warning(f"In-place ID caption edit failed (msg={ex_gmid}): {ee}")
-                if "MESSAGE_ID_INVALID" in err_up or "MESSAGE_DELETE_FORBIDDEN" in err_up or "NOT FOUND" in err_up:
+                if "MESSAGE_ID_INVALID" in err_up or "MESSAGE_NOT_FOUND" in err_up or "NOT FOUND" in err_up:
                     return False
                 return True
         if "_id" in existing_doc:
@@ -1117,8 +1139,71 @@ async def start_live_stream_batch(
         LOGGER.info(f"[ID-Wise Caption Updated] Batch={course_id} | msg={ex_gmid} | {ex_seq:03d} -> {seq_num:03d}")
         return True
 
+    async def _auto_cleanup_batch_duplicates() -> int:
+        """Scan tracked uploaded_files for duplicates in the same (chat_id, forum_id, title_key/url_key) and auto-delete extras."""
+        if force_reupload:
+            return 0
+        try:
+            all_docs = await db_instance.get_batch_uploaded_files(course_id)
+        except Exception as de:
+            LOGGER.warning(f"[Auto-Dedup Scan] Skipped for batch {course_id}: {de}")
+            return 0
+        if not isinstance(all_docs, list) or len(all_docs) < 2:
+            return 0
+
+        groups: dict[tuple, list[dict]] = {}
+        for d in all_docs:
+            if not isinstance(d, dict):
+                continue
+            d_chat = str(d.get("chat_id") or "").strip()
+            if not d_chat:
+                continue
+            d_fid = int(d.get("forum_id") or 0)
+            d_tkey = str(d.get("title_key") or "").strip()
+            d_ukey = str(d.get("url_key") or "").strip()
+            if d_tkey:
+                gkey = ("t", d_chat, d_fid, d_tkey)
+            elif d_ukey:
+                gkey = ("u", d_chat, d_fid, d_ukey)
+            else:
+                continue
+            groups.setdefault(gkey, []).append(d)
+
+        removed = 0
+        for g_docs in groups.values():
+            if len(g_docs) < 2:
+                continue
+            g_docs.sort(
+                key=lambda x: (
+                    0 if str(x.get("group_msg_id") or "").isdigit() and int(x.get("group_msg_id") or 0) > 0 else 1,
+                    int(x.get("group_msg_id") or 0) if str(x.get("group_msg_id") or "").isdigit() else 0,
+                )
+            )
+            keep = g_docs[0]
+            keep_mid = int(keep.get("group_msg_id") or 0) if str(keep.get("group_msg_id") or "").isdigit() else 0
+            db_only_ids = []
+            tg_extras = []
+            for ex in g_docs[1:]:
+                ex_mid = int(ex.get("group_msg_id") or 0) if str(ex.get("group_msg_id") or "").isdigit() else 0
+                if keep_mid > 0 and ex_mid == keep_mid:
+                    if "_id" in ex:
+                        db_only_ids.append(ex["_id"])
+                else:
+                    tg_extras.append(ex)
+            if db_only_ids:
+                await db_instance.unmark_uploaded_files_by_ids(db_only_ids)
+                removed += len(db_only_ids)
+            if tg_extras:
+                _, del_ok = await _delete_stale_topic_docs(tg_extras, target_chat_id=keep.get("chat_id") or chat_id)
+                if del_ok:
+                    removed += len(tg_extras)
+        if removed:
+            LOGGER.info(f"[Auto-Dedup Scan] Batch={course_id} | Removed {removed} duplicate copy(s)")
+        return removed
+
     async def consumer():
         nonlocal status_msg
+        await _auto_cleanup_batch_duplicates()
         topic_last_kept_msg_id: dict[tuple[str, int], int] = {}
         reordered_url_keys: set[str] = set()
         reordered_title_map: dict[tuple[str, int, str], str] = {}
@@ -1218,52 +1303,78 @@ async def start_live_stream_batch(
 
                 if force_reupload:
                     if same_topic_docs:
-                        await _delete_stale_topic_docs(same_topic_docs, target_chat_id=item_chat_id)
+                        await _delete_stale_topic_docs(
+                            same_topic_docs, target_chat_id=item_chat_id, unmark_on_failure=True
+                        )
                         LOGGER.info(
                             f"[Reupload Dedup] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Removed {len(same_topic_docs)} old msg(s) for '{item.get('name', '')[:40]}'"
                         )
                     existing_up = None
                 elif existing_up is None and same_topic_docs:
-                    # Same file found in topic under a different URL -> delete old & re-upload ID-wise (no duplicate!)
-                    await _delete_stale_topic_docs(same_topic_docs, target_chat_id=item_chat_id)
-                    LOGGER.info(
-                        f"[Topic Duplicate Replace] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Replaced {len(same_topic_docs)} stale copy(s) for '{item.get('name', '')[:40]}'"
-                    )
+                    # Same file found in topic under a different URL -> delete old & replace ONLY if Telegram delete succeeded
+                    _, del_ok = await _delete_stale_topic_docs(same_topic_docs, target_chat_id=item_chat_id)
+                    if del_ok:
+                        LOGGER.info(
+                            f"[Topic Duplicate Replace] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Replaced {len(same_topic_docs)} stale copy(s) for '{item.get('name', '')[:40]}'"
+                        )
+                    else:
+                        existing_up = same_topic_docs[-1]
+                        LOGGER.warning(
+                            f"[Duplicate Skip] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Delete forbidden/failed — keeping existing copy for '{item.get('name', '')[:40]}'"
+                        )
                 elif existing_up is not None:
                     ex_gmid = int(existing_up.get("group_msg_id") or 0)
                     ex_fid = int(existing_up.get("forum_id") or 0)
                     last_kept = topic_last_kept_msg_id.get(topic_scope_key, 0)
                     out_of_order = bool(ex_fid == topic_scope_id and ex_gmid > 0 and last_kept > 0 and ex_gmid < last_kept)
                     if out_of_order:
-                        old_u = await _delete_stale_topic_docs(same_topic_docs or [existing_up], target_chat_id=item_chat_id)
-                        item["_force_log_forward"] = True
-                        if old_u:
-                            item["_log_cache_url"] = old_u
-                        LOGGER.info(
-                            f"[Resume Sequence Fix] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Deleted out-of-order msg(s) (gmid={ex_gmid} < {last_kept}) for '{item.get('name', '')[:40]}'"
-                        )
-                        existing_up = None
+                        old_u, del_ok = await _delete_stale_topic_docs(same_topic_docs or [existing_up], target_chat_id=item_chat_id)
+                        if del_ok:
+                            item["_force_log_forward"] = True
+                            if old_u:
+                                item["_log_cache_url"] = old_u
+                            LOGGER.info(
+                                f"[Resume Sequence Fix] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Deleted out-of-order msg(s) (gmid={ex_gmid} < {last_kept}) for '{item.get('name', '')[:40]}'"
+                            )
+                            existing_up = None
+                        else:
+                            LOGGER.warning(
+                                f"[Duplicate Skip] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Cannot delete out-of-order msg={ex_gmid} — skipping re-upload to prevent duplicate"
+                            )
                     else:
                         if len(same_topic_docs) > 1:
                             ex_id = existing_up.get("_id")
+                            ex_mid = int(existing_up.get("group_msg_id") or 0) if str(existing_up.get("group_msg_id") or "").isdigit() else 0
                             extras = [d for d in same_topic_docs if d.get("_id") != ex_id]
                             if not extras:
                                 extras = same_topic_docs[:-1]
-                            if extras:
-                                await _delete_stale_topic_docs(extras, target_chat_id=item_chat_id)
-                                LOGGER.info(
-                                    f"[Resume Dedup] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Deleted {len(extras)} duplicate copy(s) for '{item.get('name', '')[:40]}'"
-                                )
+                            db_only_dup_ids = [
+                                d["_id"] for d in extras
+                                if "_id" in d and ex_mid > 0 and str(d.get("group_msg_id") or "").isdigit() and int(d.get("group_msg_id") or 0) == ex_mid
+                            ]
+                            tg_dup_extras = [
+                                d for d in extras
+                                if not (ex_mid > 0 and str(d.get("group_msg_id") or "").isdigit() and int(d.get("group_msg_id") or 0) == ex_mid)
+                            ]
+                            if db_only_dup_ids:
+                                await db_instance.unmark_uploaded_files_by_ids(db_only_dup_ids)
+                            if tg_dup_extras:
+                                _, ex_del_ok = await _delete_stale_topic_docs(tg_dup_extras, target_chat_id=item_chat_id)
+                                if ex_del_ok:
+                                    LOGGER.info(
+                                        f"[Resume Dedup] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | Deleted {len(tg_dup_extras)} duplicate copy(s) for '{item.get('name', '')[:40]}'"
+                                    )
                         synced = await _sync_existing_caption_id(
                             item, existing_up, next_seq_num, item_title_key, forum_title,
                             item_credit=item_credit, target_chat_id=item_chat_id,
                         )
                         if not synced:
-                            old_u = await _delete_stale_topic_docs([existing_up], target_chat_id=item_chat_id)
-                            item["_force_log_forward"] = True
-                            if old_u:
-                                item["_log_cache_url"] = old_u
-                            existing_up = None
+                            old_u, del_ok = await _delete_stale_topic_docs([existing_up], target_chat_id=item_chat_id)
+                            if del_ok:
+                                item["_force_log_forward"] = True
+                                if old_u:
+                                    item["_log_cache_url"] = old_u
+                                existing_up = None
 
             already_done = bool(not item_force_reupload and not is_reordered_item and existing_up)
 
@@ -1307,26 +1418,27 @@ async def start_live_stream_batch(
                 )
 
             try:
-                await process_single_item(
-                    bot=bot,
-                    course_id=course_id,
-                    course_name=course_name,
-                    url_data=item,
-                    save_dir=save_dir,
-                    credit=item_credit,
-                    thumb=thumb,
-                    chat_id=item_chat_id,
-                    counters=counters,
-                    max_retries=DEFAULT_MAX_RETRIES,
-                    progress_cb=update_live_action,
-                    forum_id=forum_id,
-                    force_reupload=item_force_reupload,
-                    log_forum_id=log_forum_id,
-                    use_log_cache=use_log_cache,
-                    scheduled=scheduled,
-                    scheduled_posted_keys=scheduled_posted_keys,
-                    batch_thumb=batch_thumb,
-                )
+                if not already_done:
+                    await process_single_item(
+                        bot=bot,
+                        course_id=course_id,
+                        course_name=course_name,
+                        url_data=item,
+                        save_dir=save_dir,
+                        credit=item_credit,
+                        thumb=thumb,
+                        chat_id=item_chat_id,
+                        counters=counters,
+                        max_retries=DEFAULT_MAX_RETRIES,
+                        progress_cb=update_live_action,
+                        forum_id=forum_id,
+                        force_reupload=item_force_reupload,
+                        log_forum_id=log_forum_id,
+                        use_log_cache=use_log_cache,
+                        scheduled=scheduled,
+                        scheduled_posted_keys=scheduled_posted_keys,
+                        batch_thumb=batch_thumb,
+                    )
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")
             finally:
@@ -1363,31 +1475,22 @@ async def start_live_stream_batch(
                         course_id, item_chat_id, topic_scope_id, after_msg_id=after_mid, before_msg_id=new_mid
                     )
                     if later_docs:
-                        del_msg_ids = [
-                            int(d["group_msg_id"])
-                            for d in later_docs
-                            if str(d.get("group_msg_id", "")).isdigit()
-                        ]
-                        for idx in range(0, len(del_msg_ids), 100):
-                            chunk = del_msg_ids[idx : idx + 100]
-                            try:
-                                await bot.delete_messages(int(item_chat_id), chunk)
-                            except Exception as de:
-                                LOGGER.warning(
-                                    f"Could not delete out-of-order messages in topic {topic_scope_id}: {de}"
-                                )
-                        await db_instance.unmark_uploaded_files_by_ids(
-                            [d["_id"] for d in later_docs if "_id" in d]
-                        )
-                        for d in later_docs:
-                            if d.get("url_key"):
-                                reordered_url_keys.add(d["url_key"])
-                            if d.get("title_key") and d.get("url_key"):
-                                reordered_title_map[(item_chat_str, topic_scope_id, d["title_key"])] = d["url_key"]
-                        LOGGER.info(
-                            f"[Topic Sequence Reorder] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | "
-                            f"Deleted & queued {len(later_docs)} item(s) for log-forward after msg {new_mid}"
-                        )
+                        _, reorder_del_ok = await _delete_stale_topic_docs(later_docs, target_chat_id=item_chat_id)
+                        if reorder_del_ok:
+                            for d in later_docs:
+                                if d.get("url_key"):
+                                    reordered_url_keys.add(d["url_key"])
+                                if d.get("title_key") and d.get("url_key"):
+                                    reordered_title_map[(item_chat_str, topic_scope_id, d["title_key"])] = d["url_key"]
+                            LOGGER.info(
+                                f"[Topic Sequence Reorder] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | "
+                                f"Deleted & queued {len(later_docs)} item(s) for log-forward after msg {new_mid}"
+                            )
+                        else:
+                            LOGGER.warning(
+                                f"[Topic Sequence Reorder Skipped] Batch={course_id} | Chat={item_chat_id} | Topic={topic_scope_id} | "
+                                f"Delete forbidden/failed — skipping re-forward to prevent duplicates"
+                            )
                 if new_mid > 0:
                     topic_last_kept_msg_id[topic_scope_key] = max(
                         topic_last_kept_msg_id.get(topic_scope_key, 0), new_mid

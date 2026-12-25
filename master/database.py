@@ -839,6 +839,16 @@ class Database:
             {"course_id": {"$in": query_ids}, "url_key": clean_u}
         )
 
+    async def get_batch_uploaded_files(self, course_id) -> list[dict]:
+        """Return all uploaded_files rows for course_id (int/str safe), ordered by group_msg_id."""
+        cid_str = str(course_id).strip()
+        query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [course_id]
+        return await (
+            self.uploaded_files.find({"course_id": {"$in": query_ids}})
+            .sort("group_msg_id", 1)
+            .to_list(length=50000)
+        )
+
     async def is_file_uploaded(self, course_id, url: str) -> bool:
         return bool(await self.get_uploaded_file(course_id, url))
 
@@ -854,8 +864,10 @@ class Database:
     ):
         clean_u = str(url).split("?")[0].strip()
         fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
+        cid_str = str(course_id).strip()
+        query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [course_id]
         set_doc = {
-            "course_id": course_id,
+            "course_id": cid_str if cid_str.isdigit() else course_id,
             "url_key": clean_u,
             "chat_id": str(chat_id),
             "forum_id": fid,
@@ -867,11 +879,17 @@ class Database:
             set_doc["title_key"] = str(title_key).strip()
         if file_seq_id is not None and int(file_seq_id) > 0:
             set_doc["file_seq_id"] = int(file_seq_id)
-        await self.uploaded_files.update_one(
-            {"course_id": course_id, "url_key": clean_u},
-            {"$set": set_doc},
-            upsert=True,
+        existing = await self.uploaded_files.find_one(
+            {"course_id": {"$in": query_ids}, "url_key": clean_u}
         )
+        if existing and "_id" in existing:
+            await self.uploaded_files.update_one({"_id": existing["_id"]}, {"$set": set_doc})
+        else:
+            await self.uploaded_files.update_one(
+                {"course_id": set_doc["course_id"], "url_key": clean_u},
+                {"$set": set_doc},
+                upsert=True,
+            )
 
     async def find_uploaded_files_by_title(
         self,
@@ -935,6 +953,16 @@ class Database:
         if not doc_ids:
             return
         await self.uploaded_files.delete_many({"_id": {"$in": list(doc_ids)}})
+
+    async def unmark_uploaded_files_by_msg_ids(self, chat_id, msg_ids: list[int]) -> int:
+        """Remove uploaded_files rows matching Telegram (chat_id, group_msg_id) after Telegram deletion."""
+        clean_ids = sorted({int(m) for m in (msg_ids or []) if str(m).isdigit() and int(m) > 0})
+        if not chat_id or not clean_ids:
+            return 0
+        res = await self.uploaded_files.delete_many(
+            {"chat_id": str(chat_id).strip(), "group_msg_id": {"$in": clean_ids}}
+        )
+        return int(getattr(res, "deleted_count", 0) or 0)
 
     async def save_msg_id(self, url: str, msg_id: int, course_id=None):
         clean_u = str(url).split("?")[0].strip()
