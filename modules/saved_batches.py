@@ -503,15 +503,19 @@ async def prompt_subject_group_id(
     updated = await db_instance.update_batch_subject_group(cid, subject_name, raw_val)
     b = await find_batch_by_cid(cid)
     snames = await get_or_fetch_batch_subjects(uid, cid, b) if b else []
+    active_topics = html.escape(format_topics_label((b or {}).get("selected_subjects")))
+    kb_rows = [[KB("▶️ Upload / Resume Now", callback_data=f"batch_action:resume:{cid}", style="success")]]
+    kb_rows.extend(build_subject_groups_keyboard(cid, snames, updated, page=0).inline_keyboard)
     await edit_ui_message(
         client,
         message,
         f"<blockquote><b>✅ SUBJECT GROUP UPDATED</b></blockquote>\n\n"
         f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📖 <b>Subject:</b> {html.escape(subject_name)}\n"
-        f"📍 <b>Target Group:</b> <code>{html.escape(raw_val)}</code></blockquote>\n\n"
-        f"<i>Ab is subject ke saare naye uploads, Resume, Auto-Upload &amp; Re-Upload isi group me jayenge.</i>",
-        reply_markup=build_subject_groups_keyboard(cid, snames, updated, page=0),
+        f"📍 <b>Target Group:</b> <code>{html.escape(raw_val)}</code>\n"
+        f"🗂 <b>Active Topics:</b> <code>{active_topics}</code></blockquote>\n\n"
+        f"<i>Start karne ke liye neeche <b>▶️ Upload / Resume Now</b> dabayein (ya Auto-Upload ka wait karein).</i>",
+        reply_markup=KM(kb_rows),
     )
 
 
@@ -603,14 +607,19 @@ async def prompt_manual_subject_group(client, message, uid: int, cid: str, defau
     updated = await db_instance.update_batch_subject_group(cid, subj_part, gid_part)
     b = await find_batch_by_cid(cid)
     snames = await get_or_fetch_batch_subjects(uid, cid, b) if b else []
+    active_topics = html.escape(format_topics_label((b or {}).get("selected_subjects")))
+    kb_rows = [[KB("▶️ Upload / Resume Now", callback_data=f"batch_action:resume:{cid}", style="success")]]
+    kb_rows.extend(build_subject_groups_keyboard(cid, snames, updated, page=0).inline_keyboard)
     await edit_ui_message(
         client,
         message,
         f"<blockquote><b>✅ SUBJECT GROUP SAVED</b></blockquote>\n\n"
         f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📖 <b>Subject:</b> {html.escape(subj_part)}\n"
-        f"📍 <b>Target Group:</b> <code>{html.escape(gid_part)}</code></blockquote>",
-        reply_markup=build_subject_groups_keyboard(cid, snames, updated, page=0),
+        f"📍 <b>Target Group:</b> <code>{html.escape(gid_part)}</code>\n"
+        f"🗂 <b>Active Topics:</b> <code>{active_topics}</code></blockquote>\n\n"
+        f"<i>Start karne ke liye neeche <b>▶️ Upload / Resume Now</b> dabayein (ya Auto-Upload ka wait karein).</i>",
+        reply_markup=KM(kb_rows),
     )
 
 

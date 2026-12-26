@@ -712,6 +712,7 @@ async def _emit_course_test_entry(
     series_id: str = "",
     series_title: str = "",
     series_thumb: str = "",
+    subject_groups=None,
 ) -> int:
     """Resolve and queue a test/quiz (HTML + any attached PDF) from the batch's Tests/Quizzes tab."""
     if not isinstance(t, dict):
@@ -739,7 +740,18 @@ async def _emit_course_test_entry(
         allow_all_tests = bool(selected_norm & {"tests & quizzes", "tests", "test", "quizzes", "quiz"})
         clean_st = " ".join(str(series_title or "").split()).casefold()
         series_selected = bool(from_linked_series and clean_st and clean_st in selected_norm)
-        if not allow_all_tests and not series_selected:
+        sg_routed = False
+        if subject_groups and hasattr(ext, "db_instance"):
+            sg_routed = (
+                ext.db_instance.resolve_subject_group(
+                    subject_groups,
+                    t_subj or clean_st or "Tests & Quizzes",
+                    None,
+                    fallback_names=(clean_st, t_topic),
+                )
+                is not None
+            )
+        if not allow_all_tests and not series_selected and not sg_routed:
             subj_match = bool(t_subj and t_subj.casefold() in selected_norm)
             topic_match = bool(t_topic and t_topic.casefold() in selected_norm)
             title_match = bool(not t_subj and title and any(s in title.casefold() for s in selected_norm))
@@ -867,6 +879,7 @@ async def _scan_course_level_quizzes(
     stats: dict,
     stop_check=None,
     selected_subjects=None,
+    subject_groups=None,
 ):
     """Scan course-level Tests tab (Test Series + live tests + quizzes) and emit HTML quizzes & PDFs."""
     if stop_check and stop_check():
@@ -943,7 +956,7 @@ async def _scan_course_level_quizzes(
             if _looks_like_direct_test_item(entry):
                 await _emit_course_test_entry(
                     session, api_base, batch_id, headers, token, userid, queue, stats,
-                    entry, default_kind="test", selected_norm=selected_norm,
+                    entry, default_kind="test", selected_norm=selected_norm, subject_groups=subject_groups,
                 )
             else:
                 ts_id = _is_valid_quiz_ref_val(
@@ -999,7 +1012,12 @@ async def _scan_course_level_quizzes(
             ts_cf = ts_title.casefold()
             id_match = str(ts_id).casefold() in selected_norm
             title_match = bool(ts_cf and (ts_cf in selected_norm or any(s in ts_cf for s in selected_norm)))
-            if ts_cf and not title_match and not id_match:
+            sg_ts_match = bool(
+                subject_groups
+                and hasattr(ext, "db_instance")
+                and ext.db_instance.resolve_subject_group(subject_groups, ts_title, None, fallback_names=("Tests & Quizzes",)) is not None
+            )
+            if ts_cf and not title_match and not id_match and not sg_ts_match:
                 LOGGER.info(f"[Course Test Series Skipped] Unselected series '{ts_title}' (id={ts_id})")
                 continue
         ts_test_rows = await _fetch_first_valid_list(
@@ -1064,6 +1082,7 @@ async def _scan_course_level_quizzes(
                 session, api_base, batch_id, headers, token, userid, queue, stats,
                 t, default_kind="test", selected_norm=selected_norm,
                 from_linked_series=True, series_id=ts_id, series_title=ts_title, series_thumb=ts_thumb,
+                subject_groups=subject_groups,
             )
 
     # 4. Scan direct course-level quiz & test endpoints
@@ -1118,7 +1137,7 @@ async def _scan_course_level_quizzes(
                     continue
                 queued_from_ep += await _emit_course_test_entry(
                     session, api_base, batch_id, headers, token, userid, queue, stats,
-                    t, default_kind=default_kind, selected_norm=selected_norm,
+                    t, default_kind=default_kind, selected_norm=selected_norm, subject_groups=subject_groups,
                 )
             if queued_from_ep > 0:
                 break

@@ -847,7 +847,17 @@ async def start_live_stream_batch(
     chat_id = data.get("group_id", "")
     user_id = data.get("user_id", "")
     resolution = str(data.get("resolution") or "best")
-    selected_subjects = data.get("selected_subjects") or None
+    subject_groups_data = data.get("subject_groups") or []
+    raw_sel = list(data.get("selected_subjects") or [])
+    if raw_sel:
+        sel_cf = {" ".join(str(x).split()).strip().casefold() for x in raw_sel if str(x).strip()}
+        for mk, (disp, _) in db_instance.normalize_subject_groups_map(subject_groups_data).items():
+            if mk not in sel_cf:
+                raw_sel.append(disp)
+                sel_cf.add(mk)
+        selected_subjects = raw_sel
+    else:
+        selected_subjects = None
     log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
     start_time = time.time()
 
@@ -989,6 +999,7 @@ async def start_live_stream_batch(
                 stop_check=lambda: is_batch_stopped(batch_key),
                 selected_subjects=selected_subjects,
                 resolution=resolution,
+                subject_groups=subject_groups_data,
             )
         except RateLimitError as rle:
             err_card = (
@@ -1006,6 +1017,7 @@ async def start_live_stream_batch(
                         pass
         except Exception as e:
             LOGGER.error(f"Producer stream error: {e}")
+            await queue.put(None)
 
     async def _repost_bottom_card(old_msg, text: str, thread_id: int | None = None, target_chat_id=None):
         if old_msg:
@@ -1236,6 +1248,10 @@ async def start_live_stream_batch(
                 else chat_id
             )
             item_chat_str = str(item_chat_id)
+            if item_chat_str != str(chat_id):
+                LOGGER.info(
+                    f"[Subject Group Route] Batch={course_id} | Subject='{subj}' | Chapter='{chap}' -> Chat={item_chat_str}"
+                )
             if item_chat_str not in touched_chat_ids:
                 touched_chat_ids.append(item_chat_str)
 

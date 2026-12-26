@@ -2374,6 +2374,18 @@ async def _collect_folder_items_recursive(
     return collected
 
 
+def _is_subject_selected(subject_name: str, selected_norm: set[str], subject_groups=None) -> bool:
+    """Return True if subject_name passes selected_subjects filter or is explicitly routed in subject_groups."""
+    if not selected_norm:
+        return True
+    clean_cf = " ".join(str(subject_name or "").split()).strip().casefold()
+    if clean_cf in selected_norm:
+        return True
+    if subject_groups and db_instance.resolve_subject_group(subject_groups, subject_name, None) is not None:
+        return True
+    return False
+
+
 async def _crawl_folder_tree(
     session,
     api_base: str,
@@ -2390,6 +2402,7 @@ async def _crawl_folder_tree(
     resolution: str = "best",
     folder_thumb: str = "",
     selected_subjects=None,
+    subject_groups=None,
 ):
     """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
     if stop_check and stop_check():
@@ -2436,7 +2449,7 @@ async def _crawl_folder_tree(
         if str(x).strip()
     }
 
-    if files and (not selected_norm or (root_folder_name and " ".join(root_folder_name.split()).casefold() in selected_norm)):
+    if files and (not selected_norm or (root_folder_name and _is_subject_selected(root_folder_name, selected_norm, subject_groups))):
         sub_trail = [f for f in folder_trail if f.lower() != root_folder_name.lower()]
         caption_chapter = " ▸ ".join(sub_trail) if sub_trail else root_folder_name
         primary_chap = _pick_smart_forum_chapter(
@@ -2475,7 +2488,7 @@ async def _crawl_folder_tree(
 
         cur_folder_thumb = extract_topic_thumbnail(folder) or folder_thumb
         if not root_folder_name:
-            if selected_norm and fname.casefold() not in selected_norm:
+            if selected_norm and not _is_subject_selected(fname, selected_norm, subject_groups):
                 continue
             await _crawl_folder_tree(
                 session,
@@ -2493,6 +2506,7 @@ async def _crawl_folder_tree(
                 resolution=resolution,
                 folder_thumb=cur_folder_thumb,
                 selected_subjects=selected_subjects,
+                subject_groups=subject_groups,
             )
         else:
             primary_chap = _pick_smart_forum_chapter(root_folder_name, fname)
@@ -2520,7 +2534,16 @@ async def _crawl_folder_tree(
 
 
 async def stream_batch_apnaex_logic(
-    batch_id, api_base, token, userid, queue: asyncio.Queue, stats: dict, stop_check=None, selected_subjects=None, resolution: str = "best"
+    batch_id,
+    api_base,
+    token,
+    userid,
+    queue: asyncio.Queue,
+    stats: dict,
+    stop_check=None,
+    selected_subjects=None,
+    resolution: str = "best",
+    subject_groups=None,
 ):
     headers = {
         "Client-Service": "Appx",
@@ -2557,9 +2580,10 @@ async def stream_batch_apnaex_logic(
                     stop_check,
                     resolution=resolution,
                     selected_subjects=selected_subjects,
+                    subject_groups=subject_groups,
                 )
                 await _scan_course_level_quizzes(
-                    session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects
+                    session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects, subject_groups=subject_groups
                 )
                 return
 
@@ -2576,7 +2600,7 @@ async def stream_batch_apnaex_logic(
                 si = subject.get("subjectid")
                 sn = " ".join(str(subject.get("subject_name") or "General").split())
                 subj_thumb = extract_topic_thumbnail(subject)
-                if selected_norm and sn.casefold() not in selected_norm:
+                if selected_norm and not _is_subject_selected(sn, selected_norm, subject_groups):
                     continue
 
                 topics_url = f"{api_base}/get/alltopicfrmlivecourseclass?courseid={batch_id}&subjectid={si}&start=-1"
@@ -2672,7 +2696,7 @@ async def stream_batch_apnaex_logic(
                             )
 
             await _scan_course_level_quizzes(
-                session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects
+                session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects, subject_groups=subject_groups
             )
     except RateLimitError as rle:
         stats["rate_limited"] = str(rle)
@@ -3339,6 +3363,7 @@ async def add_batch(bot, m, api, app_name):
         # ==========================================
         course_id = bid
         force_reupload = False
+        route_only_subjects = False
         existing_raw = await db_instance.get_batch(course_id)
         existing = (
             existing_raw
@@ -3390,19 +3415,31 @@ async def add_batch(bot, m, api, app_name):
                     return
                 force_reupload = b_choice == "bmode:reupload"
             else:
-                # CASE B: NEW GROUP DETECTED -> REQUIRE CONFIRMATION
-                case_b_text = (
-                    f"<blockquote><b>🆕 NEW TARGET GROUP DETECTED</b></blockquote>\n\n"
-                    f"<blockquote>📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
-                    f"📌 <b>Previous:</b> <code>{saved_group or 'N/A'}</code>\n"
-                    f"🎯 <b>New Target:</b> <code>{current_group}</code></blockquote>\n\n"
-                    f"<i>Confirm uploading the entire batch from start to end into this new group?</i>"
-                )
-                kb_b = KM(
+                # CASE B: NEW GROUP DETECTED -> ALLOW ROUTING SELECTED SUBJECT(S) ONLY OR MOVING FULL BATCH
+                kb_b_rows = []
+                route_note = ""
+                if selected_subjects:
+                    sel_preview = ", ".join(html.escape(str(s)[:24]) for s in selected_subjects[:3])
+                    if len(selected_subjects) > 3:
+                        sel_preview += f" (+{len(selected_subjects) - 3})"
+                    kb_b_rows.append(
+                        [
+                            KB(
+                                "📍 Route Selected Subject(s) Here Only",
+                                callback_data="bmode:route_subjects",
+                                style="primary",
+                            )
+                        ]
+                    )
+                    route_note = (
+                        f"\n\n<i>💡 <b>Route Selected Subject(s):</b> Default group <code>{saved_group or 'N/A'}</code> wahi rahega "
+                        f"aur sirf <b>{sel_preview}</b> is naye group me jayenge.</i>"
+                    )
+                kb_b_rows.extend(
                     [
                         [
                             KB(
-                                "✅ Yes, Upload Full Batch Here",
+                                "✅ Move Full Batch Here",
                                 callback_data="bmode:newgroup_yes",
                                 style="success",
                             )
@@ -3410,7 +3447,14 @@ async def add_batch(bot, m, api, app_name):
                         [KB("❌ Cancel", callback_data="bmode:cancel", style="danger")],
                     ]
                 )
-                await edit_ui_message(bot, editable1, case_b_text, reply_markup=kb_b)
+                case_b_text = (
+                    f"<blockquote><b>🆕 NEW TARGET GROUP DETECTED</b></blockquote>\n\n"
+                    f"<blockquote>📚 <b>Batch:</b> {html.escape(str(batch_name))} (<code>{course_id}</code>)\n"
+                    f"📌 <b>Previous:</b> <code>{saved_group or 'N/A'}</code>\n"
+                    f"🎯 <b>New Target:</b> <code>{current_group}</code></blockquote>\n\n"
+                    f"<i>Choose whether to route only the selected subject(s) here or move the full batch:{route_note}</i>"
+                )
+                await edit_ui_message(bot, editable1, case_b_text, reply_markup=KM(kb_b_rows))
                 b_choice = await _wait_for_button_click(
                     bot, chat_id, editable1.id, ("bmode:",), timeout=180
                 )
@@ -3419,25 +3463,33 @@ async def add_batch(bot, m, api, app_name):
                         "<blockquote><b>❌ NEW GROUP UPLOAD CANCELLED</b></blockquote>"
                     )
                     return
-                force_reupload = True
+                if b_choice == "bmode:route_subjects":
+                    route_only_subjects = True
+                    force_reupload = False
+                else:
+                    force_reupload = True
 
-        await db_instance.add_batch(
-            user_id=chat_id,
-            course_id=course_id,
-            api=api,
-            token=clean_token,
-            select=batch_name,
-            time=time,
-            group_id=group_id,
-            length=0,
-            credit=credit,
-            filename=file_credit,
-            thumb=thumb,
-            selected_subjects=selected_subjects,
-            resolution=resolution,
-            batch_thumb=batch_thumb,
-            userid=str(userid or ""),
-        )
+        if route_only_subjects:
+            for sel_subj in selected_subjects:
+                await db_instance.update_batch_subject_group(course_id, sel_subj, group_id)
+        else:
+            await db_instance.add_batch(
+                user_id=chat_id,
+                course_id=course_id,
+                api=api,
+                token=clean_token,
+                select=batch_name,
+                time=time,
+                group_id=group_id,
+                length=0,
+                credit=credit,
+                filename=file_credit,
+                thumb=thumb,
+                selected_subjects=selected_subjects,
+                resolution=resolution,
+                batch_thumb=batch_thumb,
+                userid=str(userid or ""),
+            )
         await schedule_or_reschedule_batch(bot, course_id)
 
         # Clean up batch listing messages in PM
@@ -3449,18 +3501,31 @@ async def add_batch(bot, m, api, app_name):
         credit_display = format_credit_display(credit or "", fallback_label="Your Telegram Name")
 
         res_label = "Best (Auto)" if resolution == "best" else f"{resolution}p"
-        await editable1.edit_text(
-            msg.CONFIRM_CONFIG.format(
-                html.escape(str(app_name)),
-                html.escape(str(course_id)),
-                html.escape(str(batch_name)),
-                html.escape(str(group_id)),
-                html.escape(str(res_label)),
-                html.escape(str(time or "Not Set")),
-                credit_display,
-            ),
-            disable_web_page_preview=True,
-        )
+        if route_only_subjects:
+            routed_list = ", ".join(html.escape(str(s)) for s in selected_subjects)
+            await editable1.edit_text(
+                f"<blockquote><b>✅ SUBJECT GROUP ROUTING SAVED</b></blockquote>\n\n"
+                f"<blockquote>📱 <b>App:</b> {html.escape(str(app_name))}\n"
+                f"🆔 <b>Batch ID:</b> <code>{html.escape(str(course_id))}</code>\n"
+                f"📚 <b>Batch:</b> {html.escape(str(batch_name))}\n"
+                f"🏠 <b>Default Group:</b> <code>{html.escape(str(existing.get('group_id') or 'N/A'))}</code>\n"
+                f"📍 <b>Routed Subject(s):</b> <b>{routed_list}</b> → <code>{html.escape(str(group_id))}</code></blockquote>\n\n"
+                f"🚀 <i>Launching sync to upload routed subject(s)...</i>",
+                disable_web_page_preview=True,
+            )
+        else:
+            await editable1.edit_text(
+                msg.CONFIRM_CONFIG.format(
+                    html.escape(str(app_name)),
+                    html.escape(str(course_id)),
+                    html.escape(str(batch_name)),
+                    html.escape(str(group_id)),
+                    html.escape(str(res_label)),
+                    html.escape(str(time or "Not Set")),
+                    credit_display,
+                ),
+                disable_web_page_preview=True,
+            )
 
         mode_heading = (
             "♻️ FULL RE-UPLOAD"
