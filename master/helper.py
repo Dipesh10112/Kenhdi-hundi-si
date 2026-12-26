@@ -786,20 +786,104 @@ async def _download_from_hits(
     return None, last_err
 
 
-async def download_video(url, name, save_dir, credit=None, progress_cb=None, resolution="best", api_base="", cookie=""):
+def _format_short_dl_error(raw_err: str) -> str:
+    """Turn raw downloader error text into a concise, token-free alert reason."""
+    txt = " ".join(str(raw_err or "").split()).strip()
+    if not txt:
+        return ""
+    low = txt.lower()
+    if "hls key missing" in low:
+        return txt[:200]
+    if "this video is drm protected" in low or "drm protected" in low:
+        return "DRM protected stream (no direct playable URL)"
+    if "only web-player wrapper" in low:
+        return "Only web-player wrapper URL (no direct stream)"
+    m_http = re.search(r"http(?:\s+error)?\s*(4\d{2}|5\d{2})", txt, re.I)
+    if m_http:
+        code = m_http.group(1)
+        labels = {
+            "401": "Unauthorized",
+            "403": "Forbidden",
+            "404": "Not Found",
+            "410": "Gone",
+            "429": "Rate Limited",
+            "500": "Server Error",
+            "502": "Bad Gateway",
+            "503": "Unavailable",
+            "504": "Gateway Timeout",
+        }
+        suffix = f" {labels[code]}" if code in labels else ""
+        return f"HTTP {code}{suffix}"
+    # Strip query strings (signed tokens) before returning fallback text
+    cleaned = re.sub(r"\?[^\s]+", "", txt)
+    return cleaned[:180]
+
+
+def _url_dedup_sig(u: str) -> str:
+    """Normalize a stream URL to (host, path) so duplicate mirrors with different query tokens run only once."""
+    lu = str(u or "").strip()
+    if "youtube.com" in lu.lower() or "youtu.be" in lu.lower():
+        return lu
+    try:
+        p = urlparse(lu)
+        return f"{p.netloc.lower()}{p.path}" if p.netloc else lu.split("?", 1)[0]
+    except Exception:
+        return lu.split("?", 1)[0]
+
+
+async def download_video(
+    url,
+    name,
+    save_dir,
+    credit=None,
+    progress_cb=None,
+    resolution="best",
+    api_base="",
+    cookie="",
+    error_out: dict | None = None,
+):
     try:
         video_name = await sanitize_name(name)
         os.makedirs(save_dir, exist_ok=True)
         output_path = os.path.join(save_dir, f"{video_name}.mkv")
 
-        # Support multiple fallback URLs separated by '||'
-        raw_url_list = [u.strip() for u in str(url).split("||") if u.strip()]
+        def _set_err(msg_txt: str):
+            if error_out is not None and msg_txt:
+                error_out["error"] = _format_short_dl_error(msg_txt)
+
+        # Support multiple fallback URLs separated by '||' (deduplicated by host+path)
+        raw_url_list: list[str] = []
+        seen_raw_sigs: set[str] = set()
+        for entry in str(url).split("||"):
+            u = entry.strip()
+            if not u:
+                continue
+            is_yt_entry = "youtube.com" in u.lower() or "youtu.be" in u.lower()
+            c_part = u if is_yt_entry else (u.split("*", 1)[0] if "*" in u else u)
+            sig = _url_dedup_sig(c_part)
+            if sig in seen_raw_sigs:
+                continue
+            seen_raw_sigs.add(sig)
+            raw_url_list.append(u)
         if not raw_url_list:
+            _set_err("Empty video URL")
             return None
 
         last_err = ""
+        best_err = ""
         attempted_fast_urls: set[str] = set()
-        failed_key_dirs: set[str] = set()
+        probed_sigs: set[str] = set()
+
+        def _record_err(err_txt: str):
+            nonlocal last_err, best_err
+            if not err_txt:
+                return
+            last_err = err_txt
+            low = err_txt.lower()
+            if "hls key missing" in low or "drm protected" in low:
+                best_err = err_txt
+            elif not best_err:
+                best_err = err_txt
 
         def _is_web_player_wrapper(u: str) -> bool:
             lu = str(u or "").lower()
@@ -816,11 +900,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 )
             )
 
-        def _hls_root_dir(u: str) -> str:
-            d = urlparse(u).path.rsplit("/", 1)[0]
-            return re.sub(r"/(?:1080p|720p|480p|360p|240p|144p)$", "", d, flags=re.I)
-
-        # Fast-path: probe each fallback entry's direct URL first before exhausting 32 mirror mutations on entry #0
+        # Fast-path: probe each unique fallback entry's direct URL first before expanding mirror mutations
         if len(raw_url_list) > 1:
             for raw_url in raw_url_list:
                 is_yt = ("youtube.com" in raw_url or "youtu.be" in raw_url)
@@ -829,11 +909,12 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 c_url, d_key = (raw_url.split("*", 1) if "*" in raw_url else (raw_url, ""))
                 if _is_web_player_wrapper(c_url):
                     if not last_err:
-                        last_err = "Only web-player wrapper URL (no direct stream)"
+                        _record_err("Only web-player wrapper URL (no direct stream)")
                     continue
                 attempted_fast_urls.add(c_url)
+                probed_sigs.add(_url_dedup_sig(c_url))
                 h_profs = _build_classx_header_profiles(c_url, api_base=api_base, cookie=cookie)
-                fast_hits, _ = await _verify_working_candidate_urls([c_url], h_profs)
+                fast_hits, fast_status = await _verify_working_candidate_urls([c_url], h_profs)
                 if fast_hits:
                     downloaded, err = await _download_from_hits(
                         fast_hits, save_dir, video_name, output_path,
@@ -841,7 +922,9 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                     )
                     if downloaded:
                         return downloaded
-                    last_err = err
+                    _record_err(err)
+                else:
+                    _record_err(f"{fast_status} on {c_url[:160]}")
 
         probed_candidates: set[str] = set(attempted_fast_urls)
 
@@ -855,7 +938,7 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
 
             if _is_web_player_wrapper(clean_url):
                 if not last_err:
-                    last_err = "Only web-player wrapper URL (no direct stream)"
+                    _record_err("Only web-player wrapper URL (no direct stream)")
                 continue
 
             header_profiles = _build_classx_header_profiles(clean_url, api_base=api_base, cookie=cookie)
@@ -864,16 +947,19 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
                 h_dict, h_str, ref = header_profiles[0]
                 verified_hits = [(clean_url, h_dict, h_str, ref)]
             else:
-                raw_candidates = [
-                    u for u in _generate_candidate_urls(clean_url, resolution=resolution)
-                    if u not in probed_candidates
-                ]
-                probed_candidates.update(raw_candidates)
+                raw_candidates = []
+                for u in _generate_candidate_urls(clean_url, resolution=resolution):
+                    sig = _url_dedup_sig(u)
+                    if u in probed_candidates or sig in probed_sigs:
+                        continue
+                    probed_candidates.add(u)
+                    probed_sigs.add(sig)
+                    raw_candidates.append(u)
                 if not raw_candidates:
                     continue
                 verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)
                 if not verified_hits:
-                    last_err = f"{probe_status} on {clean_url[:160]}"
+                    _record_err(f"{probe_status} on {clean_url[:160]}")
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
                     # If blocked by non-404 (e.g. 403/timeout/TLS), still attempt mobile ffmpeg/yt-dlp on primary URL
                     if "404" not in probe_status and not clean_url.split("?", 1)[0].lower().endswith(".mpd"):
@@ -888,11 +974,15 @@ async def download_video(url, name, save_dir, credit=None, progress_cb=None, res
             )
             if downloaded:
                 return downloaded
-            last_err = err
+            _record_err(err)
 
-        LOGGER.error(f"All downloaders failed for {video_name} | Last Error: {last_err}")
+        final_err = best_err or last_err
+        _set_err(final_err)
+        LOGGER.error(f"All downloaders failed for {video_name} | Last Error: {final_err}")
         return None
     except Exception as e:
+        if error_out is not None:
+            error_out["error"] = _format_short_dl_error(f"{type(e).__name__}: {e}")
         LOGGER.error(f"Download error: {e}")
         return None
 

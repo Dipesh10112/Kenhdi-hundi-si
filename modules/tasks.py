@@ -63,6 +63,7 @@ from modules.forum_topics import (  # noqa: F401
     _ensure_topic_header_text,
     _ensure_topic_thumbnail,
     _get_chat_username,
+    _get_or_create_error_log_topic,
     _get_or_create_forum_topic,
     _get_or_create_log_batch_topic,
     _notify_failed_file,
@@ -380,6 +381,9 @@ async def process_single_item(
                 reason=f"Could not create Forum Topic '{forum_title}'",
                 url_preview=url_data.get("url", ""),
                 log_forum_id=log_forum_id,
+                course_name=course_name,
+                subject_name=subjectname,
+                topic_name=forum_title,
             )
             return False
 
@@ -472,6 +476,9 @@ async def process_single_item(
                 url_preview=str(url),
                 silent_on_reupload=force_reupload,
                 log_forum_id=log_forum_id,
+                course_name=course_name,
+                subject_name=subjectname,
+                topic_name=display_topic,
             )
             return False
 
@@ -594,6 +601,7 @@ async def process_single_item(
                 await progress_cb(f"⬇️ <b>Video{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
 
             try:
+                dl_err_meta: dict = {}
                 filename = await helper.download_video(
                     url,
                     name,
@@ -603,6 +611,7 @@ async def process_single_item(
                     resolution=resolution,
                     api_base=url_data.get("api_base", ""),
                     cookie=url_data.get("cookie", ""),
+                    error_out=dl_err_meta,
                 )
                 if is_batch_stopped(course_id):
                     return False
@@ -660,7 +669,8 @@ async def process_single_item(
                         return True
                     fail_reason = "Telegram video upload returned None"
                 else:
-                    fail_reason = "download_video returned empty or missing file"
+                    detail = str(dl_err_meta.get("error") or "").strip()
+                    fail_reason = detail if detail else "download_video returned empty or missing file"
             except Exception as ve:
                 fail_reason = f"{type(ve).__name__}: {ve}"
                 if "429" in fail_reason or "Too Many Requests" in fail_reason:
@@ -832,6 +842,9 @@ async def process_single_item(
             url_preview=url_data.get("url", ""),
             silent_on_reupload=force_reupload,
             log_forum_id=log_forum_id,
+            course_name=course_name,
+            subject_name=subjectname,
+            topic_name=display_topic,
         )
     return False
 

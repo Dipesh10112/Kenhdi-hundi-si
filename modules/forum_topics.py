@@ -427,6 +427,19 @@ async def _copy_to_log_group(bot, prog, primary_url: str, log_forum_id: int | No
                 pass
 
 
+ERROR_LOG_TOPIC_TITLE = "ERROR LINKS"
+
+
+async def _get_or_create_error_log_topic(bot) -> int | None:
+    """Create or reuse the dedicated 'ERROR LINKS' Forum Topic inside LOG_GROUP_ID / LOG_CHANNEL."""
+    log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+    if not log_chat:
+        return None
+    if not await _chat_supports_topics(bot, log_chat):
+        return None
+    return await _get_or_create_forum_topic(bot, log_chat, ERROR_LOG_TOPIC_TITLE)
+
+
 async def _notify_failed_file(
     bot,
     course_id,
@@ -435,30 +448,67 @@ async def _notify_failed_file(
     url_preview="",
     silent_on_reupload: bool = False,
     log_forum_id: int | None = None,
+    course_name: str = "",
+    subject_name: str = "",
+    topic_name: str = "",
 ):
     if silent_on_reupload:
         LOGGER.info(f"[Reupload Filtered Broken Link] Batch={course_id} | {name} | {reason}")
         return
 
-    safe_name = html.escape(str(name)[:60])
-    safe_reason = html.escape(str(reason)[:150])
-    primary_preview = str(url_preview).split("||")[0] if url_preview else "N/A"
-    safe_url = html.escape(primary_preview[:85])
+    safe_name = html.escape(str(name)[:80])
+    safe_reason = html.escape(str(reason)[:200])
+    raw_primary = str(url_preview).split("||")[0].strip() if url_preview else ""
+    clean_primary = raw_primary.split("?", 1)[0] if raw_primary else "N/A"
+    safe_url = html.escape(clean_primary[:140])
+
+    meta_lines = [f"🆔 <b>Batch ID:</b> <code>{html.escape(str(course_id))}</code>"]
+    if str(course_name or "").strip():
+        meta_lines.append(f"📚 <b>Batch:</b> {html.escape(str(course_name).strip()[:70])}")
+    if str(subject_name or "").strip():
+        meta_lines.append(f"📖 <b>Subject:</b> {html.escape(str(subject_name).strip()[:60])}")
+    if str(topic_name or "").strip():
+        meta_lines.append(f"📂 <b>Topic:</b> {html.escape(str(topic_name).strip()[:60])}")
+    meta_lines.extend(
+        [
+            f"📄 <b>File:</b> <code>{safe_name}</code>",
+            f"❌ <b>Reason:</b> {safe_reason}",
+            f"🔗 <b>URL:</b> <code>{safe_url}</code>",
+        ]
+    )
 
     alert_text = (
-        f"<blockquote><b>⚠️ FILE SKIPPED (AFTER AUTO-RETRY)</b></blockquote>\n\n"
-        f"<blockquote>🆔 <b>Batch ID:</b> <code>{course_id}</code>\n"
-        f"📄 <b>File:</b> <code>{safe_name}</code>\n"
-        f"❌ <b>Reason:</b> {safe_reason}\n"
-        f"🔗 <b>URL:</b> <code>{safe_url}</code></blockquote>"
+        "<blockquote><b>⚠️ FILE SKIPPED (AFTER AUTO-RETRY)</b></blockquote>\n\n"
+        "<blockquote>" + "\n".join(meta_lines) + "</blockquote>"
     )
-    LOGGER.warning(f"[Skipped] Batch={course_id} | {name} | {reason} | URL={primary_preview[:85]}")
+    LOGGER.warning(f"[Skipped] Batch={course_id} | {name} | {reason} | URL={clean_primary[:95]}")
     try:
-        log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
-        if log_chat:
-            send_kwargs = {}
-            if log_forum_id and int(log_forum_id) > 1:
-                send_kwargs["message_thread_id"] = int(log_forum_id)
-            await bot.send_message(int(log_chat), alert_text, **send_kwargs)
-    except Exception:
-        pass
+        raw_log_chat = getattr(Config, "LOG_GROUP_ID", None) or getattr(Config, "LOG_CHANNEL", None)
+        if not raw_log_chat:
+            return
+        log_chat_id = int(str(raw_log_chat).strip())
+        err_topic_id = await _get_or_create_error_log_topic(bot)
+        send_kwargs = {}
+        if err_topic_id and int(err_topic_id) > 1:
+            send_kwargs["message_thread_id"] = int(err_topic_id)
+        try:
+            await bot.send_message(log_chat_id, alert_text, **send_kwargs)
+        except Exception as send_err:
+            err_low = str(send_err or "").lower()
+            if err_topic_id and any(k in err_low for k in ("thread", "topic", "deleted", "closed")):
+                cache_key = f"{log_chat_id}:{ERROR_LOG_TOPIC_TITLE.lower()}"
+                TOPIC_MEM_CACHE.pop(cache_key, None)
+                try:
+                    res = await bot.create_forum_topic(log_chat_id, ERROR_LOG_TOPIC_TITLE)
+                    new_tid = int(res.id)
+                    TOPIC_MEM_CACHE[cache_key] = new_tid
+                    await db_instance.save_topic(log_chat_id, ERROR_LOG_TOPIC_TITLE, new_tid)
+                    await bot.send_message(log_chat_id, alert_text, message_thread_id=new_tid)
+                    return
+                except Exception as re_err:
+                    LOGGER.warning(f"[Error Log Topic Recreate Failed] chat={log_chat_id}: {re_err}")
+                await bot.send_message(log_chat_id, alert_text)
+            elif err_topic_id:
+                await bot.send_message(log_chat_id, alert_text)
+    except Exception as outer_err:
+        LOGGER.warning(f"[Error Log Send Failed] {outer_err}")
