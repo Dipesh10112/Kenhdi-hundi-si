@@ -624,22 +624,16 @@ async def process_single_item(
                     _app_vthumb = str(url_data.get("thumbnail") or "").strip()
                     if _app_vthumb.lower() in {"", "no", "none", "null", "0"}:
                         _app_vthumb = ""
-                    _app_tthumb = str(url_data.get("topicThumbnail") or "").strip()
-                    if _app_tthumb.lower() in {"", "no", "none", "null", "0"}:
-                        _app_tthumb = ""
-                    _app_bthumb = str(batch_thumb or "").strip()
-                    if _app_bthumb.lower() in {"", "no", "none", "null", "0"}:
-                        _app_bthumb = ""
                     if _thumb_lower in {"off", "__off__", "without"}:
                         effective_video_thumb = "__OFF__"
                         video_fallback_thumbs = ()
                     elif _thumb_lower not in {"", "no", "none", "null"}:
                         effective_video_thumb = thumb
-                        video_fallback_thumbs = tuple(x for x in (_app_vthumb, _app_tthumb, _app_bthumb) if x)
+                        video_fallback_thumbs = (_app_vthumb,) if _app_vthumb else ()
                     else:
-                        ordered_app = [x for x in (_app_vthumb, _app_tthumb, _app_bthumb) if x]
-                        effective_video_thumb = ordered_app[0] if ordered_app else None
-                        video_fallback_thumbs = tuple(ordered_app[1:])
+                        # Use ONLY the video's own app thumbnail (never topic/batch thumbnail); else ffmpeg video frame.
+                        effective_video_thumb = _app_vthumb or None
+                        video_fallback_thumbs = ()
                     sent_msg = await helper.send_vid(
                         bot,
                         primary_url,

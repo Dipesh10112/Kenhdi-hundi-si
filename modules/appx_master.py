@@ -1504,6 +1504,46 @@ async def resolve_single_video_url(
     )
     if _has_active_non_drm(collected_urls) and not only_legacy_mp4:
         res_str = "||".join(collected_urls[:8])
+        if (
+            video_id
+            and api_base
+            and extra_meta is not None
+            and not extra_meta.get("thumbnail")
+            and not extra_meta.get("_quiz_probe_only")
+        ):
+            item_ytflag = 1 if (isinstance(item_data, dict) and str(item_data.get("ytFlag", "0")).strip() == "1") else 0
+            fwc_order = (0, 1) if (isinstance(item_data, dict) and item_data.get("_subject_id")) else (1, 0)
+            sup_th = _SUPPRESS_404_LOG.set(True)
+            try:
+                for fwc in fwc_order:
+                    vid_api = (
+                        f"{api_base}/get/fetchVideoDetailsById"
+                        f"?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course={fwc}"
+                    )
+                    try:
+                        vid_res = await fetch(session, vid_api, headers)
+                    except RateLimitError:
+                        raise
+                    except Exception:
+                        break
+                    if not isinstance(vid_res, dict):
+                        continue
+                    vid_data = vid_res.get("data", {})
+                    if isinstance(vid_data, list) and vid_data:
+                        vid_data = vid_data[0]
+                    if isinstance(vid_data, dict) and vid_data:
+                        if not extra_meta.get("cookie"):
+                            c_hdr = _extract_cookie_header(vid_data)
+                            if c_hdr:
+                                extra_meta["cookie"] = c_hdr
+                        v_thumb = extract_video_thumbnail(vid_data)
+                        if v_thumb:
+                            extra_meta["thumbnail"] = v_thumb
+                            LOGGER.info(f"[VideoThumb Fetched] id={video_id} -> {v_thumb[:90]}")
+                        break
+            finally:
+                _SUPPRESS_404_LOG.reset(sup_th)
+
         has_thumb = bool(extra_meta and extra_meta.get("thumbnail"))
         if not has_thumb and isinstance(item_data, dict):
             img_keys = {k: str(item_data.get(k))[:60] for k in item_data if any(w in k.lower() for w in ("thumb", "img", "image", "poster", "pic", "photo", "cover"))}
