@@ -947,7 +947,7 @@ async def _video_dimensions(video) -> tuple[int, int]:
     return 0, 0
 
 
-async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None):
+async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None, fallback_thumbs=()):
     thumb = None
     try:
         frame_only = str(thumbs or "").strip().lower() in {"off", "__off__", "without"}
@@ -955,8 +955,8 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
             # Skip custom/app thumbnail images, but extract a video frame so Telegram shows a proper preview.
             thumb = await thumbnail_gen(None, filename, bot=bot)
             LOGGER.info(f"[Video Thumb Preview] {name[:40]} | mode=without_thumbnail (video frame)")
-        elif thumbs:
-            thumb = await thumbnail_gen(thumbs, filename, bot=bot)
+        elif thumbs or fallback_thumbs:
+            thumb = await thumbnail_gen(thumbs, filename, bot=bot, fallback_thumbs=fallback_thumbs)
         else:
             thumb = await thumbnail_gen(None, filename, bot=bot)
 

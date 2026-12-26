@@ -55,21 +55,35 @@ def _fit_tg_thumb(image_path: str, max_bytes: int = 190 * 1024) -> bool:
 
 
 async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
-    """Download a remote image (via aiohttp/wget) and normalize it as a valid RGB JPEG."""
+    """Download a remote image (via aiohttp/cloudscraper/wget) and normalize it as a valid RGB JPEG."""
     try:
+        clean_url = str(image_url or "").strip()
+        if clean_url.startswith("//"):
+            clean_url = f"https:{clean_url}"
+        image_url = clean_url
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
         timeout = aiohttp.ClientTimeout(total=25, connect=10)
         raw_bytes = None
+        img_accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
         header_attempts = (
-            {"User-Agent": "okhttp/4.9.1"},
+            {"User-Agent": "okhttp/4.9.1", "Accept": img_accept},
             {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 ),
+                "Accept": img_accept,
+                "Origin": "https://web.classx.co.in",
                 "Referer": "https://web.classx.co.in/",
+            },
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept": img_accept,
             },
         )
         try:
@@ -240,44 +254,64 @@ async def watermark_image(image_path, watermark=None):
         return image_path
 
 
-async def thumbnail_gen(thumb, filename, bot=None):
+async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
     ts = int(time.time() * 1000)
     raw_thumb = f"thumb_{ts}_{uuid.uuid4().hex[:6]}.jpg"
     try:
-        thumb_str = str(thumb or "").strip()
-        if thumb_str.startswith("tgfile:") and bot is not None:
-            fid = thumb_str[7:].strip()
-            if fid:
-                dl_path = await bot.download_media(fid, file_name=os.path.abspath(raw_thumb))
-                if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) > 0:
-                    with Image.open(dl_path) as im:
-                        im.convert("RGB").save(raw_thumb, format="JPEG", quality=90)
-                    if os.path.abspath(dl_path) != os.path.abspath(raw_thumb):
-                        try:
-                            os.remove(dl_path)
-                        except Exception:
-                            pass
+        candidates: list[str] = []
+        seen_cands: set[str] = set()
+        raw_list = [thumb] if thumb else []
+        if isinstance(fallback_thumbs, (list, tuple)):
+            raw_list.extend(fallback_thumbs)
+        elif fallback_thumbs:
+            raw_list.append(fallback_thumbs)
+        for item in raw_list:
+            s = str(item or "").strip()
+            if not s or s.lower() in {"no", "none", "null", "0", "off", "__off__", "without"}:
+                continue
+            if s.startswith("//"):
+                s = f"https:{s}"
+            if s not in seen_cands:
+                seen_cands.add(s)
+                candidates.append(s)
+
+        for thumb_str in candidates:
+            if thumb_str.startswith("tgfile:") and bot is not None:
+                fid = thumb_str[7:].strip()
+                if fid:
+                    try:
+                        dl_path = await bot.download_media(fid, file_name=os.path.abspath(raw_thumb))
+                        if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) > 0:
+                            with Image.open(dl_path) as im:
+                                im.convert("RGB").save(raw_thumb, format="JPEG", quality=90)
+                            if os.path.abspath(dl_path) != os.path.abspath(raw_thumb):
+                                try:
+                                    os.remove(dl_path)
+                                except Exception:
+                                    pass
+                            mark = await watermark_image(raw_thumb, THUMB_WATERMARK)
+                            if mark != raw_thumb and os.path.exists(raw_thumb):
+                                os.remove(raw_thumb)
+                            _fit_tg_thumb(mark)
+                            LOGGER.info("[Thumb Source] Telegram photo")
+                            return mark
+                    except Exception as tge:
+                        LOGGER.warning(f"[Thumb Fallback] Telegram photo error: {tge}")
+                LOGGER.warning("[Thumb Fallback] Telegram photo failed, trying next thumbnail candidate")
+            elif thumb_str.lower().startswith(("http://", "https://")):
+                if await _download_image_as_jpeg(thumb_str, raw_thumb):
                     mark = await watermark_image(raw_thumb, THUMB_WATERMARK)
                     if mark != raw_thumb and os.path.exists(raw_thumb):
                         os.remove(raw_thumb)
                     _fit_tg_thumb(mark)
-                    LOGGER.info("[Thumb Source] Telegram photo")
+                    LOGGER.info(f"[Thumb Source] URL -> {thumb_str[:70]}")
                     return mark
-            LOGGER.warning("[Thumb Fallback] Telegram photo failed, using ffmpeg frame")
-        elif thumb_str.lower().startswith(("http://", "https://")):
-            if await _download_image_as_jpeg(thumb_str, raw_thumb):
-                mark = await watermark_image(raw_thumb, THUMB_WATERMARK)
-                if mark != raw_thumb and os.path.exists(raw_thumb):
-                    os.remove(raw_thumb)
+                LOGGER.warning(f"[Thumb Fallback] URL failed ({thumb_str[:70]}), trying next thumbnail candidate")
+            elif os.path.exists(thumb_str):
+                mark = await watermark_image(thumb_str, THUMB_WATERMARK)
                 _fit_tg_thumb(mark)
-                LOGGER.info(f"[Thumb Source] URL -> {thumb_str[:70]}")
+                LOGGER.info("[Thumb Source] Local file")
                 return mark
-            LOGGER.warning(f"[Thumb Fallback] URL failed, using ffmpeg frame for {os.path.basename(filename)}")
-        elif thumb_str and os.path.exists(thumb_str):
-            mark = await watermark_image(thumb_str, THUMB_WATERMARK)
-            _fit_tg_thumb(mark)
-            LOGGER.info("[Thumb Source] Local file")
-            return mark
 
         return await _pick_best_video_frame(filename, raw_thumb)
     except Exception as e:

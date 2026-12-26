@@ -275,18 +275,35 @@ async def _ensure_topic_thumbnail(
     course_name,
     course_id,
     out_msg_id: list[int] | None = None,
+    fallback_thumbs=(),
 ) -> bool:
-    """Post and pin the topic/batch thumbnail once in every chapter topic."""
-    clean_thumb = str(thumb or "").strip()
-    if clean_thumb.lower() in {"", "no", "none", "null", "off", "__off__", "without"}:
+    """Post and pin the topic/batch thumbnail once in every chapter topic (tries fallbacks if primary fails)."""
+    candidates: list[str] = []
+    seen_cands: set[str] = set()
+    raw_list = [thumb]
+    if isinstance(fallback_thumbs, (list, tuple)):
+        raw_list.extend(fallback_thumbs)
+    elif fallback_thumbs:
+        raw_list.append(fallback_thumbs)
+    for item in raw_list:
+        s = str(item or "").strip()
+        if s.lower() in {"", "no", "none", "null", "0", "off", "__off__", "without"}:
+            continue
+        if s.lower().startswith("tgfile:"):
+            s = s[7:].strip()
+            if not s:
+                continue
+        elif s.startswith("//"):
+            s = f"https:{s}"
+        if s not in seen_cands:
+            seen_cands.add(s)
+            candidates.append(s)
+
+    if not candidates:
         LOGGER.warning(
             f"[Topic Thumbnail Skipped] Batch={course_id} | Topic={forum_id} | No thumbnail configured"
         )
         return False
-    if clean_thumb.lower().startswith("tgfile:"):
-        clean_thumb = clean_thumb[7:].strip()
-        if not clean_thumb:
-            return False
 
     try:
         cid = int(chat_id)
@@ -307,59 +324,69 @@ async def _ensure_topic_thumbnail(
             f"<blockquote><b>📚 {html.escape(str(course_name or 'Batch'))}</b>\n"
             f"🆔 <code>{html.escape(str(course_id))}</code></blockquote>"
         )
-        try:
-            photo_message = None
+        photo_message = None
+        last_err = None
+        for clean_thumb in candidates:
             try:
-                photo_message = await bot.send_photo(
-                    chat_id=cid,
-                    photo=clean_thumb,
-                    caption=caption,
-                    message_thread_id=tid,
-                )
-            except Exception:
-                if clean_thumb.lower().startswith(("http://", "https://")):
-                    os.makedirs("downloads", exist_ok=True)
-                    local_img = os.path.join("downloads", f"topic_thumb_{int(time.time() * 1000)}.jpg")
-                    try:
-                        if await _download_image_as_jpeg(clean_thumb, local_img):
-                            photo_message = await bot.send_photo(
-                                chat_id=cid,
-                                photo=local_img,
-                                caption=caption,
-                                message_thread_id=tid,
-                            )
-                    finally:
+                try:
+                    photo_message = await bot.send_photo(
+                        chat_id=cid,
+                        photo=clean_thumb,
+                        caption=caption,
+                        message_thread_id=tid,
+                    )
+                except Exception:
+                    if clean_thumb.lower().startswith(("http://", "https://")):
+                        os.makedirs("downloads", exist_ok=True)
+                        local_img = os.path.join("downloads", f"topic_thumb_{int(time.time() * 1000)}.jpg")
                         try:
-                            if os.path.exists(local_img):
-                                os.remove(local_img)
-                        except Exception:
-                            pass
-                if not photo_message:
-                    raise
-
-            if getattr(photo_message, "id", None):
-                TOPIC_THUMB_MSG_IDS[cache_key] = int(photo_message.id)
-                if out_msg_id is not None:
-                    out_msg_id.append(int(photo_message.id))
-
-            try:
-                await photo_message.pin(disable_notification=True)
-            except Exception as pin_error:
-                LOGGER.error(
-                    f"[Topic Thumbnail Pin Failed] Batch={course_id} | Topic={tid} | {pin_error}"
+                            if await _download_image_as_jpeg(clean_thumb, local_img):
+                                photo_message = await bot.send_photo(
+                                    chat_id=cid,
+                                    photo=local_img,
+                                    caption=caption,
+                                    message_thread_id=tid,
+                                )
+                        finally:
+                            try:
+                                if os.path.exists(local_img):
+                                    os.remove(local_img)
+                            except Exception:
+                                pass
+                    if not photo_message:
+                        raise
+                if photo_message:
+                    break
+            except Exception as send_error:
+                last_err = send_error
+                LOGGER.warning(
+                    f"[Topic Thumbnail Candidate Failed] Batch={course_id} | Group={cid} | Topic={tid} | {clean_thumb[:70]} -> {send_error}"
                 )
-                return False
 
-            TOPIC_THUMB_POSTED.add(cache_key)
-            LOGGER.info(
-                f"[Topic Thumbnail Pinned] Batch={course_id} | Group={cid} | Topic={tid} | Message={photo_message.id}"
-            )
-            return True
-        except Exception as send_error:
+        if not photo_message:
             LOGGER.error(
-                f"[Topic Thumbnail Upload Failed] Batch={course_id} | Group={cid} | Topic={tid} | {send_error}"
+                f"[Topic Thumbnail Upload Failed] Batch={course_id} | Group={cid} | Topic={tid} | {last_err}"
             )
             return False
+
+        if getattr(photo_message, "id", None):
+            TOPIC_THUMB_MSG_IDS[cache_key] = int(photo_message.id)
+            if out_msg_id is not None:
+                out_msg_id.append(int(photo_message.id))
+
+        try:
+            await photo_message.pin(disable_notification=True)
+        except Exception as pin_error:
+            LOGGER.error(
+                f"[Topic Thumbnail Pin Failed] Batch={course_id} | Topic={tid} | {pin_error}"
+            )
+            return False
+
+        TOPIC_THUMB_POSTED.add(cache_key)
+        LOGGER.info(
+            f"[Topic Thumbnail Pinned] Batch={course_id} | Group={cid} | Topic={tid} | Message={photo_message.id}"
+        )
+        return True
 
 
 async def _get_or_create_log_batch_topic(bot, course_name: str, course_id) -> int | None:

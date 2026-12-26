@@ -390,15 +390,27 @@ async def process_single_item(
         _thumb_lower = str(thumb or "").strip().lower()
         if _thumb_lower in {"off", "__off__", "without"}:
             topic_thumb = None
+            topic_fallback_thumbs = ()
         elif app_topic_thumb:
             topic_thumb = app_topic_thumb
+            topic_fallback_thumbs = tuple(
+                x for x in (
+                    thumb if _thumb_lower not in {"", "no", "none", "null"} else None,
+                    batch_thumb,
+                    url_data.get("thumbnail"),
+                )
+                if x
+            )
         elif _thumb_lower not in {"", "no", "none", "null"}:
             topic_thumb = thumb
+            topic_fallback_thumbs = tuple(x for x in (batch_thumb, url_data.get("thumbnail")) if x)
         else:
-            topic_thumb = batch_thumb
+            topic_thumb = batch_thumb or url_data.get("thumbnail") or None
+            topic_fallback_thumbs = tuple(x for x in (url_data.get("thumbnail"),) if x and x != topic_thumb)
     else:
         target_thread_id = None
         topic_thumb = None
+        topic_fallback_thumbs = ()
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
     folder_path = _build_folder_path(subjectname, topicname, chapter_name, forum_title)
@@ -476,6 +488,7 @@ async def process_single_item(
                 course_name,
                 course_id,
                 out_msg_id=thumb_ids,
+                fallback_thumbs=topic_fallback_thumbs,
             )
 
         hdr_ids: list[int] = []
@@ -599,12 +612,25 @@ async def process_single_item(
                             f"⬆️ <b>Uploading:</b> [{_make_file_bar(0)}] <b>0.0%</b> • <code>{helper._format_bytes(os.path.getsize(filename))}</code>"
                         )
                     _thumb_lower = str(thumb or "").strip().lower()
+                    _app_vthumb = str(url_data.get("thumbnail") or "").strip()
+                    if _app_vthumb.lower() in {"", "no", "none", "null", "0"}:
+                        _app_vthumb = ""
+                    _app_tthumb = str(url_data.get("topicThumbnail") or "").strip()
+                    if _app_tthumb.lower() in {"", "no", "none", "null", "0"}:
+                        _app_tthumb = ""
+                    _app_bthumb = str(batch_thumb or "").strip()
+                    if _app_bthumb.lower() in {"", "no", "none", "null", "0"}:
+                        _app_bthumb = ""
                     if _thumb_lower in {"off", "__off__", "without"}:
                         effective_video_thumb = "__OFF__"
+                        video_fallback_thumbs = ()
                     elif _thumb_lower not in {"", "no", "none", "null"}:
                         effective_video_thumb = thumb
+                        video_fallback_thumbs = tuple(x for x in (_app_vthumb, _app_tthumb, _app_bthumb) if x)
                     else:
-                        effective_video_thumb = url_data.get("thumbnail") or None
+                        ordered_app = [x for x in (_app_vthumb, _app_tthumb, _app_bthumb) if x]
+                        effective_video_thumb = ordered_app[0] if ordered_app else None
+                        video_fallback_thumbs = tuple(ordered_app[1:])
                     sent_msg = await helper.send_vid(
                         bot,
                         primary_url,
@@ -617,6 +643,7 @@ async def process_single_item(
                         progress_cb=progress_cb,
                         log_forum_id=log_forum_id,
                         course_id=course_id,
+                        fallback_thumbs=video_fallback_thumbs,
                     )
                     if sent_msg:
                         url_data["_uploaded_msg_id"] = int(sent_msg.id)
