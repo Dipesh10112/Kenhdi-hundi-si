@@ -209,9 +209,15 @@ def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[s
     query = f"?{parsed.query}" if parsed.query else ""
     base_host = f"{parsed.scheme}://{parsed.netloc}"
     qualities = _ordered_quality_list(resolution)
+    # A signed edge-cache URL is an authorization-bearing resource. Never strip its
+    # query, rewrite its host, or synthesize alternate paths: those changes invalidate
+    # the signature and can turn a transient authorization failure into noisy retries.
+    if "edge-cache-token=" in parsed.query.lower():
+        return [clean_url]
+
     clean_queries = [query, ""] if query else [""]
 
-    # Fix ClassX duplicate '.m3u8.m3u8' suffix first (keeping exact signed query & queryless fallback)
+    # Fix ClassX duplicate '.m3u8.m3u8' suffix first for unsigned URLs only.
     cleaned_fname = ""
     short_master_fname = ""
     if path.lower().endswith(".m3u8.m3u8"):
@@ -617,15 +623,18 @@ async def _prepare_hls_manifest(
             key_cands.append(abs_key_url)
             if parsed_k.query:
                 key_cands.append(f"{parsed_k.scheme}://{parsed_k.netloc}{parsed_k.path}")
-            for alt_host in (
-                "https://transcoded-videos-legacy.classx.co.in",
-                "https://transcoded-videos-v2.classx.co.in",
-                "https://appx-transcoded-videos-mcdn.akamai.net.in",
-            ):
-                alt_u = f"{alt_host}{parsed_k.path}"
-                if base_q:
-                    key_cands.append(f"{alt_u}?{base_q}")
-                key_cands.append(alt_u)
+            # Signed edge-cache tokens are host/path scoped. Do not replay them
+            # against guessed CDN mirrors; only request the exact authorized URI.
+            if "edge-cache-token=" not in base_q.lower():
+                for alt_host in (
+                    "https://transcoded-videos-legacy.classx.co.in",
+                    "https://transcoded-videos-v2.classx.co.in",
+                    "https://appx-transcoded-videos-mcdn.akamai.net.in",
+                ):
+                    alt_u = f"{alt_host}{parsed_k.path}"
+                    if base_q:
+                        key_cands.append(f"{alt_u}?{base_q}")
+                    key_cands.append(alt_u)
 
             # Check parent folders (e.g. .../hls-drm-xxx/<key>) in case key sits above quality dir
             k_dir, _, k_file = parsed_k.path.rpartition("/")
@@ -660,9 +669,19 @@ async def _prepare_hls_manifest(
                             k_statuses.append(st_lbl)
                         if kr.status == 200:
                             data = await kr.read()
+                            # Some edge authorization failures are returned as HTTP 200 HTML.
+                            # Detect the public error text without storing/logging response bodies.
+                            body_hint = data[:4096].decode("utf-8", errors="ignore").lower()
+                            if "token expired" in body_hint or "expired token" in body_hint:
+                                return None, [], "ClassX playback authorization expired (ck.cssb returned Token Expired)"
                             if 8 <= len(data) <= 128:
                                 key_bytes = data
                                 break
+                        elif kr.status in (401, 403):
+                            data = await kr.content.read(4096)
+                            body_hint = data.decode("utf-8", errors="ignore").lower()
+                            if "token expired" in body_hint or "expired token" in body_hint:
+                                return None, [], "ClassX playback authorization expired (key endpoint rejected token)"
                 except Exception:
                     continue
 
@@ -880,7 +899,9 @@ async def download_video(
                 return
             last_err = err_txt
             low = err_txt.lower()
-            if "hls key missing" in low or "drm protected" in low:
+            if "token expired" in low or "authorization expired" in low:
+                best_err = err_txt
+            elif "hls key missing" in low or "drm protected" in low:
                 best_err = err_txt
             elif not best_err:
                 best_err = err_txt
