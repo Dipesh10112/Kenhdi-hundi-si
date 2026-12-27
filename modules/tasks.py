@@ -82,11 +82,13 @@ from modules.pdf_downloader import (  # noqa: F401
 DEFAULT_MAX_RETRIES = 2
 ACTIVE_BATCHES: dict[str, dict] = {}
 STOP_FLAGS: dict[str, bool] = {}
-GLOBAL_STOP: bool = False
+GLOBAL_STOP: bool = False  # retained for compatibility; per-batch flags are authoritative
 
 
 def is_batch_stopped(course_id) -> bool:
-    return GLOBAL_STOP or STOP_FLAGS.get(str(course_id), False)
+    # Do not use a process-wide stop flag: it can accidentally stop newly started batches
+    # or be cleared by another batch while an older upload is still running.
+    return STOP_FLAGS.get(str(course_id).strip(), False)
 
 
 async def _record_batch_topic_safe(
@@ -155,7 +157,6 @@ def _cancel_runner_task(entry: dict | None):
 
 def request_stop_batch(course_id=None) -> list[str]:
     """Stop a specific batch ID, or ALL running batches, cancel runner tasks, and release ACTIVE_BATCHES lock."""
-    global GLOBAL_STOP
     stopped = []
     if course_id:
         key = str(course_id).strip()
@@ -165,7 +166,6 @@ def request_stop_batch(course_id=None) -> list[str]:
         stopped.append(key)
         return stopped
 
-    GLOBAL_STOP = True
     all_keys = set(list(STOP_FLAGS.keys()) + list(ACTIVE_BATCHES.keys()))
     for key in all_keys:
         STOP_FLAGS[key] = True
@@ -636,6 +636,8 @@ async def process_single_item(
                         # Use ONLY the video's own app thumbnail (never topic/batch thumbnail); else ffmpeg video frame.
                         effective_video_thumb = _app_vthumb or None
                         video_fallback_thumbs = ()
+                    if is_batch_stopped(course_id):
+                        raise asyncio.CancelledError
                     sent_msg = await helper.send_vid(
                         bot,
                         primary_url,
@@ -710,6 +712,9 @@ async def process_single_item(
                     last_pdf_up = [0.0]
 
                     async def _pdf_up_progress(cur, tot):
+                        # Check every Telegram progress event, not only when editing the status card.
+                        if is_batch_stopped(course_id):
+                            raise asyncio.CancelledError
                         now = time.time()
                         if progress_cb and (now - last_pdf_up[0] >= 6.0 or cur == tot):
                             last_pdf_up[0] = now
@@ -728,6 +733,8 @@ async def process_single_item(
                     )
                     if target_thread_id and int(target_thread_id) > 1:
                         pdf_send_kwargs["message_thread_id"] = int(target_thread_id)
+                    if is_batch_stopped(course_id):
+                        raise asyncio.CancelledError
                     prog = await bot.send_document(**pdf_send_kwargs)
                     await _copy_to_log_group(bot, prog, primary_url, log_forum_id, course_id=course_id)
 
@@ -786,17 +793,31 @@ async def process_single_item(
                 with open(html_path, "w", encoding="utf-8") as hf:
                     hf.write(html_body)
 
+                if is_batch_stopped(course_id):
+                    raise asyncio.CancelledError
                 if progress_cb:
-                    await progress_cb(f"⬆️ <b>Uploading Quiz (.html):</b> [{_make_file_bar(100)}] <b>100%</b>")
+                    await progress_cb(f"⬆️ <b>Uploading Quiz (.html):</b> [{_make_file_bar(0)}] <b>0%</b>")
+
+                async def _quiz_upload_progress(cur, tot):
+                    if is_batch_stopped(course_id):
+                        raise asyncio.CancelledError
+                    if progress_cb:
+                        pct = (cur / tot * 100) if tot else 0
+                        await progress_cb(
+                            f"⬆️ <b>Uploading Quiz (.html):</b> [{_make_file_bar(pct)}] <b>{pct:.1f}%</b>"
+                        )
 
                 quiz_send_kwargs = dict(
                     chat_id=int(chat_id),
                     document=html_path,
                     caption=quiz_caption,
                     file_name=f"{name}.html",
+                    progress=_quiz_upload_progress,
                 )
                 if target_thread_id and int(target_thread_id) > 1:
                     quiz_send_kwargs["message_thread_id"] = int(target_thread_id)
+                if is_batch_stopped(course_id):
+                    raise asyncio.CancelledError
                 prog = await bot.send_document(**quiz_send_kwargs)
                 await _copy_to_log_group(bot, prog, primary_url, log_forum_id, course_id=course_id)
 
@@ -861,9 +882,6 @@ async def start_live_stream_batch(
     - Processes 1 item at a time in exact app order (Rate-limit safe).
     - Single video uses 16-thread downloader + multi-connection MTProto upload for 20 MB/s+ speed.
     """
-    global GLOBAL_STOP
-    GLOBAL_STOP = False
-
     cursor = db_instance.batches.find({"course_id": course_id})
     batches = await cursor.to_list(length=1)
     if not batches:
@@ -1020,6 +1038,10 @@ async def start_live_stream_batch(
                 pass
 
     async def update_live_action(action_html: str):
+        # Telegram upload progress callbacks continue firing while MTProto is sending.
+        # Raising CancelledError here aborts the in-flight send instead of letting it finish.
+        if is_batch_stopped(batch_key):
+            raise asyncio.CancelledError
         live_state["action"] = action_html
         await render_status_card(force=False)
 
@@ -1716,9 +1738,6 @@ async def _delayed_delete(message_obj, delay_sec: int = 30):
 
 
 async def process_batch_upload(bot, course_id, all_data, status_msg=None):
-    global GLOBAL_STOP
-    GLOBAL_STOP = False
-
     cursor = db_instance.batches.find({"course_id": course_id})
     batches = await cursor.to_list(length=1)
     if not batches:
