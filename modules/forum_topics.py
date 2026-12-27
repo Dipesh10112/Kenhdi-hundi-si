@@ -126,6 +126,83 @@ async def _chat_supports_topics(bot, chat_id) -> bool:
         return False
 
 
+def _normalize_topic_thumb_candidates(thumb, fallback_thumbs=()) -> list[str]:
+    """Deduplicate and normalize valid topic thumbnail candidates (strips tgfile:, prefixes // with https:)."""
+    candidates: list[str] = []
+    seen_cands: set[str] = set()
+    raw_list = [thumb]
+    if isinstance(fallback_thumbs, (list, tuple)):
+        raw_list.extend(fallback_thumbs)
+    elif fallback_thumbs:
+        raw_list.append(fallback_thumbs)
+    for item in raw_list:
+        s = str(item or "").strip()
+        if s.lower() in {"", "no", "none", "null", "0", "off", "__off__", "without"}:
+            continue
+        if s.lower().startswith("tgfile:"):
+            s = s[7:].strip()
+            if not s:
+                continue
+        elif s.startswith("//"):
+            s = f"https:{s}"
+        if s not in seen_cands:
+            seen_cands.add(s)
+            candidates.append(s)
+    return candidates
+
+
+async def _send_photo_with_thumb_fallback(
+    bot,
+    chat_id: int,
+    candidates: list[str],
+    caption: str,
+    message_thread_id: int | None = None,
+    course_id="",
+    log_prefix: str = "Topic Thumbnail",
+):
+    """Send a photo trying each candidate (and local download fallback for http/https). Returns (msg, last_err)."""
+    photo_message = None
+    last_err = None
+    extra_kw = {"message_thread_id": int(message_thread_id)} if (message_thread_id and int(message_thread_id) > 1) else {}
+    for clean_thumb in candidates:
+        try:
+            try:
+                photo_message = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=clean_thumb,
+                    caption=caption,
+                    **extra_kw,
+                )
+            except Exception:
+                if clean_thumb.lower().startswith(("http://", "https://")):
+                    os.makedirs("downloads", exist_ok=True)
+                    local_img = os.path.join("downloads", f"topic_thumb_{int(time.time() * 1000)}.jpg")
+                    try:
+                        if await _download_image_as_jpeg(clean_thumb, local_img):
+                            photo_message = await bot.send_photo(
+                                chat_id=chat_id,
+                                photo=local_img,
+                                caption=caption,
+                                **extra_kw,
+                            )
+                    finally:
+                        try:
+                            if os.path.exists(local_img):
+                                os.remove(local_img)
+                        except Exception:
+                            pass
+                if not photo_message:
+                    raise
+            if photo_message:
+                break
+        except Exception as send_error:
+            last_err = send_error
+            LOGGER.warning(
+                f"[{log_prefix} Candidate Failed] Batch={course_id} | Group={chat_id} | Topic={message_thread_id or 0} | {clean_thumb[:70]} -> {send_error}"
+            )
+    return photo_message, last_err
+
+
 async def _ensure_topic_header_text(
     bot,
     chat_id,
@@ -137,8 +214,10 @@ async def _ensure_topic_header_text(
     scheduled: bool = False,
     scheduled_posted_keys: set[str] | None = None,
     out_msg_id: list[int] | None = None,
+    thumb=None,
+    fallback_thumbs=(),
 ) -> None:
-    """Post topic header (or Today's Classes Updated banner when scheduled=True) before new topic content."""
+    """Post topic header (with inline thumbnail in No-Topic/Channel mode, or Today's Classes banner when scheduled=True)."""
     if not chat_id:
         return
     try:
@@ -212,8 +291,26 @@ async def _ensure_topic_header_text(
             if clean_sub and clean_sub.lower() not in ("general", clean_topic.lower()):
                 lines.append(f"📖 {html.escape(clean_sub)}")
             lines[-1] = lines[-1] + "</blockquote>"
+            header_text = "\n".join(lines)
+            sent = None
+            thumb_candidates = _normalize_topic_thumb_candidates(thumb, fallback_thumbs)
+            if thumb_candidates:
+                sent, _ = await _send_photo_with_thumb_fallback(
+                    bot,
+                    cid,
+                    thumb_candidates,
+                    header_text,
+                    message_thread_id=None,
+                    course_id=course_id,
+                    log_prefix="Inline Topic Header",
+                )
+            if sent:
+                CHANNEL_LAST_TOPIC[channel_key] = norm_topic
+                if out_msg_id is not None and getattr(sent, "id", None):
+                    out_msg_id.append(int(sent.id))
+                return
             try:
-                sent = await bot.send_message(chat_id=cid, text="\n".join(lines))
+                sent = await bot.send_message(chat_id=cid, text=header_text)
                 CHANNEL_LAST_TOPIC[channel_key] = norm_topic
                 if out_msg_id is not None and getattr(sent, "id", None):
                     out_msg_id.append(int(sent.id))

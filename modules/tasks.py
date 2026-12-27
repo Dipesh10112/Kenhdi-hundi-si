@@ -365,7 +365,8 @@ async def process_single_item(
         log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
 
     forum_title = _resolve_forum_topic_title(subjectname, topicname, chapter_name)
-    is_forum_chat = await _chat_supports_topics(bot, chat_id)
+    allow_topic = bool(url_data.get("_allow_topic", True))
+    is_forum_chat = bool(allow_topic and await _chat_supports_topics(bot, chat_id))
 
     if is_forum_chat:
         if not forum_id or int(forum_id) <= 1:
@@ -388,33 +389,32 @@ async def process_single_item(
             return False
 
         target_thread_id: int | None = int(forum_id)
-        app_topic_thumb = str(url_data.get("topicThumbnail") or "").strip()
-        if app_topic_thumb.lower() in {"", "no", "none", "null", "0"}:
-            app_topic_thumb = ""
-        _thumb_lower = str(thumb or "").strip().lower()
-        if _thumb_lower in {"off", "__off__", "without"}:
-            topic_thumb = None
-            topic_fallback_thumbs = ()
-        elif app_topic_thumb:
-            topic_thumb = app_topic_thumb
-            topic_fallback_thumbs = tuple(
-                x for x in (
-                    thumb if _thumb_lower not in {"", "no", "none", "null"} else None,
-                    batch_thumb,
-                    url_data.get("thumbnail"),
-                )
-                if x
-            )
-        elif _thumb_lower not in {"", "no", "none", "null"}:
-            topic_thumb = thumb
-            topic_fallback_thumbs = tuple(x for x in (batch_thumb, url_data.get("thumbnail")) if x)
-        else:
-            topic_thumb = batch_thumb or url_data.get("thumbnail") or None
-            topic_fallback_thumbs = tuple(x for x in (url_data.get("thumbnail"),) if x and x != topic_thumb)
     else:
         target_thread_id = None
+
+    app_topic_thumb = str(url_data.get("topicThumbnail") or "").strip()
+    if app_topic_thumb.lower() in {"", "no", "none", "null", "0"}:
+        app_topic_thumb = ""
+    _thumb_lower = str(thumb or "").strip().lower()
+    if _thumb_lower in {"off", "__off__", "without"}:
         topic_thumb = None
         topic_fallback_thumbs = ()
+    elif app_topic_thumb:
+        topic_thumb = app_topic_thumb
+        topic_fallback_thumbs = tuple(
+            x for x in (
+                thumb if _thumb_lower not in {"", "no", "none", "null"} else None,
+                batch_thumb,
+                url_data.get("thumbnail"),
+            )
+            if x
+        )
+    elif _thumb_lower not in {"", "no", "none", "null"}:
+        topic_thumb = thumb
+        topic_fallback_thumbs = tuple(x for x in (batch_thumb, url_data.get("thumbnail")) if x)
+    else:
+        topic_thumb = batch_thumb or url_data.get("thumbnail") or None
+        topic_fallback_thumbs = tuple(x for x in (url_data.get("thumbnail"),) if x and x != topic_thumb)
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
     folder_path = _build_folder_path(subjectname, topicname, chapter_name, forum_title)
@@ -510,6 +510,8 @@ async def process_single_item(
             scheduled=scheduled,
             scheduled_posted_keys=scheduled_posted_keys,
             out_msg_id=hdr_ids,
+            thumb=None if target_thread_id else topic_thumb,
+            fallback_thumbs=() if target_thread_id else topic_fallback_thumbs,
         )
         first_topic_mid = min([int(m) for m in (thumb_ids + hdr_ids) if m and int(m) > 0], default=0)
         if first_topic_mid > 0 or (target_thread_id and int(target_thread_id) > 1):
@@ -1290,7 +1292,13 @@ async def start_live_stream_batch(
                 touched_chat_ids.append(item_chat_str)
 
             forum_title = _resolve_forum_topic_title(subj, topc, chap)
-            is_forum_chat = await _chat_supports_topics(bot, item_chat_id)
+            allow_topic = db_instance.should_create_topic_for_subject(
+                latest_doc,
+                subj,
+                fallback_names=(chap, str(topc or "").split("▸")[0].strip()),
+            )
+            item["_allow_topic"] = allow_topic
+            is_forum_chat = bool(allow_topic and await _chat_supports_topics(bot, item_chat_id))
             forum_id = await _get_or_create_forum_topic(bot, item_chat_id, forum_title) if is_forum_chat else None
 
             topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0

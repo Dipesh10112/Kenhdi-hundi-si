@@ -390,10 +390,17 @@ class Database:
         batch_thumb=None,
         userid: str = "",
         caption_style: str | None = None,
+        no_topic_mode: bool | None = None,
     ):
         existing_doc = await self.get_batch(course_id)
         eff_style = str(caption_style or (existing_doc or {}).get("caption_style") or "1").strip()
         existing_subj_groups = (existing_doc or {}).get("subject_groups") or []
+        eff_no_topic_mode = (
+            bool(no_topic_mode)
+            if no_topic_mode is not None
+            else bool((existing_doc or {}).get("no_topic_mode", False))
+        )
+        existing_no_topic_subjects = list((existing_doc or {}).get("no_topic_subjects") or [])
         batch_data = {
             "user_id": user_id,
             "userid": str(userid or ""),
@@ -410,6 +417,8 @@ class Database:
             "batch_thumb": batch_thumb,
             "selected_subjects": list(selected_subjects or []),
             "subject_groups": existing_subj_groups,
+            "no_topic_mode": eff_no_topic_mode,
+            "no_topic_subjects": existing_no_topic_subjects,
             "resolution": str(resolution or "best"),
             "caption_style": eff_style,
             "user_deleted": False,
@@ -579,6 +588,66 @@ class Database:
             {"$set": set_fields},
         )
         return entries
+
+    @staticmethod
+    def should_create_topic_for_subject(
+        batch_doc: dict | None,
+        subject_name: str,
+        fallback_names=(),
+    ) -> bool:
+        """Return False when Forum Topic creation is disabled globally or for this subject."""
+        if not isinstance(batch_doc, dict):
+            return True
+        if batch_doc.get("no_topic_mode"):
+            return False
+        raw_list = batch_doc.get("no_topic_subjects") or []
+        if not raw_list:
+            return True
+        disabled_cf = {
+            " ".join(str(x).split()).strip().casefold()
+            for x in raw_list
+            if str(x).strip()
+        }
+        if not disabled_cf:
+            return True
+        for raw_cand in (subject_name, *(fallback_names or ())):
+            ck = " ".join(str(raw_cand or "").split()).strip().casefold()
+            if ck and ck in disabled_cf:
+                return False
+        primary_ck = " ".join(str(subject_name or "").split()).strip().casefold()
+        if primary_ck:
+            for dk in disabled_cf:
+                if len(dk) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(dk)}(?![a-z0-9])", primary_ck):
+                    return False
+        return True
+
+    async def update_batch_topic_settings(
+        self,
+        course_id,
+        no_topic_mode: bool | None = None,
+        no_topic_subjects: list[str] | None = None,
+    ) -> dict:
+        """Persist batch-wide no_topic_mode and/or per-subject no_topic_subjects list."""
+        updates: dict = {"updated_at": datetime.now(timezone.utc).isoformat()}
+        if no_topic_mode is not None:
+            updates["no_topic_mode"] = bool(no_topic_mode)
+        if no_topic_subjects is not None:
+            clean_list: list[str] = []
+            seen: set[str] = set()
+            for s in no_topic_subjects:
+                val = " ".join(str(s or "").split()).strip()
+                if val and val.casefold() not in seen:
+                    seen.add(val.casefold())
+                    clean_list.append(val)
+            updates["no_topic_subjects"] = clean_list
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {"$set": updates},
+        )
+        return updates
 
     async def update_batch_schedule(self, course_id, time_str: str | None):
         """Persist or clear daily IST auto-upload time for an existing batch."""
