@@ -693,41 +693,71 @@ async def handle_subject_groups_callback(client, query):
 
 
 # ==========================================
-# 2C. TOPIC CREATION MODE (ON / OFF PER BATCH OR SUBJECT)
+# 2C. TOPIC CREATION MODE (SUB-TOPICS / SUBJECT ONLY / NO-TOPIC GENERAL)
 # ==========================================
-def format_topic_mode_label(batch_doc: dict | None) -> str:
+_TOPIC_MODE_ORDER = ("sub", "subject", "none")
+_TOPIC_MODE_META = {
+    "sub": ("📂", "Sub-Topics", "success"),
+    "subject": ("📁", "Subj Only", "primary"),
+    "none": ("💬", "General", None),
+}
+
+
+def _get_effective_topic_state(batch_doc: dict | None) -> tuple[str, dict[str, tuple[str, str]]]:
     if not isinstance(batch_doc, dict):
-        return "Auto (All ON)"
-    if batch_doc.get("no_topic_mode"):
+        return "sub", {}
+    gmode = str(batch_doc.get("batch_topic_mode") or "").strip().lower()
+    if gmode not in _TOPIC_MODE_ORDER:
+        gmode = "none" if batch_doc.get("no_topic_mode") else "sub"
+    mode_map = db_instance.normalize_subject_topic_modes(batch_doc.get("subject_topic_modes"))
+    for raw_s in (batch_doc.get("no_topic_subjects") or []):
+        disp = " ".join(str(raw_s or "").split()).strip()
+        if disp and disp.casefold() not in mode_map:
+            mode_map[disp.casefold()] = (disp, "none")
+    return gmode, mode_map
+
+
+def format_topic_mode_label(batch_doc: dict | None) -> str:
+    gmode, mode_map = _get_effective_topic_state(batch_doc)
+    if mode_map:
+        return f"Custom ({len(mode_map)} Rule{'s' if len(mode_map) != 1 else ''})"
+    if gmode == "none":
         return "Off (General)"
-    no_list = [s for s in (batch_doc.get("no_topic_subjects") or []) if str(s).strip()]
-    if no_list:
-        return f"Custom ({len(no_list)} No-Topic)"
-    return "Auto (All ON)"
+    if gmode == "subject":
+        return "Subject Only"
+    return "Sub-Topics (All ON)"
 
 
 def build_topic_mode_keyboard(
-    cid, subject_names: list[str], no_topic_mode: bool, no_topic_subjects: list[str] | None, page: int = 0
+    cid, subject_names: list[str], no_topic_mode: bool, no_topic_subjects: list[str] | None, page: int = 0,
+    batch_topic_mode: str | None = None, subject_topic_modes=None,
 ) -> KM:
-    """Build inline toggle keyboard to choose which subjects create Forum Topics vs send in General."""
-    disabled_cf = {
-        " ".join(str(x).split()).strip().casefold()
-        for x in (no_topic_subjects or [])
-        if str(x).strip()
-    }
-    all_on = (not no_topic_mode) and (not disabled_cf)
-    all_off = bool(no_topic_mode)
+    """Build inline selector: global 3-mode bar + per-subject 3-way cycle (Sub-Topics -> Subject Only -> General)."""
+    gmode = str(batch_topic_mode or ("none" if no_topic_mode else "sub")).strip().lower()
+    if gmode not in _TOPIC_MODE_ORDER:
+        gmode = "sub"
+    mode_map = db_instance.normalize_subject_topic_modes(subject_topic_modes)
+    for raw_s in (no_topic_subjects or []):
+        disp = " ".join(str(raw_s or "").split()).strip()
+        if disp and disp.casefold() not in mode_map:
+            mode_map[disp.casefold()] = (disp, "none")
+
     rows = [
         [
             KB(
-                "✅ All Topics ON" if all_on else "📂 All Topics ON",
-                callback_data=f"tmode_cfg:all_on:{cid}",
-                style="success" if all_on else None,
+                "✅ Sub-Topics" if gmode == "sub" else "📂 Sub-Topics",
+                callback_data=f"tmode_cfg:g_sub:{cid}",
+                style="success" if gmode == "sub" else None,
             ),
             KB(
-                "✅ All No-Topic" if all_off else "💬 All No-Topic",
-                callback_data=f"tmode_cfg:all_off:{cid}",
-                style="primary" if all_off else None,
+                "✅ Subj Only" if gmode == "subject" else "📁 Subj Only",
+                callback_data=f"tmode_cfg:g_subj:{cid}",
+                style="primary" if gmode == "subject" else None,
+            ),
+            KB(
+                "✅ General" if gmode == "none" else "💬 General",
+                callback_data=f"tmode_cfg:g_none:{cid}",
+                style="primary" if gmode == "none" else None,
             ),
         ]
     ]
@@ -741,16 +771,16 @@ def build_topic_mode_keyboard(
 
     for idx in range(start, end):
         sname = subject_names[idx]
-        is_off = bool(no_topic_mode or (sname.casefold() in disabled_cf))
-        icon = "💬" if is_off else "📂"
-        tag = " (General)" if is_off else " (Topic)"
+        cur_m = mode_map[sname.casefold()][1] if sname.casefold() in mode_map else gmode
+        icon, mlabel, mstyle = _TOPIC_MODE_META[cur_m]
+        tag = f" ({mlabel})"
         max_len = max(12, 42 - len(tag))
         rows.append(
             [
                 KB(
                     f"{icon} {sname[:max_len]}{tag}",
                     callback_data=f"tmode_cfg:t:{idx}:{safe_page}:{cid}",
-                    style=None if is_off else "success",
+                    style=mstyle,
                 )
             ]
         )
@@ -770,36 +800,52 @@ def build_topic_mode_keyboard(
 
 
 def format_topic_mode_text(
-    cid, batch_name: str, subject_names: list[str], no_topic_mode: bool, no_topic_subjects: list[str] | None
+    cid, batch_name: str, subject_names: list[str], no_topic_mode: bool, no_topic_subjects: list[str] | None,
+    batch_topic_mode: str | None = None, subject_topic_modes=None,
 ) -> str:
-    """Format header and status text for per-batch / per-subject topic creation settings."""
+    """Format header and status text for 3-mode Topic Creation control."""
     cname = html.escape(str(batch_name or "Unknown"))
-    clean_off = [" ".join(str(x).split()).strip() for x in (no_topic_subjects or []) if str(x).strip()]
-    if no_topic_mode:
-        state_line = "💬 <b>All No-Topic (General)</b> — <i>koi bhi Forum Topic nahi banega.</i>"
-    elif clean_off:
-        joined = ", ".join(f"<code>{html.escape(s)}</code>" for s in clean_off[:8])
-        more = f" <i>+{len(clean_off) - 8} more</i>" if len(clean_off) > 8 else ""
-        state_line = f"⚙️ <b>Custom</b> — No-Topic (General): {joined}{more}"
-    else:
-        state_line = "📂 <b>All Topics ON</b> — <i>har chapter/subject ka apna Topic banega.</i>"
+    gmode = str(batch_topic_mode or ("none" if no_topic_mode else "sub")).strip().lower()
+    if gmode not in _TOPIC_MODE_ORDER:
+        gmode = "sub"
+    mode_map = db_instance.normalize_subject_topic_modes(subject_topic_modes)
+    for raw_s in (no_topic_subjects or []):
+        disp = " ".join(str(raw_s or "").split()).strip()
+        if disp and disp.casefold() not in mode_map:
+            mode_map[disp.casefold()] = (disp, "none")
+
+    g_desc = {
+        "sub": "📂 <b>Sub-Topics</b> — <i>har andar wale topic/chapter ka alag Forum Topic banega.</i>",
+        "subject": "📁 <b>Subject Only</b> — <i>sirf Subject ka 1 Topic banega; andar wale topic photo+name card ban kar usi me jayenge.</i>",
+        "none": "💬 <b>General (No Topic)</b> — <i>koi Forum Topic nahi banega; topic photo+name card + content seedhe General me jayega.</i>",
+    }[gmode]
+    rules_block = ""
+    if mode_map:
+        r_lines = [
+            f"• <b>{html.escape(disp[:26])}</b> → {_TOPIC_MODE_META[m][0]} <code>{_TOPIC_MODE_META[m][1]}</code>"
+            for disp, m in list(mode_map.values())[:8]
+        ]
+        if len(mode_map) > 8:
+            r_lines.append(f"<i>+{len(mode_map) - 8} more...</i>")
+        rules_block = "\n\n<blockquote>" + "\n".join(r_lines) + "</blockquote>"
 
     hint = (
-        "<i>Kisi subject par tap karke toggle karein: <b>📂 Topic</b> ↔ <b>💬 General (No Topic)</b></i>"
+        "<i>Neeche kisi subject par tap karke cycle karein: <b>📂 Sub-Topics</b> → <b>📁 Subj Only</b> → <b>💬 General</b></i>"
         if subject_names
-        else "⚠️ <i>Live subjects load nahi hue — upar <b>All Topics ON</b> / <b>All No-Topic</b> use karein ya Refresh dabayein.</i>"
+        else "⚠️ <i>Live subjects load nahi hue — upar global buttons use karein ya Refresh dabayein.</i>"
     )
     return (
         f"<blockquote><b>🧵 TOPIC CREATION MODE</b></blockquote>\n\n"
         f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📚 <b>Batch:</b> {cname}\n"
-        f"📌 <b>Mode:</b> {state_line}</blockquote>\n\n"
+        f"📌 <b>Default:</b> {g_desc}</blockquote>"
+        f"{rules_block}\n\n"
         f"{hint}"
     )
 
 
 async def handle_topic_mode_callback(client, query):
-    """Handle tmode_cfg:* inline toggles for Forum Topic creation ON/OFF."""
+    """Handle tmode_cfg:* inline toggles for 3-mode Topic Creation (Sub-Topics / Subject Only / General)."""
     parts = str(query.data or "").split(":")
     sub_action = parts[1] if len(parts) > 1 else ""
     cid = parts[-1]
@@ -810,33 +856,37 @@ async def handle_topic_mode_callback(client, query):
         await query.answer("❌ Batch not found.", show_alert=True)
         return
 
+    gmode, mode_map = _get_effective_topic_state(b)
     if sub_action == "r":
         await query.answer("🔄 Refreshing subjects...", show_alert=False)
         subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
-        no_mode = bool(b.get("no_topic_mode", False))
-        no_list = list(b.get("no_topic_subjects") or [])
+        modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
         await edit_ui_message(
             client,
             query.message,
-            format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, no_mode, no_list),
-            reply_markup=build_topic_mode_keyboard(cid, subject_names, no_mode, no_list, page=0),
+            format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list),
+            reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=0, batch_topic_mode=gmode, subject_topic_modes=modes_list),
         )
         return
 
     subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
-    no_mode = bool(b.get("no_topic_mode", False))
-    no_list = [" ".join(str(x).split()).strip() for x in (b.get("no_topic_subjects") or []) if str(x).strip()]
     safe_page = 0
 
-    if sub_action == "all_on":
-        no_mode = False
-        no_list = []
-        await db_instance.update_batch_topic_settings(cid, no_topic_mode=False, no_topic_subjects=[])
-        await query.answer("📂 All Topics ON!", show_alert=False)
-    elif sub_action == "all_off":
-        no_mode = True
-        await db_instance.update_batch_topic_settings(cid, no_topic_mode=True)
-        await query.answer("💬 All uploads set to General (No Topic)!", show_alert=False)
+    if sub_action in ("all_on", "g_sub"):
+        gmode = "sub"
+        mode_map = {}
+        await db_instance.update_batch_topic_settings(cid, batch_topic_mode="sub", subject_topic_modes=[])
+        await query.answer("📂 All Sub-Topics ON!", show_alert=False)
+    elif sub_action == "g_subj":
+        gmode = "subject"
+        mode_map = {}
+        await db_instance.update_batch_topic_settings(cid, batch_topic_mode="subject", subject_topic_modes=[])
+        await query.answer("📁 Subject Topic Only (no inner topics)!", show_alert=False)
+    elif sub_action in ("all_off", "g_none"):
+        gmode = "none"
+        mode_map = {}
+        await db_instance.update_batch_topic_settings(cid, batch_topic_mode="none", subject_topic_modes=[])
+        await query.answer("💬 All General (No Topics)!", show_alert=False)
     elif sub_action == "p" and len(parts) >= 4 and parts[2].isdigit():
         safe_page = int(parts[2])
         await query.answer()
@@ -846,30 +896,28 @@ async def handle_topic_mode_callback(client, query):
         if 0 <= idx < len(subject_names):
             target_name = subject_names[idx]
             target_cf = target_name.casefold()
-            if no_mode:
-                # Switching from global Off to Custom: disable every other subject so tapped one turns Topic ON
-                no_mode = False
-                no_list = [s for s in subject_names if s.casefold() != target_cf]
-                toast = f"📂 Topic ON: {target_name[:30]}"
-            elif target_cf in {s.casefold() for s in no_list}:
-                no_list = [s for s in no_list if s.casefold() != target_cf]
-                toast = f"📂 Topic ON: {target_name[:30]}"
+            cur_m = mode_map[target_cf][1] if target_cf in mode_map else gmode
+            next_m = _TOPIC_MODE_ORDER[(_TOPIC_MODE_ORDER.index(cur_m) + 1) % len(_TOPIC_MODE_ORDER)]
+            if next_m == gmode:
+                mode_map.pop(target_cf, None)
             else:
-                no_list.append(target_name)
-                toast = f"💬 No Topic (General): {target_name[:26]}"
-            await db_instance.update_batch_topic_settings(cid, no_topic_mode=no_mode, no_topic_subjects=no_list)
-            await query.answer(toast, show_alert=False)
+                mode_map[target_cf] = (target_name, next_m)
+            modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
+            await db_instance.update_batch_topic_settings(cid, batch_topic_mode=gmode, subject_topic_modes=modes_list)
+            ic, lbl, _ = _TOPIC_MODE_META[next_m]
+            await query.answer(f"{ic} {target_name[:22]} → {lbl}", show_alert=False)
         else:
             await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
             subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
     else:
         await query.answer()
 
+    modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
     await edit_ui_message(
         client,
         query.message,
-        format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, no_mode, no_list),
-        reply_markup=build_topic_mode_keyboard(cid, subject_names, no_mode, no_list, page=safe_page),
+        format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list),
+        reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=safe_page, batch_topic_mode=gmode, subject_topic_modes=modes_list),
     )
 
 
@@ -1247,13 +1295,13 @@ async def handle_batch_manager(client, query):
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
             subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
-            no_mode = bool(b.get("no_topic_mode", False))
-            no_list = list(b.get("no_topic_subjects") or [])
+            gmode, mode_map = _get_effective_topic_state(b)
+            modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
             await edit_ui_message(
                 client,
                 query.message,
-                format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, no_mode, no_list),
-                reply_markup=build_topic_mode_keyboard(cid, subject_names, no_mode, no_list, page=0),
+                format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list),
+                reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=0, batch_topic_mode=gmode, subject_topic_modes=modes_list),
             )
             return
 

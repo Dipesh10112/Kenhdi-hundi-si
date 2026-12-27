@@ -364,8 +364,16 @@ async def process_single_item(
     if not log_forum_id:
         log_forum_id = await _get_or_create_log_batch_topic(bot, course_name, course_id)
 
-    forum_title = _resolve_forum_topic_title(subjectname, topicname, chapter_name)
-    allow_topic = bool(url_data.get("_allow_topic", True))
+    inner_topic_title = _resolve_forum_topic_title(subjectname, topicname, chapter_name)
+    topic_mode = str(url_data.get("_topic_mode") or ("sub" if url_data.get("_allow_topic", True) else "none")).strip().lower()
+    if topic_mode not in ("sub", "subject", "none"):
+        topic_mode = "sub"
+    allow_topic = topic_mode != "none" and bool(url_data.get("_allow_topic", True))
+    if topic_mode == "subject":
+        clean_sub_t = " ".join(str(subjectname or "").split()).strip()
+        forum_title = (clean_sub_t or inner_topic_title)[:120]
+    else:
+        forum_title = inner_topic_title
     is_forum_chat = bool(allow_topic and await _chat_supports_topics(bot, chat_id))
 
     if is_forum_chat:
@@ -499,6 +507,11 @@ async def process_single_item(
             )
 
         hdr_ids: list[int] = []
+        inline_sec = (
+            inner_topic_title
+            if (target_thread_id and topic_mode == "subject" and inner_topic_title.lower() != forum_title.lower())
+            else ""
+        )
         await _ensure_topic_header_text(
             bot,
             chat_id,
@@ -510,8 +523,9 @@ async def process_single_item(
             scheduled=scheduled,
             scheduled_posted_keys=scheduled_posted_keys,
             out_msg_id=hdr_ids,
-            thumb=None if target_thread_id else topic_thumb,
-            fallback_thumbs=() if target_thread_id else topic_fallback_thumbs,
+            thumb=None if (target_thread_id and not inline_sec) else topic_thumb,
+            fallback_thumbs=() if (target_thread_id and not inline_sec) else topic_fallback_thumbs,
+            inline_section_title=inline_sec,
         )
         first_topic_mid = min([int(m) for m in (thumb_ids + hdr_ids) if m and int(m) > 0], default=0)
         if first_topic_mid > 0 or (target_thread_id and int(target_thread_id) > 1):
@@ -1313,13 +1327,20 @@ async def start_live_stream_batch(
             if item_chat_str not in touched_chat_ids:
                 touched_chat_ids.append(item_chat_str)
 
-            forum_title = _resolve_forum_topic_title(subj, topc, chap)
-            allow_topic = db_instance.should_create_topic_for_subject(
+            inner_forum_title = _resolve_forum_topic_title(subj, topc, chap)
+            topic_mode = db_instance.resolve_subject_topic_mode(
                 latest_doc,
                 subj,
                 fallback_names=(chap, str(topc or "").split("▸")[0].strip()),
             )
+            allow_topic = topic_mode != "none"
+            item["_topic_mode"] = topic_mode
             item["_allow_topic"] = allow_topic
+            if topic_mode == "subject":
+                clean_sub_t = " ".join(str(subj or "").split()).strip()
+                forum_title = (clean_sub_t or inner_forum_title)[:120]
+            else:
+                forum_title = inner_forum_title
             is_forum_chat = bool(allow_topic and await _chat_supports_topics(bot, item_chat_id))
             forum_id = await _get_or_create_forum_topic(bot, item_chat_id, forum_title) if is_forum_chat else None
 
