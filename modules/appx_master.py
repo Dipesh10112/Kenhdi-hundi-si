@@ -71,6 +71,9 @@ GENERIC_CONTAINER_NAMES = {
     "video",
     "content",
     "all",
+    "home",
+    "root",
+    "study material",
     "general",
     "mathematics",
     "maths",
@@ -1293,10 +1296,189 @@ async def fetch_batch_thumbnail(api_base: str, batch_id, token: str = "", userid
     return None
 
 
-async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid: str = "") -> list[str]:
-    """Fetch ordered top-level subjects (or root folders for folder-wise batches)."""
+WRAPPER_ROOT_FOLDER_NAMES = {
+    "home",
+    "root",
+    "content",
+    "contents",
+    "course content",
+    "study material",
+    "study materials",
+    "subjects",
+    "all",
+    "all subjects",
+    "all content",
+    "classes",
+    "recorded",
+    "live classes",
+}
+
+
+def _split_folder_entries(entries: list) -> tuple[list[dict], list[dict]]:
+    """Split ClassX folder_contents entries into (folders, files)."""
+    folders: list[dict] = []
+    files: list[dict] = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
+        if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
+            folders.append(entry)
+        else:
+            files.append(entry)
+    return folders, files
+
+
+def _folder_entry_name(entry: dict) -> str:
+    return " ".join(str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split()).strip()
+
+
+FOLDER_PATH_SEP = " ▸ "
+
+
+def _norm_path_key(path_str: str) -> str:
+    """Normalize a subject name or nested folder path ('A ▸ B') for case-insensitive matching."""
+    raw = " ".join(str(path_str or "").split()).strip()
+    if "▸" in raw:
+        parts = [" ".join(p.split()).strip() for p in raw.split("▸")]
+        raw = FOLDER_PATH_SEP.join(p for p in parts if p)
+    return raw.casefold()
+
+
+def _join_folder_path(*parts: str) -> str:
+    clean = [" ".join(str(p or "").split()).strip() for p in parts if str(p or "").strip()]
+    return FOLDER_PATH_SEP.join(clean)
+
+
+def _is_path_prefix(prefix_key: str, full_key: str) -> bool:
+    """Return True if full_key is a strict descendant path underneath prefix_key."""
+    if not prefix_key or not full_key:
+        return False
+    return full_key.startswith(prefix_key + FOLDER_PATH_SEP)
+
+
+def _is_wrapper_root_folder(folder_name: str, total_root_folders: int) -> bool:
+    """Return True if a single top-level folder is a generic wrapper (like 'Home') around real subjects."""
+    if total_root_folders != 1:
+        return False
+    return " ".join(str(folder_name or "").split()).strip().casefold() in WRAPPER_ROOT_FOLDER_NAMES
+
+
+async def _fetch_batch_test_series_names(session, base: str, batch_id, headers: dict, uid: str, seen: set[str]) -> list[str]:
+    """Fetch Test Series / Tests titles associated with a batch for subject/topic selectors."""
+    import sys as _sys
+    from modules.quiz_fetcher import (
+        _extract_list_from_api_payload,
+        _extract_series_entries_from_obj,
+    )
+
+    ts_names: list[str] = []
+    ts_added = 0
+    ts_endpoints = (
+        f"{base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid}&folder_wise_course=1&start=-1",
+        f"{base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid}&folder_wise_course=0&start=-1",
+        f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}&start=-1",
+        f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}",
+        f"{base}/get/test_series_by_course?courseid={batch_id}&userid={uid}&start=-1",
+        f"{base}/get/alltestseriesfrmcourse?courseid={batch_id}&start=-1",
+        f"{base}/get/course_test_series?course_id={batch_id}&start=-1",
+        f"{base}/get/get_test_series_by_course?course_id={batch_id}&start=-1",
+    )
+    sup_tok = _SUPPRESS_404_LOG.set(True)
+    try:
+        for ts_ep in ts_endpoints:
+            ts_res = await fetch(session, ts_ep, headers)
+            ts_rows = _extract_list_from_api_payload(ts_res)
+            if not ts_rows:
+                continue
+            for entry in _sort_bottom_to_top(ts_rows):
+                e_cid = str(entry.get("course_id") or entry.get("courseid") or entry.get("batch_id") or "").strip()
+                if e_cid and e_cid not in ("0", "-1", "none", "null") and str(batch_id) and e_cid != str(batch_id).strip():
+                    continue
+                ts_name = " ".join(
+                    str(entry.get("title") or entry.get("Title") or entry.get("name") or "").split()
+                )
+                if ts_name and ts_name.casefold() not in seen:
+                    seen.add(ts_name.casefold())
+                    ts_names.append(ts_name)
+                    ts_added += 1
+            if ts_added:
+                break
+
+        if not ts_added:
+            has_linked_tests = False
+            for cid_ep in (
+                f"{base}/get/course_by_id?id={batch_id}",
+                f"{base}/get/coursedetails?id={batch_id}",
+            ):
+                cres = await fetch(session, cid_ep, headers)
+                if isinstance(cres, dict):
+                    c_obj = cres.get("data")
+                    if isinstance(c_obj, list) and c_obj:
+                        c_obj = c_obj[0]
+                    if isinstance(c_obj, dict):
+                        for _ts_id, meta in _extract_series_entries_from_obj(c_obj, _sys.modules[__name__]).items():
+                            has_linked_tests = True
+                            ts_t = " ".join(str(meta.get("title") or "").split())
+                            if not ts_t and _ts_id:
+                                ts_info = await fetch(
+                                    session,
+                                    f"{base}/Test_Series/test_series_by_id?id={_ts_id}&client_api_url={base}/",
+                                    headers,
+                                )
+                                ts_obj = ts_info.get("data") if isinstance(ts_info, dict) else None
+                                if isinstance(ts_obj, list) and ts_obj:
+                                    ts_obj = ts_obj[0]
+                                if isinstance(ts_obj, dict):
+                                    ts_t = " ".join(
+                                        str(ts_obj.get("title") or ts_obj.get("Title") or ts_obj.get("name") or "").split()
+                                    )
+                            if ts_t and ts_t.casefold() not in seen:
+                                seen.add(ts_t.casefold())
+                                ts_names.append(ts_t)
+                                ts_added += 1
+                        break
+            if not ts_added:
+                for direct_ep in (
+                    f"{base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
+                    f"{base}/get/get_live_test?course_id={batch_id}&start=-1",
+                    f"{base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
+                ):
+                    dres = await fetch(session, direct_ep, headers)
+                    if _extract_list_from_api_payload(dres):
+                        has_linked_tests = True
+                        break
+            if has_linked_tests and not ts_added and "tests & quizzes" not in seen:
+                seen.add("tests & quizzes")
+                ts_names.append("Tests & Quizzes")
+    finally:
+        _SUPPRESS_404_LOG.reset(sup_tok)
+    return ts_names
+
+
+async def fetch_batch_folder_level(
+    api_base: str,
+    batch_id,
+    token: str = "",
+    userid: str = "",
+    folder_path: list[str] | None = None,
+) -> dict:
+    """
+    Fetch one selectable level for a batch:
+    - Standard subject courses return {"is_folder_course": False, "items": [{name, path, kind='subject'|'test_series'}]}
+    - Folder-wise courses unwrap single generic wrapper root folders (like 'Home') and support
+      browsing arbitrary nested folder_path (e.g. ['Batch 1.0 Recorded Content', 'PHYSICS']) plus loose files.
+    """
+    target_path = [" ".join(str(p).split()).strip() for p in (folder_path or []) if str(p or "").strip()]
+    result = {
+        "is_folder_course": False,
+        "wrapper_label": "",
+        "path": target_path,
+        "items": [],
+    }
     if not api_base or not batch_id:
-        return []
+        return result
+
     base = api_base.strip().rstrip("/")
     if not base.startswith("http"):
         base = f"https://{base}"
@@ -1310,128 +1492,121 @@ async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid:
         "Authorization": clean_tok,
         "User-ID": uid,
     }
-    names: list[str] = []
-    seen: set[str] = set()
+    items: list[dict] = []
+    seen_paths: set[str] = set()
     try:
         async with aiohttp.ClientSession() as session:
-            subj_res = await fetch(
-                session,
-                f"{base}/get/allsubjectfrmlivecourseclass?courseid={batch_id}&start=-1",
-                headers,
-            )
-            subj_rows = subj_res.get("data", []) if isinstance(subj_res, dict) else []
-            if isinstance(subj_rows, list) and subj_rows:
-                for row in subj_rows:
-                    if not isinstance(row, dict):
-                        continue
-                    sname = " ".join(str(row.get("subject_name") or row.get("name") or "").split())
-                    if sname and sname.casefold() not in seen:
-                        seen.add(sname.casefold())
-                        names.append(sname)
-
-            if not names:
-                root_entries = await _fetch_folder_entries(session, base, batch_id, headers, "-1")
-                for entry in _sort_bottom_to_top(root_entries):
-                    if not isinstance(entry, dict):
-                        continue
-                    mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
-                    if mtype == "FOLDER" or entry.get("is_folder") in (1, True, "1"):
-                        fname = " ".join(
-                            str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split()
-                        )
-                        if fname and fname.casefold() not in seen:
-                            seen.add(fname.casefold())
-                            names.append(fname)
-
-            # Also include Test Series / Tests from the batch's Tests tab so they appear in Saved Batches & add_batch
-            import sys as _sys
-            from modules.quiz_fetcher import (
-                _extract_list_from_api_payload,
-                _extract_series_entries_from_obj,
-            )
-
-            ts_added = 0
-            ts_endpoints = (
-                f"{base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid}&folder_wise_course=1&start=-1",
-                f"{base}/get/test_seriesbycourseid?courseid={batch_id}&userid={uid}&folder_wise_course=0&start=-1",
-                f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}&start=-1",
-                f"{base}/get/testseriesbycourse?courseid={batch_id}&userid={uid}",
-                f"{base}/get/test_series_by_course?courseid={batch_id}&userid={uid}&start=-1",
-                f"{base}/get/alltestseriesfrmcourse?courseid={batch_id}&start=-1",
-                f"{base}/get/course_test_series?course_id={batch_id}&start=-1",
-                f"{base}/get/get_test_series_by_course?course_id={batch_id}&start=-1",
-            )
-            sup_tok = _SUPPRESS_404_LOG.set(True)
-            try:
-                for ts_ep in ts_endpoints:
-                    ts_res = await fetch(session, ts_ep, headers)
-                    ts_rows = _extract_list_from_api_payload(ts_res)
-                    if not ts_rows:
-                        continue
-                    for entry in _sort_bottom_to_top(ts_rows):
-                        e_cid = str(entry.get("course_id") or entry.get("courseid") or entry.get("batch_id") or "").strip()
-                        if e_cid and e_cid not in ("0", "-1", "none", "null") and str(batch_id) and e_cid != str(batch_id).strip():
+            if not target_path:
+                subj_res = await fetch(
+                    session,
+                    f"{base}/get/allsubjectfrmlivecourseclass?courseid={batch_id}&start=-1",
+                    headers,
+                )
+                subj_rows = subj_res.get("data", []) if isinstance(subj_res, dict) else []
+                if isinstance(subj_rows, list) and subj_rows:
+                    for row in subj_rows:
+                        if not isinstance(row, dict):
                             continue
-                        ts_name = " ".join(
-                            str(entry.get("title") or entry.get("Title") or entry.get("name") or "").split()
-                        )
-                        if ts_name and ts_name.casefold() not in seen:
-                            seen.add(ts_name.casefold())
-                            names.append(ts_name)
-                            ts_added += 1
-                    if ts_added:
-                        break
+                        sname = " ".join(str(row.get("subject_name") or row.get("name") or "").split()).strip()
+                        sk = _norm_path_key(sname)
+                        if sname and sk not in seen_paths:
+                            seen_paths.add(sk)
+                            items.append({"name": sname, "path": sname, "kind": "subject", "fid": "", "material_type": ""})
+                    ts_seen = set(seen_paths)
+                    for ts_name in await _fetch_batch_test_series_names(session, base, batch_id, headers, uid, ts_seen):
+                        items.append({"name": ts_name, "path": ts_name, "kind": "test_series", "fid": "", "material_type": ""})
+                    result["items"] = items
+                    return result
 
-                if not ts_added:
-                    has_linked_tests = False
-                    for cid_ep in (
-                        f"{base}/get/course_by_id?id={batch_id}",
-                        f"{base}/get/coursedetails?id={batch_id}",
-                    ):
-                        cres = await fetch(session, cid_ep, headers)
-                        if isinstance(cres, dict):
-                            c_obj = cres.get("data")
-                            if isinstance(c_obj, list) and c_obj:
-                                c_obj = c_obj[0]
-                            if isinstance(c_obj, dict):
-                                for _ts_id, meta in _extract_series_entries_from_obj(c_obj, _sys.modules[__name__]).items():
-                                    has_linked_tests = True
-                                    ts_t = " ".join(str(meta.get("title") or "").split())
-                                    if not ts_t and _ts_id:
-                                        ts_info = await fetch(
-                                            session,
-                                            f"{base}/Test_Series/test_series_by_id?id={_ts_id}&client_api_url={base}/",
-                                            headers,
-                                        )
-                                        ts_obj = ts_info.get("data") if isinstance(ts_info, dict) else None
-                                        if isinstance(ts_obj, list) and ts_obj:
-                                            ts_obj = ts_obj[0]
-                                        if isinstance(ts_obj, dict):
-                                            ts_t = " ".join(
-                                                str(ts_obj.get("title") or ts_obj.get("Title") or ts_obj.get("name") or "").split()
-                                            )
-                                    if ts_t and ts_t.casefold() not in seen:
-                                        seen.add(ts_t.casefold())
-                                        names.append(ts_t)
-                                        ts_added += 1
-                                break
-                    if not ts_added:
-                        for direct_ep in (
-                            f"{base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
-                            f"{base}/get/get_live_test?course_id={batch_id}&start=-1",
-                            f"{base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
-                        ):
-                            dres = await fetch(session, direct_ep, headers)
-                            if _extract_list_from_api_payload(dres):
-                                has_linked_tests = True
-                                break
-                    if has_linked_tests and not ts_added and "tests & quizzes" not in seen:
-                        seen.add("tests & quizzes")
-                        names.append("Tests & Quizzes")
-            finally:
-                _SUPPRESS_404_LOG.reset(sup_tok)
+            # Folder-wise course: unwrap generic single wrapper root folders (like 'Home')
+            result["is_folder_course"] = True
+            root_entries = await _fetch_folder_entries(session, base, batch_id, headers, "-1")
+            cur_folders, cur_files = _split_folder_entries(_sort_bottom_to_top(root_entries))
+            wrapper_label = ""
+            unwrap_depth = 0
+            while len(cur_folders) == 1 and not cur_files and unwrap_depth < 3:
+                wrap_entry = cur_folders[0]
+                wrap_name = _folder_entry_name(wrap_entry)
+                wrap_fid = str(wrap_entry.get("id") or wrap_entry.get("folder_id") or wrap_entry.get("_id") or "").strip()
+                if not wrap_fid or not _is_wrapper_root_folder(wrap_name, len(cur_folders)):
+                    break
+                child_entries = await _fetch_folder_entries(session, base, batch_id, headers, wrap_fid)
+                child_folders, child_files = _split_folder_entries(_sort_bottom_to_top(child_entries))
+                if not child_folders:
+                    break
+                if not target_path:
+                    LOGGER.info(f"[Folder Unwrap] Batch={batch_id} | Unwrapped wrapper '{wrap_name}' -> {len(child_folders)} inner folder(s)")
+                wrapper_label = wrap_name
+                cur_folders, cur_files = child_folders, child_files
+                unwrap_depth += 1
+
+            result["wrapper_label"] = wrapper_label
+
+            # Navigate nested target_path segments if requested
+            if target_path:
+                walk_folders = cur_folders
+                found_all = True
+                for seg in target_path:
+                    seg_key = _norm_path_key(seg)
+                    matched = next(
+                        (f for f in walk_folders if _norm_path_key(_folder_entry_name(f)) == seg_key),
+                        None,
+                    )
+                    if not matched:
+                        found_all = False
+                        break
+                    mfid = str(matched.get("id") or matched.get("folder_id") or matched.get("_id") or "").strip()
+                    if not mfid:
+                        found_all = False
+                        break
+                    next_entries = await _fetch_folder_entries(session, base, batch_id, headers, mfid)
+                    walk_folders, cur_files = _split_folder_entries(_sort_bottom_to_top(next_entries))
+                if not found_all:
+                    result["items"] = []
+                    return result
+                cur_folders = walk_folders
+
+            for entry in cur_folders:
+                fname = _folder_entry_name(entry)
+                fid = str(entry.get("id") or entry.get("folder_id") or entry.get("_id") or "").strip()
+                fpath = _join_folder_path(*target_path, fname)
+                fk = _norm_path_key(fpath)
+                if fname and fk not in seen_paths:
+                    seen_paths.add(fk)
+                    items.append({"name": fname, "path": fpath, "kind": "folder", "fid": fid, "material_type": "FOLDER"})
+
+            file_prefix = target_path if target_path else ([wrapper_label] if wrapper_label else ["Home"])
+            for entry in cur_files:
+                ftitle = _folder_entry_name(entry)
+                mtype = str(entry.get("material_type") or entry.get("type") or "").upper()
+                fpath = _join_folder_path(*file_prefix, ftitle)
+                fk = _norm_path_key(fpath)
+                if ftitle and fk not in seen_paths:
+                    seen_paths.add(fk)
+                    items.append({"name": ftitle, "path": fpath, "kind": "file", "fid": "", "material_type": mtype})
+
+            if not target_path:
+                ts_seen = set(seen_paths)
+                for ts_name in await _fetch_batch_test_series_names(session, base, batch_id, headers, uid, ts_seen):
+                    items.append({"name": ts_name, "path": ts_name, "kind": "test_series", "fid": "", "material_type": ""})
+
+            result["items"] = items
     except Exception as e:
-        LOGGER.warning(f"Could not fetch subjects for batch {batch_id}: {e}")
+        LOGGER.warning(f"Could not fetch folder level for batch {batch_id} path={target_path}: {e}")
+    return result
+
+
+async def fetch_batch_subjects(api_base: str, batch_id, token: str = "", userid: str = "") -> list[str]:
+    """Fetch ordered top-level subjects (or unwrapped root folders + loose Home items for folder-wise batches)."""
+    level = await fetch_batch_folder_level(api_base, batch_id, token=token, userid=userid, folder_path=[])
+    names: list[str] = []
+    seen: set[str] = set()
+    for it in level.get("items") or []:
+        val = it["path"] if it.get("kind") == "file" else it.get("name", "")
+        vk = _norm_path_key(val)
+        if val and vk not in seen:
+            seen.add(vk)
+            names.append(val)
     return names
 
 
@@ -2063,6 +2238,116 @@ async def _fetch_subtopics_or_concepts(session, api_base, batch_id, subject_id, 
     return []
 
 
+_SUBJECT_LEAF_NAMES = {
+    "english",
+    "physics",
+    "chemistry",
+    "biology",
+    "maths",
+    "mathematics",
+    "math",
+    "hindi",
+    "science",
+    "history",
+    "geography",
+    "polity",
+    "economy",
+    "economics",
+    "reasoning",
+    "gk",
+    "gs",
+    "sanskrit",
+    "computer",
+    "accounts",
+    "accountancy",
+    "business studies",
+    "sociology",
+    "psychology",
+}
+
+_PAIRING_SUBFOLDER_NAMES = {
+    "lecture",
+    "lectures",
+    "video",
+    "videos",
+    "class",
+    "classes",
+    "recorded",
+    "pdf",
+    "pdfs",
+    "class pdf",
+    "class pdfs",
+    "note",
+    "notes",
+    "class note",
+    "class notes",
+    "handwritten",
+    "handwritten note",
+    "handwritten notes",
+    "board pdf",
+    "board notes",
+    "slides",
+    "class slides",
+    "ppt",
+    "worksheet",
+    "worksheets",
+    "dpp",
+    "dpps",
+    "sheet",
+    "sheets",
+    "solution",
+    "solutions",
+    "practice",
+    "quiz",
+    "quizzes",
+    "test",
+    "tests",
+}
+
+
+def _disambiguate_forum_chapter(
+    root_folder_name: str,
+    raw_chapter: str,
+    root_sibling_keys: set[str] | None = None,
+) -> str:
+    """Keep nested subject folders like 'Assignment Of All Chapters ▸ ENGLISH' separate from top-level 'English' or parent."""
+    clean_root = " ".join(str(root_folder_name or "").split()).strip()
+    clean_raw = " ".join(str(raw_chapter or "").split()).strip()
+    raw_key = _norm_path_key(clean_raw)
+    root_key = _norm_path_key(clean_root)
+    if (
+        clean_root
+        and clean_raw
+        and raw_key != root_key
+        and "▸" not in clean_raw
+        and ((root_sibling_keys and raw_key in root_sibling_keys) or raw_key in _SUBJECT_LEAF_NAMES)
+    ):
+        return _join_folder_path(clean_root, clean_raw)
+    return _pick_smart_forum_chapter(clean_root, clean_raw)
+
+
+def _group_items_by_subfolder(items: list) -> list[list]:
+    """
+    Partition collected items by subfolder trail (preserving exact folder order) so
+    _interleave_chapter_items never mixes/reorders items across distinct chapters/folders.
+    Trailing pairing folders (e.g. 'LECTURES' and 'CLASS PDF') share their parent chapter group.
+    """
+    if len(items) <= 1:
+        return [items] if items else []
+    groups: dict[str, list] = {}
+    for it in items:
+        raw_trail = str(it.get("_custom_trail") or "").strip() if isinstance(it, dict) else ""
+        if raw_trail:
+            parts = [" ".join(p.split()).strip() for p in raw_trail.split("▸") if p.strip()]
+            if len(parts) >= 2 and parts[-1].casefold() in _PAIRING_SUBFOLDER_NAMES:
+                parts = parts[:-1]
+            gkey = _norm_path_key(FOLDER_PATH_SEP.join(parts))
+        else:
+            gkey = ""
+        groups.setdefault(gkey, []).append(it)
+    return list(groups.values())
+
+
 async def _enqueue_content_items(
     session,
     api_base,
@@ -2087,11 +2372,15 @@ async def _enqueue_content_items(
         primary_chapter_name or clean_chapter_trail.split("▸")[0],
     )
 
-    ordered_items = _interleave_chapter_items(
-        items,
-        chapter_name=forum_chapter,
-        subject_name=clean_subject,
-    )
+    ordered_items: list = []
+    for grp_items in _group_items_by_subfolder(items):
+        ordered_items.extend(
+            _interleave_chapter_items(
+                grp_items,
+                chapter_name=forum_chapter,
+                subject_name=clean_subject,
+            )
+        )
 
     for item in ordered_items:
         if stop_check and stop_check():
@@ -2426,12 +2715,74 @@ def _is_subject_selected(subject_name: str, selected_norm: set[str], subject_gro
     """Return True if subject_name passes selected_subjects filter or is explicitly routed in subject_groups."""
     if not selected_norm:
         return True
-    clean_cf = " ".join(str(subject_name or "").split()).strip().casefold()
+    clean_cf = _norm_path_key(subject_name)
     if clean_cf in selected_norm:
         return True
     if subject_groups and db_instance.resolve_subject_group(subject_groups, subject_name, None) is not None:
         return True
     return False
+
+
+def _collect_route_keys(subject_groups) -> set[str]:
+    if not subject_groups:
+        return set()
+    return {
+        _norm_path_key(k)
+        for k in db_instance.normalize_subject_groups_map(subject_groups).keys()
+        if k
+    }
+
+
+def _has_descendant_selection(cur_key: str, selected_norm: set[str], sg_keys: set[str]) -> bool:
+    """Return True if any selected subject path or routed subject_group lives strictly under cur_key."""
+    if not cur_key:
+        return False
+    for sel in selected_norm:
+        if _is_path_prefix(cur_key, sel):
+            return True
+    for sgk in sg_keys:
+        if _is_path_prefix(cur_key, sgk):
+            return True
+    return False
+
+
+def _is_path_selected(path_parts: list[str], selected_norm: set[str], subject_groups=None, sg_keys: set[str] | None = None) -> bool:
+    """Return True if path_parts matches selected_subjects or subject_groups (exact path or any ancestor)."""
+    if not selected_norm:
+        return True
+    if sg_keys is None:
+        sg_keys = _collect_route_keys(subject_groups)
+    prefix_parts: list[str] = []
+    for seg in path_parts:
+        prefix_parts.append(seg)
+        pkey = _norm_path_key(_join_folder_path(*prefix_parts))
+        if pkey in selected_norm or pkey in sg_keys:
+            return True
+    if len(path_parts) == 1 and subject_groups:
+        if db_instance.resolve_subject_group(subject_groups, path_parts[0], None) is not None:
+            return True
+    return False
+
+
+def _filter_loose_files(
+    files: list[dict],
+    base_parts: list[str],
+    selected_norm: set[str],
+    parent_selected: bool,
+    sg_keys: set[str],
+) -> list[dict]:
+    """Filter loose files at a folder level against exact path selections when parent isn't wholly selected."""
+    if not files or not selected_norm or parent_selected:
+        return files
+    matched: list[dict] = []
+    for entry in files:
+        ftitle = _folder_entry_name(entry)
+        if not ftitle:
+            continue
+        fkey = _norm_path_key(_join_folder_path(*base_parts, ftitle))
+        if fkey in selected_norm or fkey in sg_keys:
+            matched.append(entry)
+    return matched
 
 
 async def _crawl_folder_tree(
@@ -2451,6 +2802,11 @@ async def _crawl_folder_tree(
     folder_thumb: str = "",
     selected_subjects=None,
     subject_groups=None,
+    _unwrap_depth: int = 0,
+    _wrapper_label: str = "",
+    _active_path: list[str] | None = None,
+    _parent_selected: bool = False,
+    _root_sibling_keys: set[str] | None = None,
 ):
     """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
     if stop_check and stop_check():
@@ -2475,42 +2831,66 @@ async def _crawl_folder_tree(
             entry["_parent_id"] = str(parent_id)
             files.append(entry)
 
-    # Ensure video/lecture folders are processed before PDF-only folders at the same level
-    folders.sort(
-        key=lambda f: (
-            1
-            if any(
-                w in str(f.get("Title") or f.get("title") or f.get("name") or "").lower()
-                for w in ("pdf", "notes", "ebook", "sheet", "worksheet")
+    # Ensure video/lecture folders run before sibling PDF-only folders ONLY when both types coexist here
+    _fnames_low = [str(f.get("Title") or f.get("title") or f.get("name") or "").lower() for f in folders]
+    _has_lec_folder = any(any(w in nm for w in ("video", "lecture", "class")) for nm in _fnames_low)
+    _has_pdf_folder = any(
+        any(w in nm for w in ("pdf", "notes", "ebook", "sheet", "worksheet"))
+        and not any(w in nm for w in ("video", "lecture", "class"))
+        for nm in _fnames_low
+    )
+    if _has_lec_folder and _has_pdf_folder:
+        folders.sort(
+            key=lambda f: (
+                1
+                if any(
+                    w in str(f.get("Title") or f.get("title") or f.get("name") or "").lower()
+                    for w in ("pdf", "notes", "ebook", "sheet", "worksheet")
+                )
+                and not any(
+                    w in str(f.get("Title") or f.get("title") or f.get("name") or "").lower()
+                    for w in ("video", "lecture", "class")
+                )
+                else 0
             )
-            and not any(
-                w in str(f.get("Title") or f.get("title") or f.get("name") or "").lower()
-                for w in ("video", "lecture", "class")
-            )
-            else 0
         )
+
+    level_sibling_keys = (
+        {_norm_path_key(_folder_entry_name(f)) for f in folders if _folder_entry_name(f)}
+        if not root_folder_name
+        else (_root_sibling_keys or set())
     )
 
     selected_norm = {
-        " ".join(str(x).split()).casefold()
+        _norm_path_key(x)
         for x in (selected_subjects or [])
         if str(x).strip()
     }
+    sg_keys = _collect_route_keys(subject_groups)
 
-    if files and (not selected_norm or (root_folder_name and _is_subject_selected(root_folder_name, selected_norm, subject_groups))):
-        sub_trail = [f for f in folder_trail if f.lower() != root_folder_name.lower()]
-        caption_chapter = " ▸ ".join(sub_trail) if sub_trail else root_folder_name
-        primary_chap = _pick_smart_forum_chapter(
-            root_folder_name,
-            sub_trail[0] if sub_trail else root_folder_name,
+    effective_file_root = root_folder_name or _wrapper_label or "Home"
+    file_base_parts = list(_active_path or []) if root_folder_name else ([_wrapper_label] if _wrapper_label else ["Home"])
+    effective_parent_selected = _parent_selected or (not selected_norm) or (
+        bool(root_folder_name) and _is_path_selected(file_base_parts, selected_norm, subject_groups, sg_keys)
+    )
+    if not root_folder_name and _wrapper_label and selected_norm:
+        effective_parent_selected = _parent_selected or (_norm_path_key(_wrapper_label) in selected_norm)
+    matched_files = _filter_loose_files(files, file_base_parts, selected_norm, effective_parent_selected, sg_keys)
+    if matched_files:
+        sub_trail = [f for f in folder_trail if f.lower() != effective_file_root.lower()]
+        caption_chapter = FOLDER_PATH_SEP.join(sub_trail) if sub_trail else effective_file_root
+        primary_chap = _disambiguate_forum_chapter(
+            effective_file_root,
+            sub_trail[0] if sub_trail else effective_file_root,
+            root_sibling_keys=level_sibling_keys,
         )
         await _enqueue_content_items(
             session,
             api_base,
             batch_id,
             headers,
-            files,
-            root_folder_name,
+            matched_files,
+            effective_file_root,
             caption_chapter,
             token,
             userid,
@@ -2536,7 +2916,43 @@ async def _crawl_folder_tree(
 
         cur_folder_thumb = extract_topic_thumbnail(folder) or folder_thumb
         if not root_folder_name:
-            if selected_norm and not _is_subject_selected(fname, selected_norm, subject_groups):
+            # Unwrap single generic wrapper folder like 'Home' so inner folders act as selectable subjects
+            if not files and _unwrap_depth < 3 and _is_wrapper_root_folder(fname, len(folders)):
+                child_entries = await _fetch_folder_entries(session, api_base, batch_id, headers, fid)
+                child_folders, _ = _split_folder_entries(child_entries)
+                if child_folders:
+                    legacy_home = bool(selected_norm and _norm_path_key(fname) in selected_norm)
+                    next_selected = None if legacy_home else selected_subjects
+                    LOGGER.info(f"[Folder Unwrap] Batch={batch_id} | Crawling inside '{fname}' ({len(child_folders)} subject folder(s))")
+                    await _crawl_folder_tree(
+                        session,
+                        api_base,
+                        batch_id,
+                        headers,
+                        fid,
+                        "",
+                        [],
+                        token,
+                        userid,
+                        queue,
+                        stats,
+                        stop_check,
+                        resolution=resolution,
+                        folder_thumb=cur_folder_thumb,
+                        selected_subjects=next_selected,
+                        subject_groups=subject_groups,
+                        _unwrap_depth=_unwrap_depth + 1,
+                        _wrapper_label=fname,
+                        _active_path=[],
+                        _parent_selected=(not next_selected),
+                    )
+                    continue
+
+            child_parts = [fname]
+            child_key = _norm_path_key(_join_folder_path(*child_parts))
+            exact_or_anc = (not selected_norm) or _is_path_selected(child_parts, selected_norm, subject_groups, sg_keys)
+            desc_match = (not exact_or_anc) and _has_descendant_selection(child_key, selected_norm, sg_keys)
+            if selected_norm and not exact_or_anc and not desc_match:
                 continue
             await _crawl_folder_tree(
                 session,
@@ -2553,32 +2969,72 @@ async def _crawl_folder_tree(
                 stop_check,
                 resolution=resolution,
                 folder_thumb=cur_folder_thumb,
-                selected_subjects=selected_subjects,
+                selected_subjects=None if exact_or_anc else selected_subjects,
                 subject_groups=subject_groups,
+                _unwrap_depth=_unwrap_depth,
+                _active_path=child_parts,
+                _parent_selected=exact_or_anc,
+                _root_sibling_keys=level_sibling_keys,
             )
         else:
-            primary_chap = _pick_smart_forum_chapter(root_folder_name, fname)
-            chapter_items = await _collect_folder_items_recursive(
-                session, api_base, batch_id, headers, fid, fname, stop_check
-            )
-            if chapter_items:
-                await _enqueue_content_items(
+            child_parts = list(_active_path or [root_folder_name]) + [fname]
+            child_key = _norm_path_key(_join_folder_path(*child_parts))
+            exact_or_anc = effective_parent_selected or _is_path_selected(child_parts, selected_norm, subject_groups, sg_keys)
+            desc_match = (not exact_or_anc) and _has_descendant_selection(child_key, selected_norm, sg_keys)
+            if selected_norm and not exact_or_anc and not desc_match:
+                continue
+            if desc_match:
+                await _crawl_folder_tree(
                     session,
                     api_base,
                     batch_id,
                     headers,
-                    chapter_items,
+                    fid,
                     root_folder_name,
-                    fname,
+                    list(folder_trail) + [fname],
                     token,
                     userid,
                     queue,
                     stats,
                     stop_check,
-                    primary_chapter_name=primary_chap,
                     resolution=resolution,
-                    chapter_thumb=cur_folder_thumb,
+                    folder_thumb=cur_folder_thumb,
+                    selected_subjects=selected_subjects,
+                    subject_groups=subject_groups,
+                    _unwrap_depth=_unwrap_depth,
+                    _active_path=child_parts,
+                    _parent_selected=False,
+                    _root_sibling_keys=level_sibling_keys,
                 )
+            else:
+                next_trail_parts = list(folder_trail) + [fname]
+                caption_chapter = FOLDER_PATH_SEP.join(next_trail_parts)
+                primary_chap = _disambiguate_forum_chapter(
+                    root_folder_name,
+                    folder_trail[0] if folder_trail else fname,
+                    root_sibling_keys=level_sibling_keys,
+                )
+                chapter_items = await _collect_folder_items_recursive(
+                    session, api_base, batch_id, headers, fid, caption_chapter, stop_check
+                )
+                if chapter_items:
+                    await _enqueue_content_items(
+                        session,
+                        api_base,
+                        batch_id,
+                        headers,
+                        chapter_items,
+                        root_folder_name,
+                        caption_chapter,
+                        token,
+                        userid,
+                        queue,
+                        stats,
+                        stop_check,
+                        primary_chapter_name=primary_chap,
+                        resolution=resolution,
+                        chapter_thumb=cur_folder_thumb,
+                    )
 
 
 async def stream_batch_apnaex_logic(
@@ -3232,34 +3688,132 @@ async def add_batch(bot, m, api, app_name):
             batch_thumb = await fetch_batch_thumbnail(api, bid, clean_token, userid=str(userid or ""))
 
         # ==========================================
-        # SUBJECT SELECTION (specific subjects or all)
+        # SUBJECT / NESTED FOLDER SELECTION (specific subjects/folders/files or all)
         # ==========================================
         selected_subjects = []
-        subject_names = await fetch_batch_subjects(
-            api, bid, clean_token, userid=str(userid or "")
+        root_level = await fetch_batch_folder_level(
+            api, bid, clean_token, userid=str(userid or ""), folder_path=[]
         )
+        is_folder_course = bool(root_level.get("is_folder_course"))
+        root_wrapper = str(root_level.get("wrapper_label") or "Home")
+        level_cache: dict[tuple[str, ...], dict] = {(): root_level}
+        cur_path: list[str] = []
+        picked: list[str] = []
+        picked_keys: set[str] = set()
+        notice = ""
 
-        if subject_names:
-            subject_lines = "\n".join(
-                f"<code>{i + 1}.</code> {html.escape(name)}"
-                for i, name in enumerate(subject_names)
-            )
-            subject_text = (
-                "<blockquote><b>📚 SELECT SUBJECTS TO UPLOAD</b></blockquote>\n\n"
-                f"<blockquote>{subject_lines}</blockquote>\n\n"
-                "Send subject numbers (e.g. <code>1,3,4</code>) or <code>all</code> for every subject:"
-            )
-            editable1 = await _edit_login_prompt(bot, editable1, subject_text)
-            subject_input = await bot.listen(chat_id=chat_id, timeout=300)
-            subject_choice = (
-                (subject_input.text or "all").strip().lower()
-                if subject_input
-                else "all"
-            )
-            await _safe_delete(subject_input)
-            if subject_choice in {"/cancel", "cancel"}:
-                raise ListenerCancelled()
-            if subject_choice not in ("all", "a", "*", ""):
+        if root_level.get("items"):
+            while True:
+                cur_level = level_cache.get(tuple(cur_path)) or {}
+                cur_items = cur_level.get("items") or []
+                lines = []
+                for i, it in enumerate(cur_items, 1):
+                    kind = it.get("kind", "subject")
+                    if kind == "folder":
+                        ic = "📁 "
+                    elif kind == "file":
+                        mt = str(it.get("material_type") or "").upper()
+                        ic = "🎬 " if "VIDEO" in mt else "📄 "
+                    elif kind == "test_series":
+                        ic = "📝 "
+                    else:
+                        ic = ""
+                    mark = "✅ " if _norm_path_key(it["path"]) in picked_keys else ""
+                    lines.append(f"<code>{i}.</code> {mark}{ic}{html.escape(it['name'])}")
+                subject_lines = "\n".join(lines)
+                loc_label = _join_folder_path(root_wrapper, *cur_path) if is_folder_course else ""
+                loc_line = f"<blockquote>📍 <b>Folder:</b> <code>{html.escape(loc_label)}</code></blockquote>\n" if loc_label else ""
+                picked_line = (
+                    f"<blockquote>✅ <b>Picked ({len(picked)}):</b> "
+                    + ", ".join(f"<code>{html.escape(p[:28])}</code>" for p in picked[:6])
+                    + (f" (+{len(picked) - 6})" if len(picked) > 6 else "")
+                    + "</blockquote>\n"
+                    if picked
+                    else ""
+                )
+                notice_line = f"<blockquote><i>{html.escape(notice)}</i></blockquote>\n" if notice else ""
+                notice = ""
+                if is_folder_course:
+                    prompt_hint = (
+                        "Send numbers (e.g. <code>1,3</code>) or <code>all</code>:\n"
+                        "• <code>open 3</code> — folder ke andar dekhein\n"
+                        "• <code>add 1,2</code> — pick karke dusra folder browse karein\n"
+                        "• <code>back</code> — wapas upar • <code>done</code> — picked save karein"
+                    )
+                else:
+                    prompt_hint = "Send subject numbers (e.g. <code>1,3,4</code>) or <code>all</code> for every subject:"
+                subject_text = (
+                    "<blockquote><b>📚 SELECT SUBJECTS TO UPLOAD</b></blockquote>\n\n"
+                    f"{loc_line}{picked_line}{notice_line}"
+                    f"<blockquote>{subject_lines}</blockquote>\n\n"
+                    f"{prompt_hint}"
+                )
+                editable1 = await _edit_login_prompt(bot, editable1, subject_text)
+                subject_input = await bot.listen(chat_id=chat_id, timeout=300)
+                raw_choice = (
+                    (subject_input.text or "all").strip()
+                    if subject_input
+                    else "all"
+                )
+                subject_choice = raw_choice.lower()
+                await _safe_delete(subject_input)
+                if subject_choice in {"/cancel", "cancel"}:
+                    raise ListenerCancelled()
+                if subject_choice in ("all", "a", "*", ""):
+                    selected_subjects = []
+                    break
+                if subject_choice == "done":
+                    selected_subjects = list(picked)
+                    break
+                if is_folder_course and subject_choice in ("back", "b"):
+                    if cur_path:
+                        cur_path.pop()
+                    else:
+                        notice = "Already at top level."
+                    continue
+                if is_folder_course and (subject_choice.startswith("open ") or subject_choice.startswith("o ")):
+                    idx_s = subject_choice.split(None, 1)[1].strip()
+                    if not idx_s.isdigit():
+                        notice = "Use e.g. open 3"
+                        continue
+                    oi = int(idx_s) - 1
+                    if not (0 <= oi < len(cur_items)):
+                        notice = "Invalid folder number."
+                        continue
+                    target_it = cur_items[oi]
+                    if target_it.get("kind") != "folder":
+                        notice = f"'{target_it['name']}' folder nahi hai (file/test)."
+                        continue
+                    next_path = cur_path + [target_it["name"]]
+                    nk = tuple(next_path)
+                    if nk not in level_cache:
+                        sub_lvl = await fetch_batch_folder_level(
+                            api, bid, clean_token, userid=str(userid or ""), folder_path=next_path
+                        )
+                        level_cache[nk] = sub_lvl
+                    if not (level_cache[nk].get("items") or []):
+                        notice = f"'{target_it['name']}' khali folder hai."
+                        continue
+                    cur_path = next_path
+                    continue
+                is_add_cmd = is_folder_course and (subject_choice.startswith("add ") or subject_choice.startswith("+"))
+                if is_add_cmd:
+                    num_part = subject_choice[4:].strip() if subject_choice.startswith("add ") else subject_choice[1:].strip()
+                    try:
+                        indexes = sorted({int(x.strip()) - 1 for x in num_part.split(",") if x.strip()})
+                        added = 0
+                        for i in indexes:
+                            if 0 <= i < len(cur_items):
+                                pval = cur_items[i]["path"]
+                                pk = _norm_path_key(pval)
+                                if pk not in picked_keys:
+                                    picked.append(pval)
+                                    picked_keys.add(pk)
+                                    added += 1
+                        notice = f"Added {added} item(s). Browse more or send 'done'." if added else "No valid items added."
+                    except ValueError:
+                        notice = "Use e.g. add 1,2"
+                    continue
                 try:
                     indexes = sorted(
                         {
@@ -3268,14 +3822,21 @@ async def add_batch(bot, m, api, app_name):
                             if x.strip()
                         }
                     )
-                    selected_subjects = [
-                        subject_names[i] for i in indexes if 0 <= i < len(subject_names)
+                    chosen_items = [
+                        cur_items[i]["path"] for i in indexes if 0 <= i < len(cur_items)
                     ]
-                    if not selected_subjects:
+                    if not chosen_items and not picked:
                         await editable1.edit_text(
                             "<blockquote><b>❌ NO VALID SUBJECTS SELECTED</b>\n<i>Upload cancelled.</i></blockquote>"
                         )
                         return
+                    for pval in chosen_items:
+                        pk = _norm_path_key(pval)
+                        if pk not in picked_keys:
+                            picked.append(pval)
+                            picked_keys.add(pk)
+                    selected_subjects = list(picked)
+                    break
                 except ValueError:
                     await editable1.edit_text(
                         "<blockquote><b>❌ INVALID SUBJECT SELECTION</b>\n<i>Upload cancelled.</i></blockquote>"

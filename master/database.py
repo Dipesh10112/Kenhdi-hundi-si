@@ -491,7 +491,16 @@ class Database:
         )
 
     @staticmethod
-    def normalize_subject_groups_map(raw_groups) -> dict[str, tuple[str, str]]:
+    def _norm_route_key(name: str) -> str:
+        """Normalize subject or nested folder path ('A ▸ B') for case-insensitive matching."""
+        raw = " ".join(str(name or "").split()).strip()
+        if "▸" in raw:
+            parts = [" ".join(p.split()).strip() for p in raw.split("▸")]
+            raw = " ▸ ".join(p for p in parts if p)
+        return raw.casefold()
+
+    @classmethod
+    def normalize_subject_groups_map(cls, raw_groups) -> dict[str, tuple[str, str]]:
         """Normalize stored subject_groups (list or dict) to {casefold_key: (display_name, group_id_str)}."""
         out: dict[str, tuple[str, str]] = {}
         if isinstance(raw_groups, dict):
@@ -499,7 +508,7 @@ class Database:
                 disp = " ".join(str(k or "").split()).strip()
                 gid = str(v or "").strip()
                 if disp and gid:
-                    out[disp.casefold()] = (disp, gid)
+                    out[cls._norm_route_key(disp)] = (disp, gid)
         elif isinstance(raw_groups, list):
             for item in raw_groups:
                 if not isinstance(item, dict):
@@ -507,7 +516,7 @@ class Database:
                 disp = " ".join(str(item.get("subject") or item.get("name") or "").split()).strip()
                 gid = str(item.get("group_id") or "").strip()
                 if disp and gid:
-                    out[disp.casefold()] = (disp, gid)
+                    out[cls._norm_route_key(disp)] = (disp, gid)
         return out
 
     @classmethod
@@ -517,17 +526,24 @@ class Database:
         subject_name: str,
         default_group_id,
         fallback_names=(),
+        priority_names=(),
     ):
-        """Return custom target group_id mapped for subject_name (or fallback chapter/series names), else default_group_id."""
+        """Return custom target group_id mapped for subject_name (nested priority_names checked first), else default_group_id."""
         if not raw_groups:
             return default_group_id
         mapped = cls.normalize_subject_groups_map(raw_groups)
         if not mapped:
             return default_group_id
 
+        # 0. Exact match on nested full paths (e.g. "Batch 1.0 Recorded Content ▸ PHYSICS") before broad parent names
+        for raw_p in (priority_names or ()):
+            pk = cls._norm_route_key(raw_p)
+            if pk and pk in mapped:
+                return mapped[pk][1]
+
         candidates: list[str] = []
         for raw_cand in (subject_name, *(fallback_names or ())):
-            ck = " ".join(str(raw_cand or "").split()).strip().casefold()
+            ck = cls._norm_route_key(raw_cand)
             if ck and ck not in candidates:
                 candidates.append(ck)
         if not candidates:
@@ -546,12 +562,13 @@ class Database:
                     return mapped[ak][1]
 
         # 3. Unambiguous word-boundary match on PRIMARY subject_name only (avoids misrouting e.g. Physics ch "Basic Maths")
-        primary_ck = " ".join(str(subject_name or "").split()).strip().casefold()
+        primary_ck = cls._norm_route_key(subject_name)
         if primary_ck:
             hits = {
                 gid
                 for mk, (_, gid) in mapped.items()
                 if len(mk) >= 4
+                and "▸" not in mk
                 and re.search(rf"(?<![a-z0-9]){re.escape(mk)}(?![a-z0-9])", primary_ck)
             }
             if len(hits) == 1:
@@ -566,7 +583,7 @@ class Database:
         clean_name = " ".join(str(subject_name or "").split()).strip()
         if not clean_name:
             return []
-        key = clean_name.casefold()
+        key = self._norm_route_key(clean_name)
         batch_doc = await self.get_batch(course_id)
         cur_map = self.normalize_subject_groups_map((batch_doc or {}).get("subject_groups"))
         is_reset = group_id is None or str(group_id).strip().lower() in ("", "off", "none", "null", "default", "reset")
@@ -584,7 +601,7 @@ class Database:
         }
         # If the batch uses a filtered selected_subjects list, auto-include the routed subject so it isn't skipped.
         cur_sel = [" ".join(str(s).split()).strip() for s in ((batch_doc or {}).get("selected_subjects") or []) if str(s).strip()]
-        if not is_reset and cur_sel and key not in {s.casefold() for s in cur_sel}:
+        if not is_reset and cur_sel and key not in {self._norm_route_key(s) for s in cur_sel}:
             cur_sel.append(clean_name)
             set_fields["selected_subjects"] = cur_sel
 
@@ -597,8 +614,8 @@ class Database:
         )
         return entries
 
-    @staticmethod
-    def normalize_subject_topic_modes(raw_modes) -> dict[str, tuple[str, str]]:
+    @classmethod
+    def normalize_subject_topic_modes(cls, raw_modes) -> dict[str, tuple[str, str]]:
         """Normalize stored subject_topic_modes (list or dict) to {casefold_key: (display_name, mode)}."""
         out: dict[str, tuple[str, str]] = {}
         valid = {"sub", "subject", "none"}
@@ -607,7 +624,7 @@ class Database:
                 disp = " ".join(str(k or "").split()).strip()
                 mode = str(v or "").strip().lower()
                 if disp and mode in valid:
-                    out[disp.casefold()] = (disp, mode)
+                    out[cls._norm_route_key(disp)] = (disp, mode)
         elif isinstance(raw_modes, list):
             for item in raw_modes:
                 if not isinstance(item, dict):
@@ -615,7 +632,7 @@ class Database:
                 disp = " ".join(str(item.get("subject") or item.get("name") or "").split()).strip()
                 mode = str(item.get("mode") or "").strip().lower()
                 if disp and mode in valid:
-                    out[disp.casefold()] = (disp, mode)
+                    out[cls._norm_route_key(disp)] = (disp, mode)
         return out
 
     @classmethod
@@ -624,9 +641,10 @@ class Database:
         batch_doc: dict | None,
         subject_name: str,
         fallback_names=(),
+        priority_names=(),
     ) -> str:
         """
-        Return effective topic mode for a subject:
+        Return effective topic mode for a subject (nested priority_names checked first):
         - 'sub'     : Create separate Forum Topics for inner chapters/topics (default)
         - 'subject' : Create 1 Forum Topic for the subject; post inner chapters inline with thumb+name
         - 'none'    : Do not create any Forum Topic; post inline thumb+name cards in General
@@ -635,9 +653,16 @@ class Database:
             return "sub"
 
         mode_map = cls.normalize_subject_topic_modes(batch_doc.get("subject_topic_modes"))
+
+        # 0. Exact match on nested full paths (e.g. "Batch 1.0 Recorded Content ▸ PHYSICS")
+        for raw_p in (priority_names or ()):
+            pk = cls._norm_route_key(raw_p)
+            if pk and pk in mode_map:
+                return mode_map[pk][1]
+
         candidates: list[str] = []
         for raw_cand in (subject_name, *(fallback_names or ())):
-            ck = " ".join(str(raw_cand or "").split()).strip().casefold()
+            ck = cls._norm_route_key(raw_cand)
             if ck and ck not in candidates:
                 candidates.append(ck)
 
@@ -647,12 +672,13 @@ class Database:
                 return mode_map[ck][1]
 
         # 2. Word-boundary match on primary subject_name for manual/short names
-        primary_ck = " ".join(str(subject_name or "").split()).strip().casefold()
+        primary_ck = cls._norm_route_key(subject_name)
         if primary_ck and mode_map:
             hits = {
                 mode
                 for mk, (_, mode) in mode_map.items()
                 if len(mk) >= 4
+                and "▸" not in mk
                 and re.search(rf"(?<![a-z0-9]){re.escape(mk)}(?![a-z0-9])", primary_ck)
             }
             if len(hits) == 1:
@@ -662,16 +688,20 @@ class Database:
         raw_list = batch_doc.get("no_topic_subjects") or []
         if raw_list:
             disabled_cf = {
-                " ".join(str(x).split()).strip().casefold()
+                cls._norm_route_key(x)
                 for x in raw_list
                 if str(x).strip()
             }
+            for raw_p in (priority_names or ()):
+                pk = cls._norm_route_key(raw_p)
+                if pk and pk in disabled_cf:
+                    return "none"
             for ck in candidates:
                 if ck in disabled_cf:
                     return "none"
             if primary_ck:
                 for dk in disabled_cf:
-                    if len(dk) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(dk)}(?![a-z0-9])", primary_ck):
+                    if len(dk) >= 4 and "▸" not in dk and re.search(rf"(?<![a-z0-9]){re.escape(dk)}(?![a-z0-9])", primary_ck):
                         return "none"
 
         # 4. Global batch mode (fallback to legacy no_topic_mode bool)

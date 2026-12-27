@@ -1308,11 +1308,31 @@ async def start_live_stream_batch(
             subj = item.get("subjectName", "General")
             topc = item.get("topicName", "General")
             chap = item.get("chapterName", "")
+            clean_sub_t = " ".join(str(subj or "").split()).strip()
+            clean_topc = " ".join(str(topc or "").split()).strip()
+            clean_chap = " ".join(str(chap or "").split()).strip()
+            topc_root = str(topc or "").split("▸")[0].strip()
+            item_name_clean = " ".join(str(item.get("name") or "").split()).strip()
+            path_priority = []
+            if clean_sub_t:
+                for nested_tail in (clean_topc, topc_root, clean_chap, item_name_clean):
+                    if nested_tail and nested_tail.casefold() != clean_sub_t.casefold():
+                        cand_path = f"{clean_sub_t} ▸ {nested_tail}"
+                        if cand_path not in path_priority:
+                            path_priority.append(cand_path)
+            path_priority_tup = tuple(path_priority)
+            # Avoid letting a bare nested leaf (e.g. 'ENGLISH' inside 'Assignment Of All Chapters')
+            # get hijacked by a top-level 'English' group or topic-mode rule.
+            is_disambiguated_nested = "▸" in clean_chap or (
+                bool(clean_topc) and "▸" in clean_topc and clean_sub_t.casefold() != topc_root.casefold()
+            )
+            route_fallbacks = (clean_chap,) if is_disambiguated_nested else (chap, topc_root)
             raw_item_chat = db_instance.resolve_subject_group(
                 latest_doc.get("subject_groups"),
                 subj,
                 chat_id,
-                fallback_names=(chap, str(topc or "").split("▸")[0].strip()),
+                fallback_names=route_fallbacks,
+                priority_names=path_priority_tup,
             )
             item_chat_id = (
                 int(str(raw_item_chat).strip())
@@ -1331,14 +1351,21 @@ async def start_live_stream_batch(
             topic_mode = db_instance.resolve_subject_topic_mode(
                 latest_doc,
                 subj,
-                fallback_names=(chap, str(topc or "").split("▸")[0].strip()),
+                fallback_names=route_fallbacks,
+                priority_names=path_priority_tup,
             )
             allow_topic = topic_mode != "none"
             item["_topic_mode"] = topic_mode
             item["_allow_topic"] = allow_topic
             if topic_mode == "subject":
-                clean_sub_t = " ".join(str(subj or "").split()).strip()
-                forum_title = (clean_sub_t or inner_forum_title)[:120]
+                matched_nested_title = ""
+                mode_map = db_instance.normalize_subject_topic_modes(latest_doc.get("subject_topic_modes"))
+                for pk in path_priority_tup:
+                    p_norm = db_instance._norm_route_key(pk)
+                    if p_norm in mode_map:
+                        matched_nested_title = pk.split("▸")[-1].strip()
+                        break
+                forum_title = (matched_nested_title or clean_sub_t or inner_forum_title)[:120]
             else:
                 forum_title = inner_forum_title
             is_forum_chat = bool(allow_topic and await _chat_supports_topics(bot, item_chat_id))

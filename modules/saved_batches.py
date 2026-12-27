@@ -17,7 +17,13 @@ from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_ui_btn, send_ui_message
 from listener import ListenerCancelled
 from master.database import db_instance
-from modules.appx_master import fetch_batch_subjects
+from modules.appx_master import (
+    _is_path_prefix,
+    _join_folder_path,
+    _norm_path_key,
+    fetch_batch_folder_level,
+    fetch_batch_subjects,
+)
 from modules.captions import (
     _format_item_captions,
     extract_credit_from_message,
@@ -48,6 +54,8 @@ from modules.tg_dedup import (
 
 SCHEDULE_PRESETS = ("06:00", "09:00", "12:00", "18:00", "21:00", "23:00")
 _BATCH_SUBJECTS_CACHE: dict[tuple[str, str], list[str]] = {}
+_BATCH_FOLDER_LEVEL_CACHE: dict[tuple[str, str, tuple[str, ...]], dict] = {}
+_BATCH_BROWSE_PATH: dict[tuple[str, str, str], list[str]] = {}
 
 
 def back_close_keyboard() -> KM:
@@ -271,11 +279,109 @@ def format_topics_label(selected_subjects) -> str:
     return f"{', '.join(items[:2])} (+{len(items) - 2} more)"
 
 
+def _clear_batch_folder_cache(uid: int | str, cid: str):
+    prefix = (str(uid), str(cid))
+    _BATCH_SUBJECTS_CACHE.pop(prefix, None)
+    for k in [ck for ck in _BATCH_FOLDER_LEVEL_CACHE if ck[0] == prefix[0] and ck[1] == prefix[1]]:
+        _BATCH_FOLDER_LEVEL_CACHE.pop(k, None)
+
+
+def _get_browse_path(uid: int | str, cid: str, mode: str) -> list[str]:
+    return list(_BATCH_BROWSE_PATH.get((str(uid), str(cid), mode), []))
+
+
+def _set_browse_path(uid: int | str, cid: str, mode: str, path: list[str] | None):
+    key = (str(uid), str(cid), mode)
+    clean = [" ".join(str(p).split()).strip() for p in (path or []) if str(p or "").strip()]
+    if clean:
+        _BATCH_BROWSE_PATH[key] = clean
+    else:
+        _BATCH_BROWSE_PATH.pop(key, None)
+
+
+def _strings_to_level(names: list[str]) -> dict:
+    items = []
+    for n in names or []:
+        clean = " ".join(str(n).split()).strip()
+        if clean:
+            kind = "file" if "▸" in clean else "subject"
+            disp = clean.split("▸")[-1].strip() if kind == "file" else clean
+            items.append({"name": disp, "path": clean, "kind": kind, "fid": "", "material_type": ""})
+    return {"is_folder_course": False, "wrapper_label": "", "path": [], "items": items}
+
+
+def _level_to_items(level: dict | None, subject_names: list[str] | None) -> list[dict]:
+    if isinstance(level, dict) and level.get("items"):
+        return list(level["items"])
+    return _strings_to_level(list(subject_names or [])).get("items", [])
+
+
+def _folder_item_icon(item: dict) -> str:
+    kind = item.get("kind", "subject")
+    if kind == "folder":
+        return "📁"
+    if kind == "file":
+        mt = str(item.get("material_type") or "").upper()
+        return "🎬" if "VIDEO" in mt else "📄"
+    if kind == "test_series":
+        return "📝"
+    return ""
+
+
+def _path_selection_state(item_path: str, selected_keys: set[str], kind: str) -> str:
+    """Return 'exact', 'ancestor', 'partial', or 'none' for item_path against selected_keys."""
+    ik = _norm_path_key(item_path)
+    if not ik or not selected_keys:
+        return "none"
+    if ik in selected_keys:
+        return "exact"
+    parts = [p.strip() for p in item_path.split("▸") if p.strip()]
+    if len(parts) > 1:
+        acc: list[str] = []
+        for seg in parts[:-1]:
+            acc.append(seg)
+            if _norm_path_key(_join_folder_path(*acc)) in selected_keys:
+                return "ancestor"
+    if kind == "folder" and any(_is_path_prefix(ik, sk) for sk in selected_keys):
+        return "partial"
+    return "none"
+
+
+def _has_child_key(item_path: str, key_set: set[str], kind: str) -> bool:
+    if kind != "folder" or not key_set:
+        return False
+    ik = _norm_path_key(item_path)
+    return any(_is_path_prefix(ik, k) for k in key_set)
+
+
+def _toggle_path_selection(cur_sel: list[str], target_path: str, kind: str = "folder") -> tuple[list[str], str, bool]:
+    """Toggle target_path in cur_sel with ancestor/partial handling. Returns (new_list, toast, blocked)."""
+    clean_sel = [" ".join(str(x).split()).strip() for x in (cur_sel or []) if str(x).strip()]
+    sel_keys = {_norm_path_key(x) for x in clean_sel}
+    target_clean = " ".join(str(target_path or "").split()).strip()
+    target_key = _norm_path_key(target_clean)
+    disp = target_clean.split("▸")[-1].strip() if "▸" in target_clean else target_clean
+    state = _path_selection_state(target_clean, sel_keys, kind)
+    if state == "ancestor":
+        return clean_sel, "ℹ️ Parent folder selected — pehle parent off karein", True
+    if state == "exact":
+        new_sel = [s for s in clean_sel if _norm_path_key(s) != target_key]
+        msg_txt = f"➖ Removed: {disp[:30]}" if new_sel else "🌐 All Topics active"
+        return new_sel, msg_txt, False
+    # Add target_path and drop redundant narrower child picks beneath it
+    new_sel = [s for s in clean_sel if not _is_path_prefix(target_key, _norm_path_key(s))]
+    if _norm_path_key(target_clean) not in {_norm_path_key(s) for s in new_sel}:
+        new_sel.append(target_clean)
+    return new_sel, f"✅ Added: {disp[:32]}", False
+
+
 async def get_or_fetch_batch_subjects(
     uid: int, cid: str, batch_doc: dict, force_refresh: bool = False
 ) -> list[str]:
     """Load batch topics/subjects from cache or live AppX/ClassX API."""
     cache_key = (str(uid), str(cid))
+    if force_refresh:
+        _clear_batch_folder_cache(uid, cid)
     if not force_refresh and cache_key in _BATCH_SUBJECTS_CACHE:
         return _BATCH_SUBJECTS_CACHE[cache_key]
 
@@ -288,17 +394,86 @@ async def get_or_fetch_batch_subjects(
     return names
 
 
+async def get_or_fetch_batch_folder_level(
+    uid: int,
+    cid: str,
+    batch_doc: dict,
+    folder_path: list[str] | None = None,
+    force_refresh: bool = False,
+) -> dict:
+    """Load one selectable folder/subject level (with Home unwrap & lazy drill-down caching)."""
+    path_tup = tuple(" ".join(str(p).split()).strip() for p in (folder_path or []) if str(p or "").strip())
+    cache_key = (str(uid), str(cid), path_tup)
+    if force_refresh:
+        _clear_batch_folder_cache(uid, cid)
+    if not force_refresh and cache_key in _BATCH_FOLDER_LEVEL_CACHE:
+        return _BATCH_FOLDER_LEVEL_CACHE[cache_key]
+
+    api_base = str(batch_doc.get("api") or "").strip()
+    token = str(batch_doc.get("token") or "").replace("Bearer ", "").strip()
+    userid = str(batch_doc.get("userid") or extract_userid_from_jwt(token))
+    level = await fetch_batch_folder_level(
+        api_base, batch_doc.get("course_id", cid), token, userid=userid, folder_path=list(path_tup)
+    )
+    if level.get("items"):
+        _BATCH_FOLDER_LEVEL_CACHE[cache_key] = level
+        if not path_tup:
+            root_names = [
+                it["path"] if it.get("kind") == "file" else it.get("name", "")
+                for it in level["items"]
+                if it.get("name") or it.get("path")
+            ]
+            if root_names:
+                _BATCH_SUBJECTS_CACHE[(str(uid), str(cid))] = root_names
+        return level
+
+    # Fallback when root subject loader / mock provides flat subject names
+    if not path_tup:
+        names = await get_or_fetch_batch_subjects(uid, cid, batch_doc, force_refresh=force_refresh)
+        if names:
+            return _strings_to_level(names)
+    return level
+
+
+def _format_loc_line(folder_path: list[str] | None, wrapper_label: str = "", is_folder_course: bool = False) -> str:
+    if not is_folder_course and not folder_path:
+        return ""
+    loc = _join_folder_path(wrapper_label or "Home", *(folder_path or []))
+    return f"\n📂 <b>Folder:</b> <code>{html.escape(loc)}</code>"
+
+
 def build_topics_selector_keyboard(
-    cid, subject_names: list[str], selected_subjects: list[str] | None, page: int = 0
+    cid,
+    subject_names: list[str],
+    selected_subjects: list[str] | None,
+    page: int = 0,
+    level_items: list[dict] | None = None,
+    folder_path: list[str] | None = None,
+    is_folder_course: bool = False,
 ) -> KM:
-    """Build inline tap-to-toggle keyboard for saved batch topic/subject selection."""
-    selected_cf = {
-        " ".join(str(x).split()).casefold()
+    """Build inline tap-to-toggle + folder drill-down keyboard for saved batch topic/subject selection."""
+    selected_keys = {
+        _norm_path_key(x)
         for x in (selected_subjects or [])
         if str(x).strip()
     }
-    all_active = not selected_cf
-    rows = [
+    all_active = not selected_keys
+    cur_items = level_items if level_items is not None else _strings_to_level(subject_names).get("items", [])
+    cur_path = list(folder_path or [])
+    rows = []
+
+    if cur_path:
+        cur_full = _join_folder_path(*cur_path)
+        w_state = _path_selection_state(cur_full, selected_keys, "folder")
+        w_icon = "✅" if w_state in ("exact", "ancestor") else ("◐" if w_state == "partial" else "⬜")
+        rows.append(
+            [
+                KB("⬆️ Back", callback_data=f"set_subj:b:{cid}", style="primary"),
+                KB(f"{w_icon} Whole Folder", callback_data=f"set_subj:w:{cid}", style="success" if w_state in ("exact", "ancestor") else None),
+            ]
+        )
+
+    rows.append(
         [
             KB(
                 "🌐 All Topics ✅" if all_active else "🌐 Select All Topics",
@@ -306,22 +481,41 @@ def build_topics_selector_keyboard(
                 style="success" if all_active else "primary",
             )
         ]
-    ]
+    )
 
     page_size = 8
-    total = len(subject_names)
+    total = len(cur_items)
     total_pages = max(1, (total + page_size - 1) // page_size)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * page_size
     end = min(start + page_size, total)
 
     for idx in range(start, end):
-        sname = subject_names[idx]
-        is_sel = sname.casefold() in selected_cf
-        icon = "✅" if is_sel else "⬜"
-        rows.append(
-            [KB(f"{icon} {sname[:48]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}", style="success" if is_sel else None)]
-        )
+        it = cur_items[idx]
+        kind = it.get("kind", "subject")
+        iname = it.get("name", "")
+        ipath = it.get("path", iname)
+        state = _path_selection_state(ipath, selected_keys, kind)
+        icon = "✅" if state in ("exact", "ancestor") else ("◐" if state == "partial" else "⬜")
+        btn_style = "success" if state in ("exact", "ancestor") else ("primary" if state == "partial" else None)
+        if kind == "folder":
+            rows.append(
+                [
+                    KB(f"{icon} {iname[:36]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}", style=btn_style),
+                    KB("📂 Open", callback_data=f"set_subj:o:{idx}:{cid}"),
+                ]
+            )
+        elif kind == "file":
+            fic = _folder_item_icon(it)
+            rows.append(
+                [KB(f"{icon} {fic} {iname[:43]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}", style=btn_style)]
+            )
+        else:
+            fic = _folder_item_icon(it)
+            prefix = f"{fic} " if fic else ""
+            rows.append(
+                [KB(f"{icon} {prefix}{iname[:45]}", callback_data=f"set_subj:t:{idx}:{safe_page}:{cid}", style=btn_style)]
+            )
 
     if total_pages > 1:
         nav_row = []
@@ -356,33 +550,57 @@ def format_subject_groups_label(raw_groups) -> str:
 
 
 def build_subject_groups_keyboard(
-    cid, subject_names: list[str], raw_groups, page: int = 0
+    cid,
+    subject_names: list[str],
+    raw_groups,
+    page: int = 0,
+    level_items: list[dict] | None = None,
+    folder_path: list[str] | None = None,
 ) -> KM:
-    """Build inline selector to map individual subjects to custom Telegram groups/channels."""
+    """Build inline selector (with folder drill-down) to map subjects/nested folders to custom Telegram groups."""
     mapped = db_instance.normalize_subject_groups_map(raw_groups)
+    mapped_keys = set(mapped.keys())
+    cur_items = level_items if level_items is not None else _strings_to_level(subject_names).get("items", [])
+    cur_path = list(folder_path or [])
     rows = []
+
+    if cur_path:
+        rows.append(
+            [
+                KB("⬆️ Back", callback_data=f"subj_grp:b:{cid}", style="primary"),
+                KB("📍 Map This Folder", callback_data=f"subj_grp:w:{cid}"),
+            ]
+        )
+
     page_size = 8
-    total = len(subject_names)
+    total = len(cur_items)
     total_pages = max(1, (total + page_size - 1) // page_size)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * page_size
     end = min(start + page_size, total)
 
     for idx in range(start, end):
-        sname = subject_names[idx]
-        custom_entry = mapped.get(" ".join(sname.split()).casefold())
-        icon = "📍" if custom_entry else "📂"
-        suffix = f" ({custom_entry[1][-6:]})" if custom_entry else ""
-        max_name = max(12, 42 - len(suffix))
-        rows.append(
-            [
-                KB(
-                    f"{icon} {sname[:max_name]}{suffix}",
-                    callback_data=f"subj_grp:s:{idx}:{safe_page}:{cid}",
-                    style="success" if custom_entry else None,
-                )
-            ]
-        )
+        it = cur_items[idx]
+        kind = it.get("kind", "subject")
+        iname = it.get("name", "")
+        ipath = it.get("path", iname)
+        custom_entry = mapped.get(_norm_path_key(ipath))
+        has_child_map = _has_child_key(ipath, mapped_keys, kind)
+        icon = "📍" if custom_entry else ("◐" if has_child_map else (_folder_item_icon(it) or "📂"))
+        suffix = f" ({custom_entry[1][-6:]})" if custom_entry else (" •" if has_child_map else "")
+        max_name = max(10, (32 if kind == "folder" else 42) - len(suffix))
+        btn_style = "success" if custom_entry else ("primary" if has_child_map else None)
+        if kind == "folder":
+            rows.append(
+                [
+                    KB(f"{icon} {iname[:max_name]}{suffix}", callback_data=f"subj_grp:s:{idx}:{safe_page}:{cid}", style=btn_style),
+                    KB("📂 Open", callback_data=f"subj_grp:o:{idx}:{cid}"),
+                ]
+            )
+        else:
+            rows.append(
+                [KB(f"{icon} {iname[:max_name]}{suffix}", callback_data=f"subj_grp:s:{idx}:{safe_page}:{cid}", style=btn_style)]
+            )
 
     if total_pages > 1:
         nav_row = []
@@ -404,14 +622,21 @@ def build_subject_groups_keyboard(
 
 
 def format_subject_groups_text(
-    cid, batch_name: str, default_gid, subject_names: list[str], raw_groups
+    cid,
+    batch_name: str,
+    default_gid,
+    subject_names: list[str],
+    raw_groups,
+    folder_path: list[str] | None = None,
+    wrapper_label: str = "",
+    is_folder_course: bool = False,
 ) -> str:
     """Format header & active mapping overview for per-subject group routing."""
     mapped = db_instance.normalize_subject_groups_map(raw_groups)
     cname = html.escape(str(batch_name or "Unknown"))
     if mapped:
         lines = "\n".join(
-            f"• <b>{html.escape(disp[:28])}</b> → <code>{html.escape(gid)}</code>"
+            f"• <b>{html.escape(disp[:34])}</b> → <code>{html.escape(gid)}</code>"
             for disp, gid in list(mapped.values())[:10]
         )
         more = f"\n<i>+{len(mapped) - 10} more...</i>" if len(mapped) > 10 else ""
@@ -419,16 +644,17 @@ def format_subject_groups_text(
     else:
         map_block = "<i>Abhi koi custom subject group set nahi hai (sab default group me jayenge).</i>"
 
+    loc_line = _format_loc_line(folder_path, wrapper_label, is_folder_course)
     hint = (
-        "<i>Neeche kisi subject par tap karke uske liye alag Group/Channel ID set karein:</i>"
-        if subject_names
+        "<i>Subject/folder par tap karke alag Group/Channel ID set karein — folder ke andar jaane ke liye <b>📂 Open</b> dabayein:</i>"
+        if (subject_names or is_folder_course)
         else "⚠️ <i>Live subjects load nahi hue — <b>Manual Map</b> use karein ya <b>Refresh List</b> dabayein.</i>"
     )
     return (
         f"<blockquote><b>📍 SUBJECT-WISE GROUP ROUTING</b></blockquote>\n\n"
         f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📚 <b>Batch:</b> {cname}\n"
-        f"🏠 <b>Default Group:</b> <code>{html.escape(str(default_gid or 'N/A'))}</code></blockquote>\n\n"
+        f"🏠 <b>Default Group:</b> <code>{html.escape(str(default_gid or 'N/A'))}</code>{loc_line}</blockquote>\n\n"
         f"<blockquote>{map_block}</blockquote>\n\n"
         f"{hint}"
     )
@@ -635,35 +861,103 @@ async def handle_subject_groups_callback(client, query):
         await query.answer("❌ Batch not found.", show_alert=True)
         return
 
+    cur_path = _get_browse_path(uid, cid, "grp")
     if sub_action == "r":
         await query.answer("🔄 Refreshing subjects...", show_alert=False)
-        subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
+        if cur_path and not level.get("items"):
+            cur_path = []
+            _set_browse_path(uid, cid, "grp", [])
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=False)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
         await edit_ui_message(
             client,
             query.message,
-            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
-            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0),
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups"), folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0, level_items=cur_items, folder_path=cur_path),
         )
         return
 
-    subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+    level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path)
+    cur_items = level.get("items") or []
+    subject_names = [it["path"] for it in cur_items]
+
+    if sub_action == "b":
+        if cur_path:
+            cur_path.pop()
+            _set_browse_path(uid, cid, "grp", cur_path)
+        await query.answer()
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
+        await edit_ui_message(
+            client,
+            query.message,
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups"), folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0, level_items=cur_items, folder_path=cur_path),
+        )
+        return
+
+    if sub_action == "o" and len(parts) >= 4 and parts[2].isdigit():
+        idx = int(parts[2])
+        if 0 <= idx < len(cur_items) and cur_items[idx].get("kind") == "folder":
+            next_path = cur_path + [cur_items[idx]["name"]]
+            next_level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=next_path)
+            if not (next_level.get("items") or []):
+                await query.answer("📭 Khali folder", show_alert=False)
+                return
+            _set_browse_path(uid, cid, "grp", next_path)
+            await query.answer()
+            n_items = next_level["items"]
+            n_names = [it["path"] for it in n_items]
+            await edit_ui_message(
+                client,
+                query.message,
+                format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), n_names, b.get("subject_groups"), folder_path=next_path, wrapper_label=next_level.get("wrapper_label", ""), is_folder_course=bool(next_level.get("is_folder_course"))),
+                reply_markup=build_subject_groups_keyboard(cid, n_names, b.get("subject_groups"), page=0, level_items=n_items, folder_path=next_path),
+            )
+            return
+        await query.answer("⚠️ Folder unavailable", show_alert=False)
+        return
+
     if sub_action == "p" and len(parts) >= 4 and parts[2].isdigit():
         safe_page = int(parts[2])
         await query.answer()
         await edit_ui_message(
             client,
             query.message,
-            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
-            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=safe_page),
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups"), folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=safe_page, level_items=cur_items, folder_path=cur_path),
         )
+        return
+
+    if sub_action == "w" and cur_path:
+        target_subject = _join_folder_path(*cur_path)
+        mapped = db_instance.normalize_subject_groups_map(b.get("subject_groups"))
+        cur_entry = mapped.get(_norm_path_key(target_subject))
+        cur_gid_label = cur_entry[1] if cur_entry else f"Default ({b.get('group_id', 'N/A')})"
+        await query.answer()
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>📍 SET GROUP FOR SUBJECT / FOLDER</b></blockquote>\n\n"
+            f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
+            f"📖 <b>Target:</b> {html.escape(target_subject)}\n"
+            f"📌 <b>Current:</b> <code>{html.escape(str(cur_gid_label))}</code></blockquote>\n\n"
+            f"Naya Group/Channel ID bhejein (e.g. <code>-1001234567890</code> — bot ko admin banayein pehle).\n"
+            f"Default batch group par wapas karne ke liye <code>default</code> bhejein <i>(120s timeout, <code>/cancel</code> to abort)</i>:",
+            reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subj_groups:{cid}", style="danger")]]),
+        )
+        asyncio.create_task(prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")))
         return
 
     if sub_action == "s" and len(parts) >= 5 and parts[2].isdigit():
         idx = int(parts[2])
-        if 0 <= idx < len(subject_names):
-            target_subject = subject_names[idx]
+        if 0 <= idx < len(cur_items):
+            target_subject = cur_items[idx]["path"]
             mapped = db_instance.normalize_subject_groups_map(b.get("subject_groups"))
-            cur_entry = mapped.get(" ".join(target_subject.split()).casefold())
+            cur_entry = mapped.get(_norm_path_key(target_subject))
             cur_gid_label = cur_entry[1] if cur_entry else f"Default ({b.get('group_id', 'N/A')})"
             await query.answer()
             await edit_ui_message(
@@ -680,12 +974,14 @@ async def handle_subject_groups_callback(client, query):
             asyncio.create_task(prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")))
             return
         await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
-        subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
         await edit_ui_message(
             client,
             query.message,
-            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
-            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0),
+            format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups"), folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+            reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0, level_items=cur_items, folder_path=cur_path),
         )
         return
 
@@ -731,16 +1027,20 @@ def format_topic_mode_label(batch_doc: dict | None) -> str:
 def build_topic_mode_keyboard(
     cid, subject_names: list[str], no_topic_mode: bool, no_topic_subjects: list[str] | None, page: int = 0,
     batch_topic_mode: str | None = None, subject_topic_modes=None,
+    level_items: list[dict] | None = None, folder_path: list[str] | None = None,
 ) -> KM:
-    """Build inline selector: global 3-mode bar + per-subject 3-way cycle (Sub-Topics -> Subject Only -> General)."""
+    """Build inline selector: global 3-mode bar + per-subject/nested-folder 3-way cycle."""
     gmode = str(batch_topic_mode or ("none" if no_topic_mode else "sub")).strip().lower()
     if gmode not in _TOPIC_MODE_ORDER:
         gmode = "sub"
     mode_map = db_instance.normalize_subject_topic_modes(subject_topic_modes)
     for raw_s in (no_topic_subjects or []):
         disp = " ".join(str(raw_s or "").split()).strip()
-        if disp and disp.casefold() not in mode_map:
-            mode_map[disp.casefold()] = (disp, "none")
+        if disp and _norm_path_key(disp) not in mode_map:
+            mode_map[_norm_path_key(disp)] = (disp, "none")
+    mode_keys = set(mode_map.keys())
+    cur_items = level_items if level_items is not None else _strings_to_level(subject_names).get("items", [])
+    cur_path = list(folder_path or [])
 
     rows = [
         [
@@ -762,28 +1062,48 @@ def build_topic_mode_keyboard(
         ]
     ]
 
+    if cur_path:
+        cur_full = _join_folder_path(*cur_path)
+        w_m = mode_map[_norm_path_key(cur_full)][1] if _norm_path_key(cur_full) in mode_map else gmode
+        w_ic, w_lbl, w_st = _TOPIC_MODE_META[w_m]
+        rows.append(
+            [
+                KB("⬆️ Back", callback_data=f"tmode_cfg:b:{cid}", style="primary"),
+                KB(f"{w_ic} This Folder ({w_lbl})", callback_data=f"tmode_cfg:w:{cid}", style=w_st),
+            ]
+        )
+
     page_size = 8
-    total = len(subject_names)
+    total = len(cur_items)
     total_pages = max(1, (total + page_size - 1) // page_size)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * page_size
     end = min(start + page_size, total)
 
     for idx in range(start, end):
-        sname = subject_names[idx]
-        cur_m = mode_map[sname.casefold()][1] if sname.casefold() in mode_map else gmode
+        it = cur_items[idx]
+        kind = it.get("kind", "subject")
+        iname = it.get("name", "")
+        ipath = it.get("path", iname)
+        pk = _norm_path_key(ipath)
+        cur_m = mode_map[pk][1] if pk in mode_map else gmode
         icon, mlabel, mstyle = _TOPIC_MODE_META[cur_m]
-        tag = f" ({mlabel})"
-        max_len = max(12, 42 - len(tag))
-        rows.append(
-            [
-                KB(
-                    f"{icon} {sname[:max_len]}{tag}",
-                    callback_data=f"tmode_cfg:t:{idx}:{safe_page}:{cid}",
-                    style=mstyle,
-                )
-            ]
-        )
+        child_mark = " •" if _has_child_key(ipath, mode_keys, kind) else ""
+        tag = f" ({mlabel}){child_mark}"
+        max_len = max(10, (32 if kind == "folder" else 42) - len(tag))
+        if kind == "folder":
+            rows.append(
+                [
+                    KB(f"{icon} {iname[:max_len]}{tag}", callback_data=f"tmode_cfg:t:{idx}:{safe_page}:{cid}", style=mstyle),
+                    KB("📂 Open", callback_data=f"tmode_cfg:o:{idx}:{cid}"),
+                ]
+            )
+        else:
+            fic = _folder_item_icon(it)
+            pfx = f"{fic} " if (kind == "file" and fic) else ""
+            rows.append(
+                [KB(f"{icon} {pfx}{iname[:max_len]}{tag}", callback_data=f"tmode_cfg:t:{idx}:{safe_page}:{cid}", style=mstyle)]
+            )
 
     if total_pages > 1:
         nav_row = []
@@ -802,6 +1122,7 @@ def build_topic_mode_keyboard(
 def format_topic_mode_text(
     cid, batch_name: str, subject_names: list[str], no_topic_mode: bool, no_topic_subjects: list[str] | None,
     batch_topic_mode: str | None = None, subject_topic_modes=None,
+    folder_path: list[str] | None = None, wrapper_label: str = "", is_folder_course: bool = False,
 ) -> str:
     """Format header and status text for 3-mode Topic Creation control."""
     cname = html.escape(str(batch_name or "Unknown"))
@@ -811,8 +1132,8 @@ def format_topic_mode_text(
     mode_map = db_instance.normalize_subject_topic_modes(subject_topic_modes)
     for raw_s in (no_topic_subjects or []):
         disp = " ".join(str(raw_s or "").split()).strip()
-        if disp and disp.casefold() not in mode_map:
-            mode_map[disp.casefold()] = (disp, "none")
+        if disp and _norm_path_key(disp) not in mode_map:
+            mode_map[_norm_path_key(disp)] = (disp, "none")
 
     g_desc = {
         "sub": "📂 <b>Sub-Topics</b> — <i>har andar wale topic/chapter ka alag Forum Topic banega.</i>",
@@ -822,30 +1143,31 @@ def format_topic_mode_text(
     rules_block = ""
     if mode_map:
         r_lines = [
-            f"• <b>{html.escape(disp[:26])}</b> → {_TOPIC_MODE_META[m][0]} <code>{_TOPIC_MODE_META[m][1]}</code>"
+            f"• <b>{html.escape(disp[:34])}</b> → {_TOPIC_MODE_META[m][0]} <code>{_TOPIC_MODE_META[m][1]}</code>"
             for disp, m in list(mode_map.values())[:8]
         ]
         if len(mode_map) > 8:
             r_lines.append(f"<i>+{len(mode_map) - 8} more...</i>")
         rules_block = "\n\n<blockquote>" + "\n".join(r_lines) + "</blockquote>"
 
+    loc_line = _format_loc_line(folder_path, wrapper_label, is_folder_course)
     hint = (
-        "<i>Neeche kisi subject par tap karke cycle karein: <b>📂 Sub-Topics</b> → <b>📁 Subj Only</b> → <b>💬 General</b></i>"
-        if subject_names
+        "<i>Subject/folder par tap karke cycle karein (<b>📂 Sub-Topics</b> → <b>📁 Subj Only</b> → <b>💬 General</b>) ya <b>📂 Open</b> se andar jayein:</i>"
+        if (subject_names or is_folder_course)
         else "⚠️ <i>Live subjects load nahi hue — upar global buttons use karein ya Refresh dabayein.</i>"
     )
     return (
         f"<blockquote><b>🧵 TOPIC CREATION MODE</b></blockquote>\n\n"
         f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📚 <b>Batch:</b> {cname}\n"
-        f"📌 <b>Default:</b> {g_desc}</blockquote>"
+        f"📌 <b>Default:</b> {g_desc}{loc_line}</blockquote>"
         f"{rules_block}\n\n"
         f"{hint}"
     )
 
 
 async def handle_topic_mode_callback(client, query):
-    """Handle tmode_cfg:* inline toggles for 3-mode Topic Creation (Sub-Topics / Subject Only / General)."""
+    """Handle tmode_cfg:* inline toggles for 3-mode Topic Creation (with nested folder drill-down)."""
     parts = str(query.data or "").split(":")
     sub_action = parts[1] if len(parts) > 1 else ""
     cid = parts[-1]
@@ -857,22 +1179,56 @@ async def handle_topic_mode_callback(client, query):
         return
 
     gmode, mode_map = _get_effective_topic_state(b)
+    cur_path = _get_browse_path(uid, cid, "tmode")
     if sub_action == "r":
         await query.answer("🔄 Refreshing subjects...", show_alert=False)
-        subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
+        if cur_path and not level.get("items"):
+            cur_path = []
+            _set_browse_path(uid, cid, "tmode", [])
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=False)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
         modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
         await edit_ui_message(
             client,
             query.message,
-            format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list),
-            reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=0, batch_topic_mode=gmode, subject_topic_modes=modes_list),
+            format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list, folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+            reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=0, batch_topic_mode=gmode, subject_topic_modes=modes_list, level_items=cur_items, folder_path=cur_path),
         )
         return
 
-    subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+    level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path)
+    cur_items = level.get("items") or []
+    subject_names = [it["path"] for it in cur_items]
     safe_page = 0
 
-    if sub_action in ("all_on", "g_sub"):
+    if sub_action == "b":
+        if cur_path:
+            cur_path.pop()
+            _set_browse_path(uid, cid, "tmode", cur_path)
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
+        await query.answer()
+    elif sub_action == "o" and len(parts) >= 4 and parts[2].isdigit():
+        idx = int(parts[2])
+        if 0 <= idx < len(cur_items) and cur_items[idx].get("kind") == "folder":
+            next_path = cur_path + [cur_items[idx]["name"]]
+            next_level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=next_path)
+            if not (next_level.get("items") or []):
+                await query.answer("📭 Khali folder", show_alert=False)
+                return
+            cur_path = next_path
+            _set_browse_path(uid, cid, "tmode", cur_path)
+            level = next_level
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
+            await query.answer()
+        else:
+            await query.answer("⚠️ Folder unavailable", show_alert=False)
+            return
+    elif sub_action in ("all_on", "g_sub"):
         gmode = "sub"
         mode_map = {}
         await db_instance.update_batch_topic_settings(cid, batch_topic_mode="sub", subject_topic_modes=[])
@@ -890,12 +1246,25 @@ async def handle_topic_mode_callback(client, query):
     elif sub_action == "p" and len(parts) >= 4 and parts[2].isdigit():
         safe_page = int(parts[2])
         await query.answer()
+    elif sub_action == "w" and cur_path:
+        target_name = _join_folder_path(*cur_path)
+        target_cf = _norm_path_key(target_name)
+        cur_m = mode_map[target_cf][1] if target_cf in mode_map else gmode
+        next_m = _TOPIC_MODE_ORDER[(_TOPIC_MODE_ORDER.index(cur_m) + 1) % len(_TOPIC_MODE_ORDER)]
+        if next_m == gmode:
+            mode_map.pop(target_cf, None)
+        else:
+            mode_map[target_cf] = (target_name, next_m)
+        modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
+        await db_instance.update_batch_topic_settings(cid, batch_topic_mode=gmode, subject_topic_modes=modes_list)
+        ic, lbl, _ = _TOPIC_MODE_META[next_m]
+        await query.answer(f"{ic} {cur_path[-1][:22]} → {lbl}", show_alert=False)
     elif sub_action == "t" and len(parts) >= 5 and parts[2].isdigit():
         idx = int(parts[2])
         safe_page = int(parts[3]) if parts[3].isdigit() else 0
-        if 0 <= idx < len(subject_names):
-            target_name = subject_names[idx]
-            target_cf = target_name.casefold()
+        if 0 <= idx < len(cur_items):
+            target_name = cur_items[idx]["path"]
+            target_cf = _norm_path_key(target_name)
             cur_m = mode_map[target_cf][1] if target_cf in mode_map else gmode
             next_m = _TOPIC_MODE_ORDER[(_TOPIC_MODE_ORDER.index(cur_m) + 1) % len(_TOPIC_MODE_ORDER)]
             if next_m == gmode:
@@ -905,10 +1274,12 @@ async def handle_topic_mode_callback(client, query):
             modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
             await db_instance.update_batch_topic_settings(cid, batch_topic_mode=gmode, subject_topic_modes=modes_list)
             ic, lbl, _ = _TOPIC_MODE_META[next_m]
-            await query.answer(f"{ic} {target_name[:22]} → {lbl}", show_alert=False)
+            await query.answer(f"{ic} {cur_items[idx]['name'][:22]} → {lbl}", show_alert=False)
         else:
             await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
     else:
         await query.answer()
 
@@ -916,13 +1287,19 @@ async def handle_topic_mode_callback(client, query):
     await edit_ui_message(
         client,
         query.message,
-        format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list),
-        reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=safe_page, batch_topic_mode=gmode, subject_topic_modes=modes_list),
+        format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list, folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+        reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=safe_page, batch_topic_mode=gmode, subject_topic_modes=modes_list, level_items=cur_items, folder_path=cur_path),
     )
 
 
 def format_topics_selector_text(
-    cid, batch_name: str, subject_names: list[str], selected_subjects: list[str] | None
+    cid,
+    batch_name: str,
+    subject_names: list[str],
+    selected_subjects: list[str] | None,
+    folder_path: list[str] | None = None,
+    wrapper_label: str = "",
+    is_folder_course: bool = False,
 ) -> str:
     """Format header and status text for the saved batch topic/subject selector."""
     clean_sel = [" ".join(str(x).split()) for x in (selected_subjects or []) if str(x).strip()]
@@ -934,12 +1311,13 @@ def format_topics_selector_text(
         more = f" <i>+{len(clean_sel) - 8} more</i>" if len(clean_sel) > 8 else ""
         status_line = f"✅ <b>{len(clean_sel)} Selected:</b> {joined}{more}"
 
-    if not subject_names:
+    loc_line = _format_loc_line(folder_path, wrapper_label, is_folder_course)
+    if not subject_names and not is_folder_course:
         return (
             f"<blockquote><b>📚 BATCH TOPICS &amp; SUBJECTS</b></blockquote>\n\n"
             f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
             f"📚 <b>Batch:</b> {cname}\n"
-            f"📌 <b>Active:</b> {status_line}</blockquote>\n\n"
+            f"📌 <b>Active:</b> {status_line}{loc_line}</blockquote>\n\n"
             f"⚠️ <i>Could not fetch live topics right now. Try <b>Refresh List</b>, <b>Manual Input</b>, or <b>All Topics</b>.</i>"
         )
 
@@ -947,8 +1325,8 @@ def format_topics_selector_text(
         f"<blockquote><b>📚 BATCH TOPICS &amp; SUBJECTS</b></blockquote>\n\n"
         f"<blockquote>🆔 <b>Batch ID:</b> <code>{cid}</code>\n"
         f"📚 <b>Batch:</b> {cname}\n"
-        f"📌 <b>Active:</b> {status_line}</blockquote>\n\n"
-        f"<i>Tap topics below to toggle — changes apply immediately to Resume &amp; Auto-Upload:</i>"
+        f"📌 <b>Active:</b> {status_line}{loc_line}</blockquote>\n\n"
+        f"<i>Tap items to toggle — folder ke andar ke sub-folders choose karne ke liye <b>📂 Open</b> dabayein:</i>"
     )
 
 
@@ -1252,19 +1630,22 @@ async def handle_batch_manager(client, query):
             return
 
         if action == "subjects":
+            _set_browse_path(uid, cid, "subj", [])
             await edit_ui_message(
                 client,
                 query.message,
                 f"<blockquote><b>⏳ LOADING TOPICS...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[])
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
             cur_sel = b.get("selected_subjects") or []
             await edit_ui_message(
                 client,
                 query.message,
-                format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
-                reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0),
+                format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel, folder_path=[], wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+                reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0, level_items=cur_items, folder_path=[], is_folder_course=bool(level.get("is_folder_course"))),
             )
             return
 
@@ -1288,36 +1669,42 @@ async def handle_batch_manager(client, query):
             return
 
         if action == "topic_mode":
+            _set_browse_path(uid, cid, "tmode", [])
             await edit_ui_message(
                 client,
                 query.message,
                 f"<blockquote><b>⏳ LOADING TOPIC MODE...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[])
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
             gmode, mode_map = _get_effective_topic_state(b)
             modes_list = [{"subject": d, "mode": m} for d, m in mode_map.values()]
             await edit_ui_message(
                 client,
                 query.message,
-                format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list),
-                reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=0, batch_topic_mode=gmode, subject_topic_modes=modes_list),
+                format_topic_mode_text(cid, b.get("select", "Unknown"), subject_names, gmode == "none", None, batch_topic_mode=gmode, subject_topic_modes=modes_list, folder_path=[], wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+                reply_markup=build_topic_mode_keyboard(cid, subject_names, gmode == "none", None, page=0, batch_topic_mode=gmode, subject_topic_modes=modes_list, level_items=cur_items, folder_path=[]),
             )
             return
 
         if action == "subj_groups":
+            _set_browse_path(uid, cid, "grp", [])
             await edit_ui_message(
                 client,
                 query.message,
                 f"<blockquote><b>⏳ LOADING SUBJECTS...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[])
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
             await edit_ui_message(
                 client,
                 query.message,
-                format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups")),
-                reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0),
+                format_subject_groups_text(cid, b.get("select", "Unknown"), b.get("group_id"), subject_names, b.get("subject_groups"), folder_path=[], wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+                reply_markup=build_subject_groups_keyboard(cid, subject_names, b.get("subject_groups"), page=0, level_items=cur_items, folder_path=[]),
             )
             return
 
@@ -1562,55 +1949,91 @@ async def handle_set_subjects(query, client=None):
         return
 
     bot_cli = client or getattr(query, "_client", None)
+    cur_path = _get_browse_path(uid, cid, "subj")
     if sub_action == "r":
         await query.answer("🔄 Refreshing topics list...", show_alert=False)
-        subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
+        if cur_path and not level.get("items"):
+            cur_path = []
+            _set_browse_path(uid, cid, "subj", [])
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=False)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
         cur_sel = b.get("selected_subjects") or []
         await edit_ui_message(
             bot_cli,
             query.message,
-            format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
-            reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0),
+            format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel, folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+            reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=0, level_items=cur_items, folder_path=cur_path, is_folder_course=bool(level.get("is_folder_course"))),
         )
         return
 
-    subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+    level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path)
+    cur_items = level.get("items") or []
+    subject_names = [it["path"] for it in cur_items]
     cur_sel = [" ".join(str(x).split()) for x in (b.get("selected_subjects") or []) if str(x).strip()]
     safe_page = 0
 
-    if sub_action == "all":
+    if sub_action == "b":
+        if cur_path:
+            cur_path.pop()
+            _set_browse_path(uid, cid, "subj", cur_path)
+        level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path)
+        cur_items = level.get("items") or []
+        subject_names = [it["path"] for it in cur_items]
+        await query.answer()
+    elif sub_action == "o" and len(parts) >= 4 and parts[2].isdigit():
+        idx = int(parts[2])
+        if 0 <= idx < len(cur_items) and cur_items[idx].get("kind") == "folder":
+            next_path = cur_path + [cur_items[idx]["name"]]
+            next_level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=next_path)
+            if not (next_level.get("items") or []):
+                await query.answer("📭 Khali folder", show_alert=False)
+                return
+            cur_path = next_path
+            _set_browse_path(uid, cid, "subj", cur_path)
+            level = next_level
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
+            await query.answer()
+        else:
+            await query.answer("⚠️ Folder unavailable", show_alert=False)
+            return
+    elif sub_action == "all":
         cur_sel = []
         await db_instance.update_batch_subjects(cid, cur_sel)
         await query.answer("🌐 All Topics selected!", show_alert=False)
     elif sub_action == "p" and len(parts) >= 4 and parts[2].isdigit():
         safe_page = int(parts[2])
         await query.answer()
+    elif sub_action == "w" and cur_path:
+        target_path = _join_folder_path(*cur_path)
+        cur_sel, toast, blocked = _toggle_path_selection(cur_sel, target_path, kind="folder")
+        if not blocked:
+            await db_instance.update_batch_subjects(cid, cur_sel)
+        await query.answer(toast, show_alert=blocked)
     elif sub_action == "t" and len(parts) >= 5 and parts[2].isdigit():
         idx = int(parts[2])
         safe_page = int(parts[3]) if parts[3].isdigit() else 0
-        if 0 <= idx < len(subject_names):
-            target_name = subject_names[idx]
-            target_cf = target_name.casefold()
-            existing_cfs = [s.casefold() for s in cur_sel]
-            if target_cf in existing_cfs:
-                cur_sel = [s for s in cur_sel if s.casefold() != target_cf]
-                toast = f"➖ Removed: {target_name[:30]}" if cur_sel else "🌐 All Topics active"
-            else:
-                cur_sel.append(target_name)
-                toast = f"✅ Added: {target_name[:32]}"
-            await db_instance.update_batch_subjects(cid, cur_sel)
-            await query.answer(toast, show_alert=False)
+        if 0 <= idx < len(cur_items):
+            it = cur_items[idx]
+            cur_sel, toast, blocked = _toggle_path_selection(cur_sel, it["path"], kind=it.get("kind", "subject"))
+            if not blocked:
+                await db_instance.update_batch_subjects(cid, cur_sel)
+            await query.answer(toast, show_alert=blocked)
         else:
             await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
+            cur_items = level.get("items") or []
+            subject_names = [it["path"] for it in cur_items]
     else:
         await query.answer()
 
     await edit_ui_message(
         bot_cli,
         query.message,
-        format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel),
-        reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=safe_page),
+        format_topics_selector_text(cid, b.get("select", "Unknown"), subject_names, cur_sel, folder_path=cur_path, wrapper_label=level.get("wrapper_label", ""), is_folder_course=bool(level.get("is_folder_course"))),
+        reply_markup=build_topics_selector_keyboard(cid, subject_names, cur_sel, page=safe_page, level_items=cur_items, folder_path=cur_path, is_folder_course=bool(level.get("is_folder_course"))),
     )
 
 
