@@ -5,44 +5,79 @@ constant/msg.py - All Bot UI Messages, Prompts & Caption Templates
 START_MSG = """<blockquote><b>⚡ LEO MEDIA DOWNLOADER</b>
 <i>High-Speed AppX &amp; ClassX Course Archiver</i></blockquote>
 
-<b>✨ What You Can Do</b>
-<blockquote>• 🔐 <b>One-Tap Saved Logins</b> — Reuse saved sessions instantly
-• 📂 <b>Smart Topic Routing</b> — Auto-creates chapter Forum Topics
-• 🎥 <b>16x Media + Multi-PDF + Quiz</b> — Videos, notes &amp; interactive HTML tests
-• 🔄 <b>Zero-Command Auto-Retry</b> — Auto-refreshes expired links</blockquote>
+<b>✨ Features</b>
+<blockquote>• 🔐 Saved Logins • 📂 Forum Topics • 🎥 Video+PDF+Quiz • 🔄 Auto-Retry</blockquote>
 
-👇 <i>Tap <b>Select AppX / ClassX App</b> below to get started.</i>"""
+<b>🚀 Kaise Use Karein (Quick Guide)</b>
+<blockquote expandable>1. <b>App &amp; Login:</b> <b>Select AppX / ClassX App</b> ya <b>Direct AppX API Login</b> → <code>phone*pass</code>, OTP, JWT ya Saved Login use karein (<code>/cancel</code> sirf prompt rokta hai).
+2. <b>Batch &amp; Folders:</b> Batch pick karein. Folder batch me <code>1,3</code> / <code>all</code>, andar jaane ko <code>open 3</code>, multi-pick ko <code>add 1,2</code>, upar ko <code>back</code>, save ko <code>done</code>.
+3. <b>Setup:</b> Schedule (<code>HH:MM</code>/<code>no</code>), Credit+Link, Thumbnail aur Group/Channel ID dein (bot ko <b>Admin</b> banayein).
+4. <b>Manage (My Batches):</b> <b>Topics</b>, <b>Subject Groups</b>, <b>Topic Mode</b> (Sub-Topics / Subj Only / General), <b>Credit / Link</b>, <b>Scan &amp; Clean Dups</b>, Auto-Upload, Resume &amp; Stop.</blockquote>
+
+👇 <i>Start karne ke liye button dabayein — poori detail ke liye <b>📖 Help &amp; Guide</b> (<code>/help</code>) kholein.</i>"""
 
 
-HELP_MSG = """<blockquote><b>📖 HELP &amp; COMMAND GUIDE</b>
-<i>LEO MEDIA DOWNLOADER</i></blockquote>
+HELP_MSG = """<blockquote><b>📖 COMPLETE GUIDE &amp; COMMANDS</b>
+<i>LEO MEDIA DOWNLOADER — Step-by-Step</i></blockquote>
 
-<b>🚀 Quick Start</b>
-<blockquote>1. Tap <b>Select AppX / ClassX App</b> and pick your platform (A–Z).
-2. Sign in once (or tap <b>Use Saved Login</b> next time).
-3. Choose batch, subjects, quality, schedule &amp; target Group/Channel.
-4. Sit back — failed or expired links auto-retry in the background.</blockquote>
+<b>1️⃣ Login &amp; App Select</b>
+<blockquote expandable>• <b>Select AppX / ClassX App</b> — A–Z list se app chunein.
+• <b>Direct AppX API Login</b> — Apna <code>https://...api.classx.co.in</code> URL dalein.
+• <b>Login Formats:</b> <code>email_or_phone*password</code>, 10-digit mobile (OTP), ya direct JWT token (<code>eyJ...</code>).
+• Agli baar <b>Use Saved Login</b> se one-tap reuse karein.
+• <code>/cancel</code> sirf chalte hue login/setup prompt ko cancel karta hai — running batch ko nahi rokta.</blockquote>
+
+<b>2️⃣ Batch &amp; Nested Folder Selection</b>
+<blockquote expandable>• Batch list se serial number, Batch ID, ya batch name bhejein.
+• Folder batches (jaise <code>Home</code>) auto-unwrap hokar andar ke real folders aur loose files dikhate hain.
+• <code>1,3</code> ya <code>all</code> — direct select karke aage badhein.
+• <code>open 3</code> (ya <code>o 3</code>) — folder ke andar ke sub-folders dekhein.
+• <code>add 1,2</code> — pick karke dusra folder browse karein.
+• <code>back</code> (<code>b</code>) — upar wale folder pe wapas • <code>done</code> — picked list save karein.</blockquote>
+
+<b>3️⃣ Batch Setup Options</b>
+<blockquote expandable>• <b>Schedule (IST):</b> Daily auto-sync time <code>HH:MM</code> (e.g. <code>22:30</code>) ya <code>no</code>.
+• <b>Credit / Link:</b> <code>Name | https://t.me/Channel</code>, <code>Name | @User</code>, sirf name, ya <code>no</code>.
+• <b>Thumbnail:</b> Direct image URL, Telegram photo, <code>no</code> (auto app/frame), ya <code>off</code>.
+• <b>Target Chat:</b> Group/Channel ID bhejein. Bot ko <b>Admin</b> banayein (Forum Supergroup me <b>Manage Topics</b>, Channel me <b>Post Messages</b>).</blockquote>
+
+<b>4️⃣ My Batches Controls</b>
+<blockquote expandable>• <b>▶️ Resume / ♻️ Full Re-Upload</b> — Baki files continue karein ya poora batch re-send karein.
+• <b>🎞️ Quality &amp; 🎨 Caption Style</b> — Video resolution (Best/HD/480p/360p) aur caption template chunein.
+• <b>⏰ Auto-Upload</b> — Daily IST preset/custom time ya turn-off; batch end/update pe General me topic links index aata hai.
+• <b>📚 Topics</b> — Folder/loose file toggle, <b>📂 Open</b> nested folders, aur <b>Whole Folder</b>.
+• <b>📍 Subject Groups</b> — Alag subject/folder ko alag Group/Channel pe bhejein (<b>Route Selected Subject(s) Here Only</b> login pe bhi milta hai).
+• <b>🧵 Topic Mode</b> — Global ya per-subject/folder (<b>•</b> dot = inner rule):
+  - <b>📂 Sub-Topics:</b> Har chapter ka alag Topic.
+  - <b>📁 Subj Only:</b> 1 Topic + andar chapters ke photo+name cards.
+  - <b>💬 General:</b> Koi Topic nahi; photo+name card + content General me.
+• <b>🏷 Credit / Link</b> — Caption credit name/link badlein.
+• <b>🧹 Scan &amp; Clean Dups</b> — Telegram duplicate uploads scan/delete karein.
+• <b>🔄 Refresh List</b>, <b>🛑 Stop</b>, aur <b>🗑️ Delete</b>.</blockquote>
+
+<b>5️⃣ Auto Features</b>
+<blockquote expandable>• <b>Videos + Multi-PDF + Quiz HTML</b> — Interactive offline HTML tests included.
+• <b>Zero-Command Auto-Retry</b> — Expired links auto-refresh hote hain.
+• <b>ERROR LINKS Topic</b> — Skip/fail hue links exact reason ke saath Log Group ke alag topic me jaate hain.</blockquote>
 
 <b>🛠 User Commands</b>
-<blockquote expandable>• <code>/start</code> — Open main menu &amp; app selector
-• <code>/help</code> — View this guide
+<blockquote expandable>• <code>/start</code> — Main menu &amp; quick guide
+• <code>/help</code> — Full step-by-step guide
 • <code>/stop</code> or <code>/stop &lt;batch_id&gt;</code> — Stop &amp; unlock active download
 • <code>/cancel</code> — Cancel current login/setup prompt
-• <code>/reupload &lt;batch_id&gt;</code> — Re-send batch to same group
-• <code>/reupload &lt;batch_id&gt; &lt;group_id&gt;</code> — Forward batch to new group
-• <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Daily IST auto-sync
-• <code>/cleandups &lt;batch_id&gt; [preview]</code> — Scan &amp; delete Telegram duplicates
-• <code>/delbatch &lt;batch_id&gt;</code> — Remove a saved batch (PM)
+• <code>/reupload &lt;batch_id&gt; [group_id]</code> — Re-send/forward batch (aliases: <code>/resend</code>, <code>/recover</code>)
+• <code>/autoupload &lt;batch_id&gt; &lt;HH:MM|off&gt;</code> — Daily IST sync (alias: <code>/schedule</code>)
+• <code>/cleandups &lt;batch_id&gt; [preview|start end]</code> — Clean Telegram dups (aliases: <code>/dedup</code>, <code>/scandups</code>)
+• <code>/delbatch &lt;batch_id&gt;</code> — Remove saved batch (PM)
 • <code>/id</code> — View User ID, Chat ID &amp; Topic ID
 • <code>/legal</code> — View legal disclaimer</blockquote>
 
 <b>👑 Admin Commands</b>
-<blockquote expandable>• <code>/adduser &lt;user_id&gt; [days]</code> — Authorize user (0 = Lifetime)
-• <code>/deluser &lt;user_id&gt;</code> — Revoke user access
-• <code>/users</code> — List authorized users &amp; validity
-• <code>/shortener</code> — Manage URL shortener verification
+<blockquote expandable>• <b>📊 Bot Stats</b> — /start menu me (Admin only)
+• <code>/adduser &lt;id&gt; [days]</code> / <code>/deluser &lt;id&gt;</code> / <code>/users</code> — Access control (0 = Lifetime)
+• <code>/shortener</code> — Change shortener API/site &amp; multi-hour expiry
 • <code>/ui</code> — Live UI customizer (texts, captions, buttons, colors)
-• <code>/restart</code> — Restart the bot</blockquote>"""
+• <code>/restart</code> — Restart bot</blockquote>"""
 
 
 LEGAL_DISCLAIMER = """<blockquote><b>⚖️ LEGAL DISCLAIMER</b>
