@@ -1,8 +1,9 @@
 """
-modules/auto_thumb.py - Standalone 3D Neon-Glow Auto-Thumbnail Generator
+modules/auto_thumb.py - Standalone 3D Neon-Glow + Liquid Glass Corners Thumbnail Generator
 Generates dynamic 1280x720 (and <=320x320 Telegram video thumb) cards matching each
-topic/subject name with smart multi-line font scaling, subject-specific neon vector icons,
-14 distinct themes (History & Polity separate), and the admin-configured watermark.
+topic/subject name with V1-E pure liquid glass corner waves (bilinear refraction +
+RGB prism edge dispersion), smart multi-line font scaling, subject-specific neon vector
+icons, 14 distinct themes (History & Polity separate), and the admin-configured watermark.
 """
 import hashlib
 import math
@@ -648,6 +649,212 @@ def _fit_jpeg(image: Image.Image, dest_path: str, max_dim: tuple[int, int] | Non
         rgb.save(dest_path, format="JPEG", quality=92, optimize=True)
 
 
+def _sample_bilinear(px, w_lim: int, h_lim: int, sx: float, sy: float):
+    """Smooth bilinear texture sample for stair-step-free optical glass refraction."""
+    if sx < 0.0:
+        sx = 0.0
+    elif sx > w_lim:
+        sx = float(w_lim)
+    if sy < 0.0:
+        sy = 0.0
+    elif sy > h_lim:
+        sy = float(h_lim)
+    x0 = int(sx)
+    y0 = int(sy)
+    x1 = x0 + 1 if x0 < w_lim else x0
+    y1 = y0 + 1 if y0 < h_lim else y0
+    fx = sx - x0
+    fy = sy - y0
+    p00 = px[x0, y0]
+    p10 = px[x1, y0]
+    p01 = px[x0, y1]
+    p11 = px[x1, y1]
+    ifx = 1.0 - fx
+    ify = 1.0 - fy
+    w00 = ifx * ify
+    w10 = fx * ify
+    w01 = ifx * fy
+    w11 = fx * fy
+    return (
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+    )
+
+
+def _wave_tr_y(x: float) -> float:
+    """Top-right curved corner wave boundary y(x) for x in [600, W]."""
+    if x <= 600.0:
+        return -10.0
+    t = min(1.0, (x - 600.0) / (W - 600.0))
+    return 268.0 * math.sin(t * math.pi * 0.82) + 38.0 * math.sin(t * math.pi * 2.05)
+
+
+def _wave_bl_y(x: float) -> float:
+    """Bottom-left curved corner wave boundary y(x) for x in [0, 770]."""
+    if x >= 770.0:
+        return float(H + 10)
+    t = max(0.0, x / 770.0)
+    return 415.0 + (H - 415.0) * (t ** 1.15) - 54.0 * math.sin(t * math.pi)
+
+
+def _draw_bokeh_circles(img: Image.Image) -> Image.Image:
+    """Soft floating bokeh orbs positioned both cleanly in center and under the corner glass waves."""
+    bokeh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bokeh)
+    for bx, by, br, ba in (
+        (300, 180, 46, 48),
+        (960, 125, 68, 52),
+        (1105, 200, 40, 62),
+        (225, 490, 48, 58),
+        (115, 580, 56, 48),
+        (1040, 500, 52, 44),
+        (640, 118, 30, 42),
+        (740, 595, 38, 40),
+    ):
+        bd.ellipse((bx - br, by - br, bx + br, by + br), fill=(255, 255, 255, ba))
+    return Image.alpha_composite(img, bokeh.filter(ImageFilter.GaussianBlur(1)))
+
+
+def _apply_glass_wave_corners(canvas: Image.Image, glow_col: tuple[int, int, int]) -> Image.Image:
+    """
+    Pure Liquid Glass optical refraction (bilinear + RGB chromatic prism dispersion +
+    glossy specular lip) applied ONLY on the two V1-E corner waves.
+    """
+    src_rgb = canvas.convert("RGB")
+    src_px = src_rgb.load()
+    out = canvas.copy()
+    w_lim = W - 1
+    h_lim = H - 1
+
+    # Soft grounded shadow just outside the two curved liquid-glass wave lips
+    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh)
+    sd.line([(x, _wave_tr_y(x)) for x in range(600, W + 2, 8)], fill=(4, 10, 32, 95), width=22)
+    sd.line([(x, _wave_bl_y(x)) for x in range(0, 778, 8)], fill=(4, 10, 32, 105), width=22)
+    out = Image.alpha_composite(out, sh.filter(ImageFilter.GaussianBlur(14)))
+
+    tr_y = [_wave_tr_y(x) for x in range(W)]
+    bl_y = [_wave_bl_y(x) for x in range(W)]
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    opx = overlay.load()
+    bezel = 44.0
+    refract = 34.0
+    disp = 8.0
+
+    # Top-right corner wave
+    max_tr_y = int(max(tr_y)) + 4
+    for y in range(0, min(H, max_tr_y)):
+        for x in range(598, W):
+            cy = tr_y[x]
+            if y > cy + 1.5:
+                continue
+            xm = x - 3 if x >= 3 else 0
+            xp = x + 3 if x < W - 3 else w_lim
+            slope_x = (tr_y[xp] - tr_y[xm]) / float(max(1, xp - xm))
+            inv_len = 1.0 / math.sqrt(slope_x * slope_x + 1.0)
+            nx = -slope_x * inv_len
+            ny = inv_len
+            d_in = (cy - y) * inv_len
+            if d_in < -1.0:
+                continue
+            cov = 1.0 if d_in >= 0.8 else max(0.0, min(1.0, (d_in + 0.8) / 1.6))
+
+            if d_in < bezel:
+                u = 1.0 - (d_in / bezel)
+                bend = u * u * (0.45 + 0.55 * u)
+                dmag = bend * refract
+                bx = x - nx * dmag
+                by = y - ny * dmag
+                cd = bend * disp
+                rr = _sample_bilinear(src_px, w_lim, h_lim, bx - nx * cd, by - ny * cd)[0]
+                gg = _sample_bilinear(src_px, w_lim, h_lim, bx, by)[1]
+                bb = _sample_bilinear(src_px, w_lim, h_lim, bx + nx * cd, by + ny * cd)[2]
+                spec = (u ** 2.5) * 0.72 + ((5.5 - d_in) / 5.5 * 0.58 if d_in < 5.5 else 0.0)
+                dark_lip = (1.0 - abs(d_in - 7.5) / 4.5) * 0.14 if 3.0 <= d_in <= 12.0 else 0.0
+                mul_d = 1.0 - dark_lip
+                add_w = spec * 255.0
+                opx[x, y] = (
+                    int(max(0, min(255, rr * 1.08 * mul_d + add_w + u * glow_col[0] * 0.16))),
+                    int(max(0, min(255, gg * 1.08 * mul_d + add_w + u * glow_col[1] * 0.16))),
+                    int(max(0, min(255, bb * 1.08 * mul_d + add_w + u * glow_col[2] * 0.16))),
+                    int(cov * 255),
+                )
+            else:
+                cx_ref, cy_ref = W * 0.85, 90.0
+                rr, gg, bb = _sample_bilinear(
+                    src_px, w_lim, h_lim, cx_ref + (x - cx_ref) * 0.96, cy_ref + (y - cy_ref) * 0.96
+                )
+                opx[x, y] = (
+                    int(min(255, rr * 1.05 + (255 - rr) * 0.07 + glow_col[0] * 0.09)),
+                    int(min(255, gg * 1.05 + (255 - gg) * 0.07 + glow_col[1] * 0.09)),
+                    int(min(255, bb * 1.05 + (255 - bb) * 0.07 + glow_col[2] * 0.09)),
+                    int(cov * 255),
+                )
+
+    # Bottom-left corner wave
+    min_bl_y = int(min(bl_y)) - 4
+    for y in range(max(0, min_bl_y), H):
+        for x in range(0, 772):
+            cy = bl_y[x]
+            if y < cy - 1.5:
+                continue
+            xm = x - 3 if x >= 3 else 0
+            xp = x + 3 if x < W - 3 else w_lim
+            slope_x = (bl_y[xp] - bl_y[xm]) / float(max(1, xp - xm))
+            inv_len = 1.0 / math.sqrt(slope_x * slope_x + 1.0)
+            nx = slope_x * inv_len
+            ny = -inv_len
+            d_in = (y - cy) * inv_len
+            if d_in < -1.0:
+                continue
+            cov = 1.0 if d_in >= 0.8 else max(0.0, min(1.0, (d_in + 0.8) / 1.6))
+
+            if d_in < bezel:
+                u = 1.0 - (d_in / bezel)
+                bend = u * u * (0.45 + 0.55 * u)
+                dmag = bend * refract
+                bx = x - nx * dmag
+                by = y - ny * dmag
+                cd = bend * disp
+                rr = _sample_bilinear(src_px, w_lim, h_lim, bx - nx * cd, by - ny * cd)[0]
+                gg = _sample_bilinear(src_px, w_lim, h_lim, bx, by)[1]
+                bb = _sample_bilinear(src_px, w_lim, h_lim, bx + nx * cd, by + ny * cd)[2]
+                spec = (u ** 2.4) * 0.78 + ((5.5 - d_in) / 5.5 * 0.65 if d_in < 5.5 else 0.0)
+                dark_lip = (1.0 - abs(d_in - 7.5) / 4.5) * 0.16 if 3.0 <= d_in <= 12.0 else 0.0
+                mul_d = 1.0 - dark_lip
+                add_w = spec * 255.0
+                opx[x, y] = (
+                    int(max(0, min(255, rr * 1.06 * mul_d + add_w + u * glow_col[0] * 0.14))),
+                    int(max(0, min(255, gg * 1.06 * mul_d + add_w + u * glow_col[1] * 0.14))),
+                    int(max(0, min(255, bb * 1.06 * mul_d + add_w + u * glow_col[2] * 0.14))),
+                    int(cov * 255),
+                )
+            else:
+                cx_ref, cy_ref = 160.0, H - 90.0
+                rr, gg, bb = _sample_bilinear(
+                    src_px, w_lim, h_lim, cx_ref + (x - cx_ref) * 0.96, cy_ref + (y - cy_ref) * 0.96
+                )
+                opx[x, y] = (
+                    int(min(255, rr * 1.03 + (255 - rr) * 0.05 + glow_col[0] * 0.07)),
+                    int(min(255, gg * 1.03 + (255 - gg) * 0.05 + glow_col[1] * 0.07)),
+                    int(min(255, bb * 1.03 + (255 - bb) * 0.05 + glow_col[2] * 0.07)),
+                    int(cov * 255),
+                )
+
+    out.alpha_composite(overlay)
+
+    # Crisp 2x-supersampled specular lip line along both glass waves
+    rim = Image.new("RGBA", (W * 2, H * 2), (0, 0, 0, 0))
+    rmd = ImageDraw.Draw(rim)
+    rmd.line([(x * 2, _wave_tr_y(x) * 2) for x in range(600, W + 2, 4)], fill=(255, 255, 255, 225), width=5)
+    rmd.line([(x * 2, _wave_bl_y(x) * 2) for x in range(0, 778, 4)], fill=(255, 255, 255, 235), width=6)
+    rim_small = rim.resize((W, H), Image.Resampling.LANCZOS)
+    out = Image.alpha_composite(out, rim_small.filter(ImageFilter.GaussianBlur(4)))
+    return Image.alpha_composite(out, rim_small)
+
+
 def generate_topic_thumbnail(
     title: str,
     subject_name: str = "",
@@ -669,7 +876,7 @@ def generate_topic_thumbnail(
         wm_text = get_admin_watermark() if watermark is None else str(watermark or "").strip()
 
         os.makedirs(out_dir, exist_ok=True)
-        sig = hashlib.md5(f"{clean_title}|{clean_sub}|{clean_badge}|{wm_text}".encode("utf-8")).hexdigest()[:12]
+        sig = hashlib.md5(f"v1eg|{clean_title}|{clean_sub}|{clean_badge}|{wm_text}".encode("utf-8")).hexdigest()[:12]
         full_path = os.path.join(out_dir, f"auto_{sig}.jpg")
         tg_path = os.path.join(out_dir, f"auto_{sig}_tg.jpg")
 
@@ -678,7 +885,7 @@ def generate_topic_thumbnail(
             return target_path
 
         theme = detect_theme(clean_title, clean_sub)
-        img = _make_mesh_gradient(theme)
+        img = _draw_bokeh_circles(_make_mesh_gradient(theme))
         title_font_path = _find_font(_FONT_CANDIDATES_TITLE)
         sym_font_path = _find_font(_FONT_CANDIDATES_SYM)
 
@@ -698,6 +905,9 @@ def generate_topic_thumbnail(
         img = Image.alpha_composite(img, g_small.filter(ImageFilter.GaussianBlur(14)))
         img = Image.alpha_composite(img, g_small.filter(ImageFilter.GaussianBlur(5)))
         img = Image.alpha_composite(img, c_small)
+
+        # V1-E Pure Liquid Glass optical refraction on the two corner waves only
+        img = _apply_glass_wave_corners(img, theme["icon_glow"])
 
         tmp_draw = ImageDraw.Draw(img)
         lines, font = _wrap_title_smart(tmp_draw, clean_title, max_w=1080, font_path=title_font_path)
