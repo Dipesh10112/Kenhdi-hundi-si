@@ -558,7 +558,7 @@ async def send_progress_card(
         send_kwargs["message_thread_id"] = int(thread_id)
 
     clean_photo = str(photo or "").strip()
-    if clean_photo.lower() in {"", "no", "none", "null", "off", "__off__", "without"}:
+    if clean_photo.lower() in {"", "no", "none", "null", "off", "__off__", "without", "auto", "__auto__", "autogen"}:
         clean_photo = ""
     elif clean_photo.lower().startswith("tgfile:"):
         clean_photo = clean_photo[7:].strip()

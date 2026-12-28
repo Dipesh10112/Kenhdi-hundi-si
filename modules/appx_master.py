@@ -3907,6 +3907,9 @@ async def add_batch(bot, m, api, app_name):
                     KB("🖼 Send Photo", callback_data="thumb_sel:photo", style="primary"),
                 ],
                 [
+                    KB("🎨 Auto Generate (By Topic)", callback_data="thumb_sel:auto", style="primary"),
+                ],
+                [
                     KB("📱 App Thumbnail", callback_data="thumb_sel:app", style="success"),
                     KB("🚫 Without Thumb", callback_data="thumb_sel:none", style="danger"),
                 ],
@@ -3957,6 +3960,8 @@ async def add_batch(bot, m, api, app_name):
             await _safe_delete(input5)
             if fid:
                 thumb = f"tgfile:{fid}"
+        elif thumb_choice == "thumb_sel:auto":
+            thumb = "auto"
         elif thumb_choice == "thumb_sel:none":
             thumb = "off"
         else:
@@ -4166,7 +4171,7 @@ async def add_batch(bot, m, api, app_name):
             else "⚡ LIVE STREAM"
         )
         _valid_custom_thumb = (
-            thumb if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null", "off", "__off__", "without"}) else None
+            thumb if (thumb and str(thumb).strip().lower() not in {"", "no", "none", "null", "off", "__off__", "without", "auto", "__auto__", "autogen"}) else None
         )
         report_thumb = batch_thumb or _valid_custom_thumb
         try:

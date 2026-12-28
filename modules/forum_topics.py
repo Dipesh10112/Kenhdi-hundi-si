@@ -284,7 +284,7 @@ def _normalize_topic_thumb_candidates(thumb, fallback_thumbs=()) -> list[str]:
         raw_list.append(fallback_thumbs)
     for item in raw_list:
         s = str(item or "").strip()
-        if s.lower() in {"", "no", "none", "null", "0", "off", "__off__", "without"}:
+        if s.lower() in {"", "no", "none", "null", "0", "off", "__off__", "without", "auto", "__auto__", "autogen"}:
             continue
         if s.lower().startswith("tgfile:"):
             s = s[7:].strip()
@@ -532,7 +532,7 @@ async def _ensure_topic_thumbnail(
         raw_list.append(fallback_thumbs)
     for item in raw_list:
         s = str(item or "").strip()
-        if s.lower() in {"", "no", "none", "null", "0", "off", "__off__", "without"}:
+        if s.lower() in {"", "no", "none", "null", "0", "off", "__off__", "without", "auto", "__auto__", "autogen"}:
             continue
         if s.lower().startswith("tgfile:"):
             s = s[7:].strip()

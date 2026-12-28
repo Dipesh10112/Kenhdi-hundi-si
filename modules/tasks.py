@@ -48,6 +48,11 @@ from modules.captions import (  # noqa: F401
     get_resolution_selector_keyboard,
     send_progress_card,
 )
+from modules.auto_thumb import (
+    generate_topic_thumbnail,
+    is_auto_thumb_mode,
+    split_topic_title_and_badge,
+)
 from modules.forum_topics import (  # noqa: F401
     CHANNEL_LAST_TOPIC,
     CHAT_IS_FORUM_CACHE,
@@ -63,6 +68,7 @@ from modules.forum_topics import (  # noqa: F401
     _ensure_inner_subtopic_header,
     _ensure_topic_header_text,
     _ensure_topic_thumbnail,
+    _extract_inner_subtopic_name,
     _get_chat_username,
     _get_or_create_error_log_topic,
     _get_or_create_forum_topic,
@@ -396,9 +402,27 @@ async def process_single_item(
     if app_topic_thumb.lower() in {"", "no", "none", "null", "0"}:
         app_topic_thumb = ""
     _thumb_lower = str(thumb or "").strip().lower()
+    _is_auto_thumb = is_auto_thumb_mode(thumb)
+    gen_title, gen_badge = "", ""
     if _thumb_lower in {"off", "__off__", "without"}:
         topic_thumb = None
         topic_fallback_thumbs = ()
+    elif _is_auto_thumb:
+        gen_title, gen_badge = split_topic_title_and_badge(forum_title, subjectname)
+        auto_topic_path = generate_topic_thumbnail(
+            gen_title,
+            subjectname,
+            badge=gen_badge,
+            for_video_thumb=False,
+        )
+        if auto_topic_path:
+            topic_thumb = auto_topic_path
+            topic_fallback_thumbs = ()
+        else:
+            topic_thumb = app_topic_thumb or batch_thumb or url_data.get("thumbnail") or None
+            topic_fallback_thumbs = tuple(
+                x for x in (batch_thumb, url_data.get("thumbnail")) if x and x != topic_thumb
+            )
     elif app_topic_thumb:
         topic_thumb = app_topic_thumb
         topic_fallback_thumbs = tuple(
@@ -513,6 +537,23 @@ async def process_single_item(
             thumb=None if target_thread_id else topic_thumb,
             fallback_thumbs=() if target_thread_id else topic_fallback_thumbs,
         )
+        _subtopic_thumb_val = ""
+        if _thumb_lower in {"off", "__off__", "without"}:
+            _subtopic_thumb_val = ""
+        elif _is_auto_thumb:
+            _inner_sub = _extract_inner_subtopic_name(forum_title, subjectname, topicname)
+            if _inner_sub:
+                _subtopic_thumb_val = (
+                    generate_topic_thumbnail(
+                        _inner_sub,
+                        subjectname,
+                        badge=gen_title[:28],
+                        for_video_thumb=False,
+                    )
+                    or ""
+                )
+        else:
+            _subtopic_thumb_val = str(url_data.get("subtopicThumbnail") or "").strip()
         await _ensure_inner_subtopic_header(
             bot,
             chat_id,
@@ -522,11 +563,7 @@ async def process_single_item(
             topic_name=topicname,
             forum_id=target_thread_id,
             course_id=course_id,
-            subtopic_thumb=(
-                ""
-                if _thumb_lower in {"off", "__off__", "without"}
-                else str(url_data.get("subtopicThumbnail") or "").strip()
-            ),
+            subtopic_thumb=_subtopic_thumb_val,
             out_msg_id=hdr_ids,
         )
         first_topic_mid = min([int(m) for m in (thumb_ids + hdr_ids) if m and int(m) > 0], default=0)
@@ -645,6 +682,19 @@ async def process_single_item(
                     if _thumb_lower in {"off", "__off__", "without"}:
                         effective_video_thumb = "__OFF__"
                         video_fallback_thumbs = ()
+                    elif _is_auto_thumb:
+                        v_auto = generate_topic_thumbnail(
+                            gen_title,
+                            subjectname,
+                            badge=gen_badge,
+                            for_video_thumb=True,
+                        )
+                        if v_auto:
+                            effective_video_thumb = f"autothumb:{v_auto}"
+                            video_fallback_thumbs = (_app_vthumb,) if _app_vthumb else ()
+                        else:
+                            effective_video_thumb = _app_vthumb or None
+                            video_fallback_thumbs = ()
                     elif _thumb_lower not in {"", "no", "none", "null"}:
                         effective_video_thumb = thumb
                         video_fallback_thumbs = (_app_vthumb,) if _app_vthumb else ()
@@ -937,9 +987,9 @@ async def start_live_stream_batch(
             await db_instance.update_batch_thumb(course_id, batch_thumb)
 
     _thumb_lower = str(thumb or "").strip().lower()
-    _has_custom_thumb = _thumb_lower not in {"", "no", "none", "null", "off", "__off__", "without"}
+    _has_custom_thumb = _thumb_lower not in {"", "no", "none", "null", "off", "__off__", "without", "auto", "__auto__", "autogen"}
     report_thumb = batch_thumb or (thumb if _has_custom_thumb else None)
-    if _thumb_lower in {"off", "__off__", "without"}:
+    if _thumb_lower in {"off", "__off__", "without"} or is_auto_thumb_mode(thumb):
         topic_thumb = None
     elif _has_custom_thumb:
         topic_thumb = thumb

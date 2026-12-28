@@ -267,7 +267,7 @@ async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
             raw_list.append(fallback_thumbs)
         for item in raw_list:
             s = str(item or "").strip()
-            if not s or s.lower() in {"no", "none", "null", "0", "off", "__off__", "without"}:
+            if not s or s.lower() in {"no", "none", "null", "0", "off", "__off__", "without", "auto", "__auto__", "autogen"}:
                 continue
             if s.startswith("//"):
                 s = f"https:{s}"
@@ -276,7 +276,18 @@ async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
                 candidates.append(s)
 
         for thumb_str in candidates:
-            if thumb_str.startswith("tgfile:") and bot is not None:
+            if thumb_str.lower().startswith("autothumb:"):
+                src_path = thumb_str[10:].strip()
+                if src_path and os.path.exists(src_path) and os.path.getsize(src_path) > 0:
+                    try:
+                        shutil.copyfile(src_path, raw_thumb)
+                        _fit_tg_thumb(raw_thumb)
+                        LOGGER.info("[Thumb Source] Auto-generated topic thumbnail")
+                        return raw_thumb
+                    except Exception as ae:
+                        LOGGER.warning(f"[Thumb Fallback] Auto-generated thumb error: {ae}")
+                LOGGER.warning("[Thumb Fallback] Auto-generated thumb missing, trying next candidate")
+            elif thumb_str.startswith("tgfile:") and bot is not None:
                 fid = thumb_str[7:].strip()
                 if fid:
                     try:
