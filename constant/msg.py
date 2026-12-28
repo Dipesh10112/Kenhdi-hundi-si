@@ -149,7 +149,7 @@ THUMBNAIL_OPTIONS = """<blockquote><b>🖼 VIDEO THUMBNAIL SETTINGS</b></blockqu
 Choose how video thumbnails should be applied:
 <blockquote>• <b>🔗 Direct Image URL</b> — Custom <code>https://...</code> image
 • <b>🖼 Send Photo</b> — Upload a Telegram photo
-• <b>🎨 Auto Generate</b> — 3D Neon-Glow thumbnail by topic name
+• <b>🎨 Auto Generate</b> — 3D + Glass thumbnail by video title &amp; topic
 • <b>📱 App Video Thumbnail</b> — Auto-fetch from course
 • <b>🚫 Without Thumbnail</b> — Video frame preview only</blockquote>"""
 

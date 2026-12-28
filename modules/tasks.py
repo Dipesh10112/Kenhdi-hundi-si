@@ -49,6 +49,7 @@ from modules.captions import (  # noqa: F401
     send_progress_card,
 )
 from modules.auto_thumb import (
+    clean_video_thumb_title,
     generate_topic_thumbnail,
     is_auto_thumb_mode,
     split_topic_title_and_badge,
@@ -683,10 +684,14 @@ async def process_single_item(
                         effective_video_thumb = "__OFF__"
                         video_fallback_thumbs = ()
                     elif _is_auto_thumb:
+                        _vid_title = clean_video_thumb_title(raw_name or name, credit=credit) or gen_title
+                        _vid_badge = (gen_title or subjectname).strip()[:28]
+                        if _vid_badge.casefold() in ("general", _vid_title.casefold()):
+                            _vid_badge = ""
                         v_auto = generate_topic_thumbnail(
-                            gen_title,
-                            subjectname,
-                            badge=gen_badge,
+                            _vid_title,
+                            f"{gen_title} {subjectname}".strip(),
+                            badge=_vid_badge,
                             for_video_thumb=True,
                         )
                         if v_auto:

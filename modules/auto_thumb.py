@@ -5,9 +5,11 @@ topic/subject name with V1-E pure liquid glass corner waves (bilinear refraction
 RGB prism edge dispersion), smart multi-line font scaling, subject-specific neon vector
 icons, 14 distinct themes (History & Polity separate), and the admin-configured watermark.
 """
+import colorsys
 import hashlib
 import math
 import os
+import re
 import sys
 from functools import lru_cache
 
@@ -175,6 +177,78 @@ def detect_theme(topic_name: str, subject_name: str = "") -> dict:
             if any(w in txt for w in words):
                 return THEMES[key]
     return THEMES["general"]
+
+
+_MIX_PALETTES: tuple[dict, ...] = (
+    # 1. Electric Cobalt × Magenta × Cyan
+    {"tl": (18, 36, 128), "tr": (214, 52, 168), "bl": (14, 134, 198), "br": (68, 22, 126),
+     "mid_glow": (118, 196, 255), "icon_glow": (122, 232, 255), "ext_front": (46, 42, 138), "ext_back": (16, 12, 58)},
+    # 2. Emerald Teal × Royal Indigo × Lime Mint
+    {"tl": (12, 58, 86), "tr": (24, 186, 134), "bl": (56, 36, 132), "br": (10, 96, 118),
+     "mid_glow": (86, 232, 178), "icon_glow": (132, 255, 204), "ext_front": (26, 78, 108), "ext_back": (10, 28, 52)},
+    # 3. Sunset Coral × Deep Plum × Amber Gold
+    {"tl": (74, 20, 68), "tr": (236, 108, 62), "bl": (134, 34, 88), "br": (48, 18, 64),
+     "mid_glow": (252, 182, 86), "icon_glow": (255, 212, 124), "ext_front": (98, 34, 72), "ext_back": (34, 10, 32)},
+    # 4. Royal Sapphire × Violet × Ice Aqua
+    {"tl": (18, 28, 108), "tr": (136, 62, 228), "bl": (20, 126, 188), "br": (48, 24, 118),
+     "mid_glow": (120, 168, 255), "icon_glow": (154, 218, 255), "ext_front": (44, 42, 132), "ext_back": (14, 12, 54)},
+    # 5. Crimson Ruby × Tangerine × Rose Pink
+    {"tl": (82, 16, 46), "tr": (228, 74, 108), "bl": (196, 98, 36), "br": (58, 16, 68),
+     "mid_glow": (255, 138, 118), "icon_glow": (255, 194, 152), "ext_front": (104, 30, 62), "ext_back": (38, 8, 28)},
+    # 6. Turquoise × Deep Navy × Electric Purple
+    {"tl": (14, 34, 88), "tr": (16, 194, 198), "bl": (118, 42, 182), "br": (16, 78, 128),
+     "mid_glow": (96, 228, 238), "icon_glow": (138, 248, 255), "ext_front": (36, 56, 124), "ext_back": (12, 20, 56)},
+    # 7. Golden Amber × Forest Teal × Copper
+    {"tl": (18, 62, 62), "tr": (218, 154, 42), "bl": (24, 112, 118), "br": (84, 36, 26),
+     "mid_glow": (248, 202, 86), "icon_glow": (255, 226, 126), "ext_front": (46, 76, 74), "ext_back": (16, 28, 30)},
+    # 8. Neon Fuchsia × Midnight Blue × Sky Cyan
+    {"tl": (26, 20, 92), "tr": (218, 44, 158), "bl": (32, 92, 192), "br": (92, 20, 112),
+     "mid_glow": (248, 118, 204), "icon_glow": (168, 232, 255), "ext_front": (66, 32, 116), "ext_back": (22, 10, 48)},
+    # 9. Berry Purple × Coral Peach × Indigo
+    {"tl": (52, 20, 108), "tr": (238, 116, 98), "bl": (106, 32, 148), "br": (28, 36, 106),
+     "mid_glow": (252, 156, 134), "icon_glow": (255, 202, 172), "ext_front": (76, 38, 122), "ext_back": (26, 12, 52)},
+    # 10. Cyber Mint × Ocean Blue × Soft Gold
+    {"tl": (14, 48, 96), "tr": (42, 202, 162), "bl": (20, 102, 176), "br": (68, 86, 44),
+     "mid_glow": (122, 240, 198), "icon_glow": (255, 228, 136), "ext_front": (28, 72, 116), "ext_back": (10, 26, 52)},
+    # 11. Deep Burgundy × Warm Gold × Violet Dusk
+    {"tl": (68, 18, 46), "tr": (212, 148, 48), "bl": (96, 32, 92), "br": (42, 16, 62),
+     "mid_glow": (248, 188, 84), "icon_glow": (255, 218, 122), "ext_front": (88, 34, 62), "ext_back": (32, 10, 26)},
+    # 12. Bright Cyan × Orchid Pink × Cobalt Night
+    {"tl": (16, 32, 98), "tr": (22, 188, 226), "bl": (182, 56, 164), "br": (26, 56, 136),
+     "mid_glow": (108, 216, 255), "icon_glow": (255, 168, 232), "ext_front": (40, 48, 128), "ext_back": (14, 16, 56)},
+)
+
+
+def _shift_rgb_hue(rgb: tuple[int, int, int], deg: float) -> tuple[int, int, int]:
+    r, g, b = rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    h = (h + deg / 360.0) % 1.0
+    nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
+    return int(round(nr * 255)), int(round(ng * 255)), int(round(nb * 255))
+
+
+def _mix_theme_colors(theme: dict, title: str, badge: str = "") -> dict:
+    """
+    Pick a distinct curated multi-color mix deterministically per title/video while keeping
+    the subject-matched vector icon intact. Consecutive numbered lectures share the same
+    anchor hash and jump by a coprime step so 12 back-to-back lectures never share a palette.
+    """
+    t_norm = " ".join(str(title or "").lower().split()).strip()
+    b_norm = " ".join(str(badge or "").lower().split()).strip()
+    num_match = re.search(r"(\d+)\s*$", t_norm)
+    seq_num = int(num_match.group(1)) if num_match else 0
+    stem = re.sub(r"[\s\-_#.:]*\d+\s*$", "", t_norm).strip() if num_match else t_norm
+    base_digest = hashlib.md5(f"{stem}|{b_norm}".encode("utf-8")).digest()
+    full_digest = hashlib.md5(f"{t_norm}|{b_norm}".encode("utf-8")).digest()
+    base_idx = int.from_bytes(base_digest[:2], "big")
+    # 5 is coprime to 12 -> 12 consecutive lectures never share a palette!
+    pal_idx = (base_idx + seq_num * 5) % len(_MIX_PALETTES)
+    pal = _MIX_PALETTES[pal_idx]
+    micro_deg = ((full_digest[2] / 255.0) - 0.5) * 20.0  # tasteful ±10° uniqueness
+    mixed = {"icon": theme["icon"]}
+    for k in ("tl", "tr", "bl", "br", "mid_glow", "icon_glow", "ext_front", "ext_back"):
+        mixed[k] = _shift_rgb_hue(pal[k], micro_deg)
+    return mixed
 
 
 # ---- PURE PILLOW VECTOR ICON LIBRARY (2x coords) ----
@@ -624,6 +698,88 @@ def _draw_admin_watermark(img: Image.Image, watermark_text: str, sym_font_path: 
     return Image.alpha_composite(img, ov)
 
 
+_MEDIA_EXT_RE = re.compile(r"\.(?:mp4|mkv|webm|avi|mov|m3u8|mpd|flv|ts|m4v|pdf)\b", re.IGNORECASE)
+_HTML_LINK_RE = re.compile(r"<[^>]+>")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|t\.me/|www\.)[^)]+\)", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?://[^\s\]\)\}]+|t\.me/[^\s\]\)\}]+|www\.[^\s\]\)\}]+)", re.IGNORECASE)
+_HANDLE_RE = re.compile(r"(?<!\w)@[A-Za-z0-9_]{2,}\b")
+_MONTH_NAMES = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+_DATE_PATTERNS = (
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-/._](?:0?[1-9]|1[0-2])[-/._](?:0?[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])[-/._](?:0?[1-9]|1[0-2])[-/._](?:19|20)\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])[-/._](?:0?[1-9]|1[0-2])[-/._]\d{2}(?!\d)"),
+    re.compile(rf"\b(?:0?[1-9]|[12]\d|3[01])[\s,.\-_]+{_MONTH_NAMES}[\s,.\-_]+(?:\d{{4}}|\d{{2}})\b", re.IGNORECASE),
+    re.compile(rf"\b{_MONTH_NAMES}[\s,.\-_]+(?:0?[1-9]|[12]\d|3[01])[\s,.\-_]+(?:\d{{4}}|\d{{2}})\b", re.IGNORECASE),
+    re.compile(rf"\b(?:0?[1-9]|[12]\d|3[01])[\s\-_]+{_MONTH_NAMES}\b", re.IGNORECASE),
+    re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b", re.IGNORECASE),
+)
+_DEFAULT_CREDIT_WORDS = ("leo media downloader", "leo uploader")
+
+
+def _extract_credit_tokens(credit: str) -> list[str]:
+    raw = str(credit or "").strip()
+    tokens: list[str] = []
+    if raw:
+        # Unwrap markdown links [Label](url) -> Label and strip HTML tags
+        plain = _MD_LINK_RE.sub(r"\1", raw)
+        plain = _HTML_LINK_RE.sub(" ", plain)
+        plain = _URL_RE.sub(" ", plain)
+        plain = " ".join(plain.split()).strip()
+        if len(plain) >= 2:
+            tokens.append(plain)
+        # Also collect any @handles inside raw credit
+        for h in _HANDLE_RE.findall(raw):
+            tokens.append(h)
+    for d in _DEFAULT_CREDIT_WORDS:
+        tokens.append(d)
+    # Remove duplicates, longest first so full phrase strips before substrings
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for tok in sorted(tokens, key=len, reverse=True):
+        cf = tok.casefold()
+        if cf and cf not in seen:
+            seen.add(cf)
+            uniq.append(tok)
+    return uniq
+
+
+def clean_video_thumb_title(title: str, credit: str = "") -> str:
+    """
+    Strip media extensions (.mp4/.mkv/.pdf/etc.), dates/times, URLs/@handles,
+    and uploader credit names so only the clean video title renders on the thumbnail.
+    Preserves legitimate lecture numbers & parentheses like 'Lec 04' or '(Part - 2)'.
+    """
+    raw_orig = " ".join(str(title or "").split()).strip()
+    if not raw_orig:
+        return ""
+    s = raw_orig
+    # Unwrap markdown links & drop raw URLs/@handles
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _HTML_LINK_RE.sub(" ", s)
+    s = _URL_RE.sub(" ", s)
+    s = _HANDLE_RE.sub(" ", s)
+    # Strip media file extensions anywhere as a suffix token
+    s = _MEDIA_EXT_RE.sub("", s)
+    # Strip date/time patterns
+    for pat in _DATE_PATTERNS:
+        s = pat.sub(" ", s)
+    # Strip credit labels (e.g. '[Credit]', '[Uploaded by Credit]', '(Credit)', 'by Credit', '| Credit')
+    for tok in _extract_credit_tokens(credit):
+        esc = re.escape(tok)
+        prefix = r"(?:(?:uploaded|downloaded|credit)\s*)?(?:(?:by|:)\s*)?"
+        s = re.sub(rf"\[\s*{prefix}{esc}\s*\]|\(\s*{prefix}{esc}\s*\)", " ", s, flags=re.IGNORECASE)
+        s = re.sub(rf"(?:^|[\s\-_|•·~:]+){prefix}{esc}(?=$|[\s\-_|•·~:\[\]()]+)", " ", s, flags=re.IGNORECASE)
+    # Remove empty brackets/parens left behind after stripping dates/credits/URLs
+    for _ in range(3):
+        s = re.sub(r"\[\s*[-_|•·~,:/]*\s*\]|\(\s*[-_|•·~,:/]*\s*\)|\{\s*[-_|•·~,:/]*\s*\}", " ", s)
+    # Strip orphan separator clusters and leading/trailing punctuation
+    s = s.replace("_", " ")
+    s = re.sub(r"\s*[|•·~]+\s*", " ", s)
+    s = re.sub(r"(?:\s*[-:]\s*){2,}", " - ", s)
+    s = " ".join(s.split()).strip(" -_|•·~:,./")
+    return s if s else raw_orig
+
+
 def split_topic_title_and_badge(forum_title: str, subject_name: str = "") -> tuple[str, str]:
     """Turn 'Assignment Of All Chapters ▸ ENGLISH' -> ('ENGLISH', 'Assignment Of All Chapters')."""
     clean_t = " ".join(str(forum_title or "General").split()).strip()
@@ -876,7 +1032,7 @@ def generate_topic_thumbnail(
         wm_text = get_admin_watermark() if watermark is None else str(watermark or "").strip()
 
         os.makedirs(out_dir, exist_ok=True)
-        sig = hashlib.md5(f"v1eg|{clean_title}|{clean_sub}|{clean_badge}|{wm_text}".encode("utf-8")).hexdigest()[:12]
+        sig = hashlib.md5(f"v1em|{clean_title}|{clean_sub}|{clean_badge}|{wm_text}".encode("utf-8")).hexdigest()[:12]
         full_path = os.path.join(out_dir, f"auto_{sig}.jpg")
         tg_path = os.path.join(out_dir, f"auto_{sig}_tg.jpg")
 
@@ -884,7 +1040,9 @@ def generate_topic_thumbnail(
         if cache and os.path.exists(target_path) and os.path.getsize(target_path) > 0:
             return target_path
 
-        theme = detect_theme(clean_title, clean_sub)
+        base_theme = detect_theme(clean_title, clean_sub)
+        # Mix vibrant multi-color palettes deterministically so every card looks distinct
+        theme = _mix_theme_colors(base_theme, title=clean_title, badge=clean_badge)
         img = _draw_bokeh_circles(_make_mesh_gradient(theme))
         title_font_path = _find_font(_FONT_CANDIDATES_TITLE)
         sym_font_path = _find_font(_FONT_CANDIDATES_SYM)
