@@ -27,7 +27,6 @@ TOPIC_HEADER_POSTED: set[str] = set()
 CHAT_IS_FORUM_CACHE: dict[int, bool] = {}
 CHAT_USERNAME_CACHE: dict[int, str] = {}
 CHANNEL_LAST_TOPIC: dict[str, str] = {}
-TOPIC_LAST_SECTION: dict[str, str] = {}
 TOPIC_THUMB_MSG_IDS: dict[str, int] = {}
 
 
@@ -217,9 +216,8 @@ async def _ensure_topic_header_text(
     out_msg_id: list[int] | None = None,
     thumb=None,
     fallback_thumbs=(),
-    inline_section_title: str = "",
 ) -> None:
-    """Post topic header (with inline thumbnail in No-Topic/Channel mode, or Today's Classes banner when scheduled=True)."""
+    """Post topic header (with inline thumbnail in Channel/non-forum mode, or Today's Classes banner when scheduled=True)."""
     if not chat_id:
         return
     try:
@@ -256,54 +254,6 @@ async def _ensure_topic_header_text(
     if forum_id and int(forum_id) > 1:
         tid = int(forum_id)
         cache_key = f"{cid}:{tid}"
-        clean_sec = " ".join(str(inline_section_title or "").split()).strip()
-        if clean_sec and clean_sec.lower() != clean_topic.lower():
-            # Subject-Topic-Only mode: post inline inner chapter/topic thumbnail+name card inside the subject topic
-            norm_sec = clean_sec.lower()
-            sec_lock = TOPIC_HEADER_LOCKS.setdefault(f"sec:{cache_key}", asyncio.Lock())
-            async with sec_lock:
-                if TOPIC_LAST_SECTION.get(cache_key) == norm_sec:
-                    return
-                sec_lines = [
-                    f"<blockquote><b>📂 {html.escape(clean_sec)}</b>",
-                    f"📚 {html.escape(clean_batch)}",
-                ]
-                if clean_sub and clean_sub.lower() not in ("general", clean_sec.lower()):
-                    sec_lines.append(f"📖 {html.escape(clean_sub)}")
-                sec_lines[-1] = sec_lines[-1] + "</blockquote>"
-                sec_text = "\n".join(sec_lines)
-                sent = None
-                thumb_candidates = _normalize_topic_thumb_candidates(thumb, fallback_thumbs)
-                if thumb_candidates:
-                    sent, _ = await _send_photo_with_thumb_fallback(
-                        bot,
-                        cid,
-                        thumb_candidates,
-                        sec_text,
-                        message_thread_id=tid,
-                        course_id=course_id,
-                        log_prefix="Inline Section Header",
-                    )
-                if sent:
-                    TOPIC_LAST_SECTION[cache_key] = norm_sec
-                    TOPIC_HEADER_POSTED.add(cache_key)
-                    if out_msg_id is not None and getattr(sent, "id", None):
-                        out_msg_id.append(int(sent.id))
-                    return
-                try:
-                    sent = await bot.send_message(
-                        chat_id=cid,
-                        text=sec_text,
-                        message_thread_id=tid,
-                    )
-                    TOPIC_LAST_SECTION[cache_key] = norm_sec
-                    TOPIC_HEADER_POSTED.add(cache_key)
-                    if out_msg_id is not None and getattr(sent, "id", None):
-                        out_msg_id.append(int(sent.id))
-                except Exception as he:
-                    LOGGER.warning(f"Could not post inline section header for '{clean_sec}': {he}")
-            return
-
         if cache_key in TOPIC_HEADER_POSTED:
             return
         lock = TOPIC_HEADER_LOCKS.setdefault(cache_key, asyncio.Lock())

@@ -31,7 +31,6 @@ from modules.saved_batches import (
     handle_set_schedule,
     handle_set_subjects,
     handle_subject_groups_callback,
-    handle_topic_mode_callback,
 )
 from modules.shortener import build_verification_prompt, handle_shortener_callback
 from modules.tasks import ACTIVE_BATCHES
@@ -827,13 +826,6 @@ async def cb_subject_groups(client, query):
     if not await _check_cb_auth(query, client):
         return
     await handle_subject_groups_callback(client, query)
-
-
-@Client.on_callback_query(filters.regex(r"^tmode_cfg:"), group=-1)
-async def cb_topic_mode(client, query):
-    if not await _check_cb_auth(query, client):
-        return
-    await handle_topic_mode_callback(client, query)
 
 
 @Client.on_callback_query(filters.regex(r"^cap_style:"), group=-1)

@@ -3967,41 +3967,6 @@ async def add_batch(bot, m, api, app_name):
         if not success:
             return
 
-        # Optional: let user choose 3-mode Forum Topic behavior (Sub-Topics / Subject Only / General)
-        no_topic_mode = False
-        batch_topic_mode = "sub"
-        from modules.forum_topics import _chat_supports_topics
-        if await _chat_supports_topics(bot, group_id):
-            tm_kb = KM(
-                [
-                    [KB("📂 Sub-Topics (Default)", callback_data="tmode:sub", style="success")],
-                    [KB("📁 Subject Topic Only (No Inner Topics)", callback_data="tmode:subject", style="primary")],
-                    [KB("💬 No Topics (Send in General)", callback_data="tmode:none")],
-                    [KB("❌ Cancel", callback_data="login_cancel", style="danger")],
-                ]
-            )
-            editable1 = await _edit_login_prompt(
-                bot,
-                editable1,
-                "<blockquote><b>🧵 TOPIC CREATION</b></blockquote>\n\n"
-                "Is group me Forum Topics enable hain. Batayein files kaise upload karni hain:\n"
-                "<blockquote>• <b>📂 Sub-Topics</b> — Har chapter/topic ka alag topic banega\n"
-                "• <b>📁 Subject Only</b> — Sirf Subject ka 1 topic; andar wale topic photo+name card ban kar usi me jayenge\n"
-                "• <b>💬 No Topics</b> — Bina topic banaye seedhe <b>General</b> me jayengi</blockquote>\n\n"
-                "<i>(Baad me Manage Batch → <b>🧵 Topic Mode</b> se har subject ka alag set kar sakte hain.)</i>",
-                reply_markup=tm_kb,
-            )
-            tm_choice = await _wait_for_button_click(
-                bot, chat_id, editable1.id, ("tmode:", "login_cancel"), timeout=180
-            )
-            if tm_choice == "login_cancel":
-                raise ListenerCancelled()
-            if tm_choice == "tmode:none":
-                batch_topic_mode = "none"
-                no_topic_mode = True
-            elif tm_choice == "tmode:subject":
-                batch_topic_mode = "subject"
-
         # ==========================================
         # STEP 8: SMART EXISTING BATCH & GROUP DETECTION
         # ==========================================
@@ -4116,18 +4081,6 @@ async def add_batch(bot, m, api, app_name):
         if route_only_subjects:
             for sel_subj in selected_subjects:
                 await db_instance.update_batch_subject_group(course_id, sel_subj, group_id)
-            cur_b = await db_instance.get_batch(course_id) or {}
-            cur_modes_map = db_instance.normalize_subject_topic_modes(cur_b.get("subject_topic_modes"))
-            for raw_no in (cur_b.get("no_topic_subjects") or []):
-                disp_no = " ".join(str(raw_no or "").split()).strip()
-                if disp_no and disp_no.casefold() not in cur_modes_map:
-                    cur_modes_map[disp_no.casefold()] = (disp_no, "none")
-            for sel_subj in selected_subjects:
-                clean_sel = " ".join(str(sel_subj or "").split()).strip()
-                if clean_sel:
-                    cur_modes_map[clean_sel.casefold()] = (clean_sel, batch_topic_mode)
-            modes_entries = [{"subject": d, "mode": m} for d, m in cur_modes_map.values()]
-            await db_instance.update_batch_topic_settings(course_id, subject_topic_modes=modes_entries)
         else:
             await db_instance.add_batch(
                 user_id=chat_id,
@@ -4145,8 +4098,6 @@ async def add_batch(bot, m, api, app_name):
                 resolution=resolution,
                 batch_thumb=batch_thumb,
                 userid=str(userid or ""),
-                no_topic_mode=no_topic_mode,
-                batch_topic_mode=batch_topic_mode,
             )
         await schedule_or_reschedule_batch(bot, course_id)
 

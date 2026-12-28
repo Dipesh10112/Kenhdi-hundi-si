@@ -390,23 +390,10 @@ class Database:
         batch_thumb=None,
         userid: str = "",
         caption_style: str | None = None,
-        no_topic_mode: bool | None = None,
-        batch_topic_mode: str | None = None,
     ):
         existing_doc = await self.get_batch(course_id)
         eff_style = str(caption_style or (existing_doc or {}).get("caption_style") or "1").strip()
         existing_subj_groups = (existing_doc or {}).get("subject_groups") or []
-        eff_batch_topic_mode = str(
-            batch_topic_mode
-            or ("none" if no_topic_mode is True else ("sub" if no_topic_mode is False else ""))
-            or (existing_doc or {}).get("batch_topic_mode")
-            or ("none" if (existing_doc or {}).get("no_topic_mode") else "sub")
-        ).strip().lower()
-        if eff_batch_topic_mode not in ("sub", "subject", "none"):
-            eff_batch_topic_mode = "sub"
-        eff_no_topic_mode = eff_batch_topic_mode == "none"
-        existing_no_topic_subjects = list((existing_doc or {}).get("no_topic_subjects") or [])
-        existing_subject_topic_modes = list((existing_doc or {}).get("subject_topic_modes") or [])
         batch_data = {
             "user_id": user_id,
             "userid": str(userid or ""),
@@ -423,10 +410,6 @@ class Database:
             "batch_thumb": batch_thumb,
             "selected_subjects": list(selected_subjects or []),
             "subject_groups": existing_subj_groups,
-            "no_topic_mode": eff_no_topic_mode,
-            "no_topic_subjects": existing_no_topic_subjects,
-            "batch_topic_mode": eff_batch_topic_mode,
-            "subject_topic_modes": existing_subject_topic_modes,
             "resolution": str(resolution or "best"),
             "caption_style": eff_style,
             "user_deleted": False,
@@ -613,161 +596,6 @@ class Database:
             {"$set": set_fields},
         )
         return entries
-
-    @classmethod
-    def normalize_subject_topic_modes(cls, raw_modes) -> dict[str, tuple[str, str]]:
-        """Normalize stored subject_topic_modes (list or dict) to {casefold_key: (display_name, mode)}."""
-        out: dict[str, tuple[str, str]] = {}
-        valid = {"sub", "subject", "none"}
-        if isinstance(raw_modes, dict):
-            for k, v in raw_modes.items():
-                disp = " ".join(str(k or "").split()).strip()
-                mode = str(v or "").strip().lower()
-                if disp and mode in valid:
-                    out[cls._norm_route_key(disp)] = (disp, mode)
-        elif isinstance(raw_modes, list):
-            for item in raw_modes:
-                if not isinstance(item, dict):
-                    continue
-                disp = " ".join(str(item.get("subject") or item.get("name") or "").split()).strip()
-                mode = str(item.get("mode") or "").strip().lower()
-                if disp and mode in valid:
-                    out[cls._norm_route_key(disp)] = (disp, mode)
-        return out
-
-    @classmethod
-    def resolve_subject_topic_mode(
-        cls,
-        batch_doc: dict | None,
-        subject_name: str,
-        fallback_names=(),
-        priority_names=(),
-    ) -> str:
-        """
-        Return effective topic mode for a subject (nested priority_names checked first):
-        - 'sub'     : Create separate Forum Topics for inner chapters/topics (default)
-        - 'subject' : Create 1 Forum Topic for the subject; post inner chapters inline with thumb+name
-        - 'none'    : Do not create any Forum Topic; post inline thumb+name cards in General
-        """
-        if not isinstance(batch_doc, dict):
-            return "sub"
-
-        mode_map = cls.normalize_subject_topic_modes(batch_doc.get("subject_topic_modes"))
-
-        # 0. Exact match on nested full paths (e.g. "Batch 1.0 Recorded Content ▸ PHYSICS")
-        for raw_p in (priority_names or ()):
-            pk = cls._norm_route_key(raw_p)
-            if pk and pk in mode_map:
-                return mode_map[pk][1]
-
-        candidates: list[str] = []
-        for raw_cand in (subject_name, *(fallback_names or ())):
-            ck = cls._norm_route_key(raw_cand)
-            if ck and ck not in candidates:
-                candidates.append(ck)
-
-        # 1. Explicit per-subject mode (exact match)
-        for ck in candidates:
-            if ck in mode_map:
-                return mode_map[ck][1]
-
-        # 2. Word-boundary match on primary subject_name for manual/short names
-        primary_ck = cls._norm_route_key(subject_name)
-        if primary_ck and mode_map:
-            hits = {
-                mode
-                for mk, (_, mode) in mode_map.items()
-                if len(mk) >= 4
-                and "▸" not in mk
-                and re.search(rf"(?<![a-z0-9]){re.escape(mk)}(?![a-z0-9])", primary_ck)
-            }
-            if len(hits) == 1:
-                return next(iter(hits))
-
-        # 3. Legacy no_topic_subjects compatibility
-        raw_list = batch_doc.get("no_topic_subjects") or []
-        if raw_list:
-            disabled_cf = {
-                cls._norm_route_key(x)
-                for x in raw_list
-                if str(x).strip()
-            }
-            for raw_p in (priority_names or ()):
-                pk = cls._norm_route_key(raw_p)
-                if pk and pk in disabled_cf:
-                    return "none"
-            for ck in candidates:
-                if ck in disabled_cf:
-                    return "none"
-            if primary_ck:
-                for dk in disabled_cf:
-                    if len(dk) >= 4 and "▸" not in dk and re.search(rf"(?<![a-z0-9]){re.escape(dk)}(?![a-z0-9])", primary_ck):
-                        return "none"
-
-        # 4. Global batch mode (fallback to legacy no_topic_mode bool)
-        gmode = str(batch_doc.get("batch_topic_mode") or "").strip().lower()
-        if gmode in ("sub", "subject", "none"):
-            return gmode
-        if batch_doc.get("no_topic_mode"):
-            return "none"
-        return "sub"
-
-    @classmethod
-    def should_create_topic_for_subject(
-        cls,
-        batch_doc: dict | None,
-        subject_name: str,
-        fallback_names=(),
-    ) -> bool:
-        """Return False when Forum Topic creation is disabled globally or for this subject."""
-        return cls.resolve_subject_topic_mode(batch_doc, subject_name, fallback_names) != "none"
-
-    async def update_batch_topic_settings(
-        self,
-        course_id,
-        no_topic_mode: bool | None = None,
-        no_topic_subjects: list[str] | None = None,
-        batch_topic_mode: str | None = None,
-        subject_topic_modes: list[dict] | None = None,
-    ) -> dict:
-        """Persist batch-wide and per-subject topic modes ('sub' | 'subject' | 'none')."""
-        updates: dict = {"updated_at": datetime.now(timezone.utc).isoformat()}
-        if batch_topic_mode is not None:
-            norm_gm = str(batch_topic_mode).strip().lower()
-            if norm_gm in ("sub", "subject", "none"):
-                updates["batch_topic_mode"] = norm_gm
-                updates["no_topic_mode"] = norm_gm == "none"
-        elif no_topic_mode is not None:
-            updates["no_topic_mode"] = bool(no_topic_mode)
-            updates["batch_topic_mode"] = "none" if no_topic_mode else "sub"
-
-        if subject_topic_modes is not None:
-            norm_map = self.normalize_subject_topic_modes(subject_topic_modes)
-            updates["subject_topic_modes"] = [
-                {"subject": disp, "mode": mode}
-                for disp, mode in norm_map.values()
-            ]
-            # Keep legacy no_topic_subjects synced for clarity
-            updates["no_topic_subjects"] = [
-                disp for disp, mode in norm_map.values() if mode == "none"
-            ]
-        elif no_topic_subjects is not None:
-            clean_list: list[str] = []
-            seen: set[str] = set()
-            for s in no_topic_subjects:
-                val = " ".join(str(s or "").split()).strip()
-                if val and val.casefold() not in seen:
-                    seen.add(val.casefold())
-                    clean_list.append(val)
-            updates["no_topic_subjects"] = clean_list
-        query_ids = (
-            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
-        )
-        await self.batches.update_many(
-            {"course_id": {"$in": query_ids}},
-            {"$set": updates},
-        )
-        return updates
 
     async def update_batch_schedule(self, course_id, time_str: str | None):
         """Persist or clear daily IST auto-upload time for an existing batch."""
