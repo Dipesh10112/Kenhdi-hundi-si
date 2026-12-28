@@ -1330,7 +1330,7 @@ async def handle_batch_manager(client, query):
                 f"<blockquote><b>⏳ LOADING TOPICS...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[])
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=True)
             cur_items = level.get("items") or []
             subject_names = [it["path"] for it in cur_items]
             cur_sel = b.get("selected_subjects") or []
@@ -1343,18 +1343,19 @@ async def handle_batch_manager(client, query):
             return
 
         if action == "subjects_custom":
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b)
+            subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
             numbered = (
-                "\n".join(f"<code>{i + 1}.</code> {html.escape(s)}" for i, s in enumerate(subject_names[:40]))
+                "\n".join(f"<code>{i + 1}.</code> {html.escape(s[:65])}" for i, s in enumerate(subject_names[:60]))
                 if subject_names
                 else "<i>(Live list unavailable — send exact topic names separated by commas)</i>"
             )
+            more_note = f"\n<i>(+{len(subject_names) - 60} more — use Tap-to-Toggle list or type exact names)</i>" if len(subject_names) > 60 else ""
             await edit_ui_message(
                 client,
                 query.message,
                 f"<blockquote><b>⌨️ CUSTOM TOPIC SELECTION</b></blockquote>\n\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>\n\n"
-                f"<blockquote>{numbered}</blockquote>\n\n"
+                f"<blockquote>{numbered}</blockquote>{more_note}\n\n"
                 f"Send numbers (e.g. <code>1,3</code>), comma-separated names, or <code>all</code> <i>(120s timeout)</i>:",
                 reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}", style="danger")]]),
             )
@@ -1369,7 +1370,7 @@ async def handle_batch_manager(client, query):
                 f"<blockquote><b>⏳ LOADING SUBJECTS...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[])
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=True)
             cur_items = level.get("items") or []
             subject_names = [it["path"] for it in cur_items]
             await edit_ui_message(

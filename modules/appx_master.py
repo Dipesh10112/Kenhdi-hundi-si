@@ -1299,6 +1299,9 @@ async def fetch_batch_thumbnail(api_base: str, batch_id, token: str = "", userid
 WRAPPER_ROOT_FOLDER_NAMES = {
     "home",
     "root",
+    "main",
+    "dashboard",
+    "index",
     "content",
     "contents",
     "course content",
@@ -1504,27 +1507,33 @@ async def fetch_batch_folder_level(
                 )
                 subj_rows = subj_res.get("data", []) if isinstance(subj_res, dict) else []
                 if isinstance(subj_rows, list) and subj_rows:
-                    for row in subj_rows:
-                        if not isinstance(row, dict):
-                            continue
-                        sname = " ".join(str(row.get("subject_name") or row.get("name") or "").split()).strip()
-                        sk = _norm_path_key(sname)
-                        if sname and sk not in seen_paths:
-                            seen_paths.add(sk)
-                            items.append({"name": sname, "path": sname, "kind": "subject", "fid": "", "material_type": ""})
-                    ts_seen = set(seen_paths)
-                    for ts_name in await _fetch_batch_test_series_names(session, base, batch_id, headers, uid, ts_seen):
-                        items.append({"name": ts_name, "path": ts_name, "kind": "test_series", "fid": "", "material_type": ""})
-                    result["items"] = items
-                    return result
+                    is_single_wrapper_subj = (
+                        len(subj_rows) == 1
+                        and isinstance(subj_rows[0], dict)
+                        and " ".join(str(subj_rows[0].get("subject_name") or subj_rows[0].get("name") or "").split()).strip().casefold() in WRAPPER_ROOT_FOLDER_NAMES
+                    )
+                    if not is_single_wrapper_subj:
+                        for row in subj_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            sname = " ".join(str(row.get("subject_name") or row.get("name") or "").split()).strip()
+                            sk = _norm_path_key(sname)
+                            if sname and sk not in seen_paths:
+                                seen_paths.add(sk)
+                                items.append({"name": sname, "path": sname, "kind": "subject", "fid": "", "material_type": ""})
+                        ts_seen = set(seen_paths)
+                        for ts_name in await _fetch_batch_test_series_names(session, base, batch_id, headers, uid, ts_seen):
+                            items.append({"name": ts_name, "path": ts_name, "kind": "test_series", "fid": "", "material_type": ""})
+                        result["items"] = items
+                        return result
 
-            # Folder-wise course: unwrap generic single wrapper root folders (like 'Home')
+            # Folder-wise course: unwrap generic single wrapper root folders (like 'Home'), preserving any loose root files
             result["is_folder_course"] = True
             root_entries = await _fetch_folder_entries(session, base, batch_id, headers, "-1")
             cur_folders, cur_files = _split_folder_entries(_sort_bottom_to_top(root_entries))
             wrapper_label = ""
             unwrap_depth = 0
-            while len(cur_folders) == 1 and not cur_files and unwrap_depth < 3:
+            while len(cur_folders) == 1 and unwrap_depth < 3:
                 wrap_entry = cur_folders[0]
                 wrap_name = _folder_entry_name(wrap_entry)
                 wrap_fid = str(wrap_entry.get("id") or wrap_entry.get("folder_id") or wrap_entry.get("_id") or "").strip()
@@ -1537,7 +1546,8 @@ async def fetch_batch_folder_level(
                 if not target_path:
                     LOGGER.info(f"[Folder Unwrap] Batch={batch_id} | Unwrapped wrapper '{wrap_name}' -> {len(child_folders)} inner folder(s)")
                 wrapper_label = wrap_name
-                cur_folders, cur_files = child_folders, child_files
+                cur_files = list(cur_files) + list(child_files)
+                cur_folders = child_folders
                 unwrap_depth += 1
 
             result["wrapper_label"] = wrapper_label
@@ -2487,6 +2497,7 @@ async def _enqueue_content_items(
                     "cookie": vid_meta.get("cookie", ""),
                     "thumbnail": vid_meta.get("thumbnail", ""),
                     "topicThumbnail": chapter_thumb,
+                    "subtopicThumbnail": item.get("_subtopic_thumb", ""),
                     "chapterName": forum_chapter,
                     "topicName": item_trail,
                     "subjectName": clean_subject,
@@ -2523,6 +2534,7 @@ async def _enqueue_content_items(
                 "concept_id": item.get("_concept_id", ""),
                 "parent_id": item.get("_parent_id", ""),
                 "topicThumbnail": chapter_thumb,
+                "subtopicThumbnail": item.get("_subtopic_thumb", ""),
                 "chapterName": forum_chapter,
                 "topicName": item_trail,
                 "subjectName": clean_subject,
@@ -2617,6 +2629,7 @@ async def _enqueue_content_items(
                         "quiz_id": quiz_id,
                         "question_count": len(questions),
                         "topicThumbnail": chapter_thumb,
+                        "subtopicThumbnail": item.get("_subtopic_thumb", ""),
                         "chapterName": forum_chapter,
                         "topicName": item_trail,
                         "subjectName": clean_subject,
@@ -2677,6 +2690,7 @@ async def _collect_folder_items_recursive(
     parent_id: str,
     trail_prefix: str,
     stop_check=None,
+    folder_thumb: str = "",
 ) -> list[dict]:
     """Collect all items inside a chapter folder (merging LECTURES & CLASS PDF subfolders for pairing)."""
     if stop_check and stop_check():
@@ -2697,14 +2711,17 @@ async def _collect_folder_items_recursive(
             fid = str(entry.get("id") or entry.get("folder_id") or entry.get("_id") or "")
             fname = " ".join(str(entry.get("Title") or entry.get("title") or entry.get("name") or "").split())
             if fid:
+                sub_thumb = extract_topic_thumbnail(entry) or folder_thumb
                 next_trail = f"{trail_prefix} ▸ {fname}" if (trail_prefix and fname) else (fname or trail_prefix)
                 sub_items = await _collect_folder_items_recursive(
-                    session, api_base, batch_id, headers, fid, next_trail, stop_check
+                    session, api_base, batch_id, headers, fid, next_trail, stop_check, folder_thumb=sub_thumb
                 )
                 collected.extend(sub_items)
         else:
             if trail_prefix:
                 entry["_custom_trail"] = trail_prefix
+            if folder_thumb:
+                entry["_subtopic_thumb"] = folder_thumb
             entry["_parent_id"] = str(parent_id)
             collected.append(entry)
 
@@ -2916,8 +2933,8 @@ async def _crawl_folder_tree(
 
         cur_folder_thumb = extract_topic_thumbnail(folder) or folder_thumb
         if not root_folder_name:
-            # Unwrap single generic wrapper folder like 'Home' so inner folders act as selectable subjects
-            if not files and _unwrap_depth < 3 and _is_wrapper_root_folder(fname, len(folders)):
+            # Unwrap single generic wrapper folder like 'Home' even if loose root files sit alongside it
+            if _unwrap_depth < 3 and _is_wrapper_root_folder(fname, len(folders)):
                 child_entries = await _fetch_folder_entries(session, api_base, batch_id, headers, fid)
                 child_folders, _ = _split_folder_entries(child_entries)
                 if child_folders:
@@ -3067,6 +3084,10 @@ async def stream_batch_apnaex_logic(
             r1 = await fetch(session, subjects_url, headers)
 
             subjects = r1.get("data", []) if isinstance(r1, dict) else []
+            if len(subjects) == 1 and isinstance(subjects[0], dict):
+                only_sname = " ".join(str(subjects[0].get("subject_name") or subjects[0].get("name") or "").split()).strip().casefold()
+                if only_sname in WRAPPER_ROOT_FOLDER_NAMES:
+                    subjects = []
             if not subjects:
                 LOGGER.info(f"No standard subjects for batch {batch_id}, trying Content Folder tree...")
                 await _crawl_folder_tree(
@@ -3152,6 +3173,7 @@ async def stream_batch_apnaex_logic(
                             )
                             parts = [p for p in (topic_name, sub_name) if p and p.lower() != sn.lower()]
                             clean_chapter_trail = " ▸ ".join(parts) if parts else sn
+                            sub_own_thumb = extract_topic_thumbnail(sub)
 
                             items = await _fetch_topic_concept_classes(
                                 session, api_base, batch_id, si, topic_id, concept_id, headers
@@ -3159,6 +3181,8 @@ async def stream_batch_apnaex_logic(
                             for it in items:
                                 if isinstance(it, dict):
                                     it["_custom_trail"] = clean_chapter_trail
+                                    if sub_own_thumb:
+                                        it["_subtopic_thumb"] = sub_own_thumb
                                     it["_subject_id"] = si
                                     it["_topic_id"] = topic_id
                                     it["_concept_id"] = concept_id

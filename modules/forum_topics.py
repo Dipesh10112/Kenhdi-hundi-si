@@ -27,7 +27,154 @@ TOPIC_HEADER_POSTED: set[str] = set()
 CHAT_IS_FORUM_CACHE: dict[int, bool] = {}
 CHAT_USERNAME_CACHE: dict[int, str] = {}
 CHANNEL_LAST_TOPIC: dict[str, str] = {}
+TOPIC_LAST_SUBTOPIC: dict[str, str] = {}
 TOPIC_THUMB_MSG_IDS: dict[str, int] = {}
+
+_SUBTOPIC_PAIRING_NAMES = {
+    "lecture",
+    "lectures",
+    "video",
+    "videos",
+    "class",
+    "classes",
+    "recorded",
+    "pdf",
+    "pdfs",
+    "class pdf",
+    "class pdfs",
+    "note",
+    "notes",
+    "class note",
+    "class notes",
+    "handwritten",
+    "handwritten note",
+    "handwritten notes",
+    "board pdf",
+    "board notes",
+    "slides",
+    "class slides",
+    "ppt",
+    "worksheet",
+    "worksheets",
+    "dpp",
+    "dpps",
+    "sheet",
+    "sheets",
+    "solution",
+    "solutions",
+    "practice",
+    "quiz",
+    "quizzes",
+    "test",
+    "tests",
+}
+
+
+def _extract_inner_subtopic_name(forum_title: str, subject_name: str, topic_name: str) -> str:
+    """
+    Return the inner sub-topic name when a Subject -> Topic -> Inner Sub-Topic hierarchy exists.
+    Strips leading segments matching Subject / Forum Topic leaf and trailing generic pairing containers
+    (e.g. 'LECTURES', 'CLASS PDF'). Returns '' when no distinct inner sub-topic exists.
+    """
+    raw_topic = " ".join(str(topic_name or "").split()).strip()
+    if not raw_topic or "▸" not in raw_topic:
+        return ""
+    parts = [" ".join(p.split()).strip() for p in raw_topic.split("▸") if p.strip()]
+    if not parts:
+        return ""
+    # Strip trailing generic pairing container folders (e.g. LECTURES, CLASS PDF)
+    while len(parts) >= 2 and parts[-1].casefold() in _SUBTOPIC_PAIRING_NAMES:
+        parts.pop()
+    clean_forum = " ".join(str(forum_title or "").split()).strip()
+    clean_sub = " ".join(str(subject_name or "").split()).strip()
+    skip_cf = {
+        clean_forum.casefold(),
+        clean_forum.split("▸")[-1].strip().casefold(),
+        clean_sub.casefold(),
+    } - {""}
+    while parts and parts[0].casefold() in skip_cf:
+        parts.pop(0)
+    if not parts:
+        return ""
+    inner = " ▸ ".join(parts).strip()
+    inner_cf = inner.casefold()
+    if inner_cf in ("general", "none", "null", "n/a", "untitled") or inner_cf in GENERIC_CONTAINER_NAMES:
+        return ""
+    if inner_cf in skip_cf:
+        return ""
+    return inner[:180]
+
+
+async def _ensure_inner_subtopic_header(
+    bot,
+    chat_id,
+    course_name: str,
+    forum_title: str,
+    subject_name: str,
+    topic_name: str,
+    forum_id: int | None = None,
+    course_id="",
+    subtopic_thumb: str = "",
+    out_msg_id: list[int] | None = None,
+) -> bool:
+    """
+    When Subject -> Topic -> Inner Sub-Topic exists, post the inner sub-topic name card once
+    right before uploading that sub-topic's files (inside the Forum Topic or Channel).
+    """
+    if not chat_id:
+        return False
+    inner_name = _extract_inner_subtopic_name(forum_title, subject_name, topic_name)
+    if not inner_name:
+        return False
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+
+    tid = int(forum_id) if (forum_id and int(forum_id) > 1) else None
+    cache_key = f"{cid}:{tid}" if tid else f"{cid}:channel:{course_id}"
+    norm_inner = inner_name.casefold()
+    if TOPIC_LAST_SUBTOPIC.get(cache_key) == norm_inner:
+        return False
+
+    lock = TOPIC_HEADER_LOCKS.setdefault(f"sub:{cache_key}", asyncio.Lock())
+    async with lock:
+        if TOPIC_LAST_SUBTOPIC.get(cache_key) == norm_inner:
+            return False
+        clean_forum = " ".join(str(forum_title or "General").split()).strip()
+        lines = [f"<blockquote><b>📌 {html.escape(inner_name)}</b>"]
+        if clean_forum and clean_forum.casefold() != norm_inner:
+            lines.append(f"📂 {html.escape(clean_forum)}")
+        lines[-1] = lines[-1] + "</blockquote>"
+        card_text = "\n".join(lines)
+
+        sent = None
+        thumb_candidates = _normalize_topic_thumb_candidates(subtopic_thumb, ())
+        if thumb_candidates:
+            sent, _ = await _send_photo_with_thumb_fallback(
+                bot,
+                cid,
+                thumb_candidates,
+                card_text,
+                message_thread_id=tid,
+                course_id=course_id,
+                log_prefix="Sub-Topic Header",
+            )
+        if not sent:
+            kwargs: dict = {"chat_id": cid, "text": card_text}
+            if tid:
+                kwargs["message_thread_id"] = tid
+            try:
+                sent = await bot.send_message(**kwargs)
+            except Exception as se:
+                LOGGER.warning(f"Could not post sub-topic header for '{inner_name}': {se}")
+                return False
+
+        TOPIC_LAST_SUBTOPIC[cache_key] = norm_inner
+        if out_msg_id is not None and getattr(sent, "id", None):
+            out_msg_id.append(int(sent.id))
+        LOGGER.info(f"[Sub-Topic Header Posted] Batch={course_id} | Chat={cid} | Topic={tid or 0} | SubTopic='{inner_name}'")
+        return True
 
 
 async def _get_chat_username(bot, chat_id) -> str:

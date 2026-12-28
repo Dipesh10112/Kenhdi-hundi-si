@@ -60,6 +60,7 @@ from modules.forum_topics import (  # noqa: F401
     _build_telegram_topic_link,
     _chat_supports_topics,
     _copy_to_log_group,
+    _ensure_inner_subtopic_header,
     _ensure_topic_header_text,
     _ensure_topic_thumbnail,
     _get_chat_username,
@@ -511,6 +512,22 @@ async def process_single_item(
             out_msg_id=hdr_ids,
             thumb=None if target_thread_id else topic_thumb,
             fallback_thumbs=() if target_thread_id else topic_fallback_thumbs,
+        )
+        await _ensure_inner_subtopic_header(
+            bot,
+            chat_id,
+            course_name,
+            forum_title,
+            subject_name=subjectname,
+            topic_name=topicname,
+            forum_id=target_thread_id,
+            course_id=course_id,
+            subtopic_thumb=(
+                ""
+                if _thumb_lower in {"off", "__off__", "without"}
+                else str(url_data.get("subtopicThumbnail") or "").strip()
+            ),
+            out_msg_id=hdr_ids,
         )
         first_topic_mid = min([int(m) for m in (thumb_ids + hdr_ids) if m and int(m) > 0], default=0)
         if first_topic_mid > 0 or (target_thread_id and int(target_thread_id) > 1):
