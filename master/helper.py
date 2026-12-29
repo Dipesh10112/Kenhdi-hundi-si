@@ -17,6 +17,7 @@ import shlex
 import shutil
 import ssl
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote, urljoin, urlparse
 import aiohttp
@@ -26,6 +27,9 @@ from master.database import db_instance
 
 UTC = timezone.utc
 HAS_ARIA2 = bool(shutil.which("aria2c"))
+# Dedicated small pool for segment deobfuscation/AES: keeps the default executor
+# and the asyncio event loop free for Pyrogram heartbeats on low-CPU hosts.
+_HLS_DECRYPT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hls-dec")
 
 
 def _format_bytes(size: float) -> str:
@@ -83,8 +87,8 @@ def _xor_decrypt_video_file(file_path: str, key: str) -> bool:
 
 
 def _find_downloaded_file(save_dir: str, video_name: str) -> str | None:
-    """Find the downloaded video file regardless of extension (.mkv, .mp4, .ts, .webm)."""
-    for ext in (".mkv", ".mp4", ".webm", ".ts"):
+    """Find the downloaded video file regardless of extension (.mp4, .mkv, .webm, .ts)."""
+    for ext in (".mp4", ".mkv", ".webm", ".ts"):
         candidate = os.path.join(save_dir, f"{video_name}{ext}")
         if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
             return candidate
@@ -98,6 +102,105 @@ def _find_downloaded_file(save_dir: str, video_name: str) -> str | None:
         ):
             return fpath
     return None
+
+
+def _looks_like_mp4(path: str) -> bool:
+    """Best-effort ISO-BMFF sniff so renamed TS/MKV files still get remuxed."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+        return len(head) >= 8 and head[4:8] in (
+            b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"styp",
+        )
+    except Exception:
+        return False
+
+
+async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_shell(
+        cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        _, stderr = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise
+    return proc.returncode, stderr.decode(errors="ignore").strip()
+
+
+async def _ensure_mp4_output(src_path: str, output_path: str) -> tuple[str, str]:
+    """Return a real MP4 file: skip if already MP4, otherwise remux it to MP4
+    (stream-copy first, then audio AAC transcode, then full transcode fallback)."""
+    if not src_path or not os.path.exists(src_path):
+        return src_path, ""
+    dst = output_path if output_path else src_path
+    if not dst.lower().endswith(".mp4"):
+        dst = os.path.splitext(dst)[0] + ".mp4"
+    try:
+        if _looks_like_mp4(src_path):
+            if os.path.abspath(src_path) != os.path.abspath(dst):
+                if os.path.exists(dst):
+                    os.remove(dst)
+                os.replace(src_path, dst)
+            return dst, ""
+
+        same_path = os.path.abspath(src_path) == os.path.abspath(dst)
+        tmp_dst = (os.path.splitext(dst)[0] + ".remux.mp4") if same_path else dst
+        base_cmd = (
+            f'ffmpeg -y -hide_banner -loglevel error -nostdin -fflags +genpts '
+            f'-i {shlex.quote(src_path)} -map "0:v:0?" -map "0:a:0?" -sn -dn '
+        )
+        out_args = (
+            f'-avoid_negative_ts make_zero -max_muxing_queue_size 4096 '
+            f'-movflags +faststart -f mp4 {shlex.quote(tmp_dst)}'
+        )
+        attempts = (
+            "-c copy",
+            "-c:v copy -c:a aac -b:a 192k -ac 2",
+            "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a aac -b:a 128k -ac 2",
+        )
+        errors: list[str] = []
+        for codec_args in attempts:
+            try:
+                if os.path.exists(tmp_dst):
+                    os.remove(tmp_dst)
+            except Exception:
+                pass
+            rc, err = await _exec_ffmpeg_cmd(base_cmd + codec_args + " " + out_args)
+            if rc == 0 and os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) > 0:
+                if same_path:
+                    try:
+                        os.remove(src_path)
+                    except Exception:
+                        pass
+                    os.replace(tmp_dst, dst)
+                else:
+                    try:
+                        os.remove(src_path)
+                    except Exception:
+                        pass
+                LOGGER.info(f"[MP4 Remux OK] {os.path.basename(src_path)} -> {os.path.basename(dst)}")
+                return dst, ""
+            errors.append(err or f"ffmpeg exited with code {rc}")
+            try:
+                if os.path.exists(tmp_dst):
+                    os.remove(tmp_dst)
+            except Exception:
+                pass
+        first_err = (errors[0] if errors else "mp4 remux failed")
+        LOGGER.warning(
+            f"[MP4 Remux Failed] {os.path.basename(src_path)} -> "
+            f"{' | '.join(' '.join(e.split())[-400:] for e in errors[:2])}"
+        )
+        return src_path, first_err
+    except Exception as exc:
+        LOGGER.warning(f"[MP4 Remux Error] {os.path.basename(src_path)} -> {exc}")
+        return src_path, str(exc)
 
 
 def _build_classx_header_profiles(
@@ -458,7 +561,7 @@ async def _run_fast_ytdlp(
         f'{referer_flag}'
         f'{ua_flag}'
         f'{origin_flag}{extra_hdrs}'
-        f'--merge-output-format mkv '
+        f'--merge-output-format mp4/mkv '
         f'-o {safe_out} {safe_url}'
     )
     proc = await asyncio.create_subprocess_shell(
@@ -502,62 +605,93 @@ async def _run_fast_ytdlp(
 async def _run_ffmpeg_hls(
     stream_url: str, save_dir: str, video_name: str, output_path: str, headers_arg: str, progress_cb=None
 ) -> tuple[bool, str]:
-    """Direct ffmpeg HLS / AES-128 fallback downloader."""
+    """Direct ffmpeg HLS / AES-128 downloader -> MP4 (with robust fallbacks)."""
     stream_url_str = str(stream_url)
     is_local_input = not stream_url_str.lower().startswith(("http://", "https://"))
     is_mpd = stream_url_str.split("?", 1)[0].lower().endswith(".mpd")
     hls_opts = "" if is_mpd else "-allowed_extensions ALL "
+    want_mp4 = str(output_path).lower().endswith(".mp4")
+    # Local rewritten/decrypted manifests use the `file` protocol. HTTP-only
+    # input options (`-headers`, `-rw_timeout`) are rejected by ffmpeg for
+    # local inputs with "Option headers not found", and
+    # `-allowed_segment_extensions` does not exist in ffmpeg < 8.
     if is_local_input:
-        # Local rewritten/decrypted manifests use the `file` protocol. HTTP-only
-        # input options (`-headers`, `-rw_timeout`) are rejected by ffmpeg for
-        # local inputs with "Option headers not found", and
-        # `-allowed_segment_extensions` does not exist in ffmpeg < 8.
-        cmd = (
-            f'ffmpeg -y -loglevel error '
+        input_part = (
             f'{hls_opts}'
             f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
+            f'-fflags +genpts -ignore_unknown '
             f'-i {shlex.quote(stream_url_str)} '
-            f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
         )
     else:
         headers_part = f'-headers {shlex.quote(headers_arg)} ' if headers_arg else ""
-        cmd = (
-            f'ffmpeg -y -loglevel error '
+        input_part = (
             f'-rw_timeout 15000000 '
             f'{headers_part}'
             f'{hls_opts}'
             f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
+            f'-fflags +genpts -ignore_unknown '
             f'-i {shlex.quote(stream_url_str)} '
-            f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
         )
-    proc = await asyncio.create_subprocess_shell(
-        cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+
+    base_cmd = (
+        f'ffmpeg -y -hide_banner -nostdin -loglevel error '
+        f'{input_part}'
+        f'-map "0:v:0?" -map "0:a:0?" -sn -dn '
+    )
+    out_tail = (
+        f'-avoid_negative_ts make_zero -max_muxing_queue_size 4096 '
+        + (f'-movflags +faststart -f mp4 {shlex.quote(output_path)}' if want_mp4 else f'{shlex.quote(output_path)}')
+    )
+    # 1) Fast stream copy (mp4 muxer auto-inserts aac_adtstoasc when needed).
+    # 2) Copy video + transcode only audio (fixes broken AAC extradata/sample rate).
+    # 3) Full re-encode as last resort for corrupt/unsupported streams.
+    attempts = (
+        ("copy", "-c copy"),
+        ("audio-aac", "-c:v copy -c:a aac -b:a 192k -ac 2"),
+        (
+            "reencode",
+            "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "
+            "-c:a aac -b:a 128k -ac 2",
+        ),
     )
 
     stop_event = asyncio.Event()
-    watcher = asyncio.create_task(_monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_event))
+    watcher = None
+    if progress_cb:
+        watcher = asyncio.create_task(
+            _monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_event)
+        )
+    errors: list[str] = []
     try:
-        _, stderr = await proc.communicate()
-    except BaseException:
-        if proc.returncode is None:
+        for label, codec_args in attempts:
             try:
-                proc.kill()
-                await proc.wait()
+                if os.path.exists(output_path):
+                    os.remove(output_path)
             except Exception:
                 pass
-        raise
+            cmd = f"{base_cmd}{codec_args} {out_tail}"
+            rc, err = await _exec_ffmpeg_cmd(cmd)
+            if rc == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                return True, ""
+            flat_err = " | ".join(ln.strip() for ln in err.splitlines() if ln.strip())
+            errors.append(f"[{label}] {(flat_err or f'ffmpeg exit {rc}')[-500:]}")
+            LOGGER.warning(
+                f"[ffmpeg-hls:{label}] Failed ({rc}) -> {(flat_err or 'no stderr')[-800:]}"
+            )
+            try:
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+            except Exception:
+                pass
     finally:
         stop_event.set()
-        watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass
-
-    err = stderr.decode(errors="ignore").strip()
-    if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-        return True, ""
-    return False, err
+        if watcher is not None:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+    return False, " || ".join(errors)
 
 
 def _decode_hls_key_bytes(dec_key: str) -> bytes:
@@ -800,8 +934,41 @@ _OBF_LAYER_TRANSFORMS = {
 }
 
 
+def _build_obf_byte_tables():
+    """Precompute C-speed bytes.translate tables for the five player.js layers."""
+    shift_tables: dict[str, bytes] = {}
+    for layer, delta, lo, hi in (("a", 20, 0x3F, 0x8E), ("c", 10, 0x35, 0x84)):
+        tbl = bytearray(range(256))
+        for b in range(lo, hi + 1):
+            tbl[b] = b - delta
+        shift_tables[layer] = bytes(tbl)
+
+    pair_tables: dict[str, tuple[bytes, bytes]] = {}
+    for layer, lead_fn, cont_fn in (
+        ("b", lambda x: (x << 3) ^ 40, lambda x: (x >> 3) ^ 2),
+        ("d", lambda x: x << 4, lambda x: x >> 2),
+        ("e", lambda x: x << 3, lambda x: (x ^ 42) >> 3),
+    ):
+        lead = bytearray(range(256))
+        cont = bytearray(range(256))
+        for b in range(0xC0, 0xD0):
+            lead[b] = lead_fn(b - 0xC0)
+        for b in range(0x80, 0xC0):
+            cont[b] = cont_fn(b - 0x80)
+        pair_tables[layer] = (bytes(lead), bytes(cont))
+    return shift_tables, pair_tables
+
+
+_OBF_SHIFT_TABLES, _OBF_PAIR_TABLES = _build_obf_byte_tables()
+
+
 def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
-    """Layer-1 deobfuscation for AppX .tsa-.tse / .cssa-.csse segments (matches player.js)."""
+    """Layer-1 deobfuscation for AppX .tsa-.tse / .cssa-.csse segments (matches player.js).
+
+    Uses precomputed byte-translation tables instead of UTF-8 decode + per-char
+    Python loops. ~5-20x faster, so segment batches do not starve the event loop
+    (Pyrogram heartbeat/ping) on low-CPU Render instances.
+    """
     e = str(ext or "").lower().lstrip(".")
     if e.startswith("css") and len(e) == 4:
         layer = e[3]
@@ -809,17 +976,37 @@ def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
         layer = e[2]
     else:
         return raw
-    transform = _OBF_LAYER_TRANSFORMS.get(layer)
-    if not transform:
+    if layer not in _OBF_LAYER_TRANSFORMS:
         return raw
-    text = raw.decode("utf-8")
-    # Map only the unique characters actually present (usually ~64 for base64
-    # payloads) and let C-level str.translate do the full-segment pass. This
-    # avoids a multi-million-iteration Python chr/ord loop blocking asyncio.
-    char_map = {ord(ch): chr(transform(ord(ch))) for ch in set(text)}
-    shifted = text.translate(char_map)
     try:
-        return base64.b64decode(shifted)
+        # Layers a/c map each character to either one ASCII byte or a 2-byte
+        # UTF-8 sequence (C2 80..8E / C2 80..84). Drop the C2 lead byte and
+        # translate the rest directly in the byte domain.
+        shift_tbl = _OBF_SHIFT_TABLES.get(layer)
+        if shift_tbl is not None:
+            mapped = raw.translate(shift_tbl, b"\xc2")
+            return base64.b64decode(mapped)
+
+        # Layers b/d/e map each base64 char to a (mostly) 2-byte UTF-8 sequence.
+        # Reconstruct the 6-bit lead/continuation pieces with two translations
+        # and OR them back into the original ASCII base64 stream.
+        pair = _OBF_PAIR_TABLES.get(layer)
+        if pair is None:
+            return raw
+        data = raw
+        if layer == "b":
+            # Only '+' (0x2B) and '/' (0x2F) encode as single bytes 0x08 / 0x28.
+            if b"\x08" in data:
+                data = data.replace(b"\x08", b"\xc0\x88")
+            if b"\x28" in data:
+                data = data.replace(b"\x28", b"\xc0\xa8")
+        if not data or len(data) % 2:
+            return b""
+        half = len(data) // 2
+        leads = data[0::2].translate(pair[0])
+        conts = data[1::2].translate(pair[1])
+        mapped = (int.from_bytes(leads, "big") | int.from_bytes(conts, "big")).to_bytes(half, "big")
+        return base64.b64decode(mapped)
     except Exception:
         return b""
 
@@ -1229,7 +1416,7 @@ async def _prepare_hls_manifest(
                     os.path.join(save_dir, f"{safe_name}.hlsseg_{tag}_{idx:05d}.ts")
                     for idx in range(len(specs))
                 ]
-                created: list[str] = []
+                loop = asyncio.get_running_loop()
                 sem = asyncio.Semaphore(8)
                 hd_options = [headers_used] + [hd for hd in profiles if hd != headers_used][:2]
 
@@ -1252,7 +1439,8 @@ async def _prepare_hls_manifest(
                                     raw_seg = await sr.read()
                             if st_seg != 200 or not raw_seg:
                                 raise RuntimeError(f"segment HTTP {st_seg}")
-                            await asyncio.to_thread(
+                            await loop.run_in_executor(
+                                _HLS_DECRYPT_EXECUTOR,
                                 _decode_decrypt_segment_to_file,
                                 raw_seg,
                                 ext,
@@ -1261,7 +1449,6 @@ async def _prepare_hls_manifest(
                                 seq_no,
                                 path,
                             )
-                            created.append(path)
                             return
                         except Exception as ex:
                             last_exc = ex
@@ -1297,7 +1484,7 @@ async def _prepare_hls_manifest(
                             await mon_task
                         except Exception:
                             pass
-                    _cleanup_files(created)
+                    _cleanup_files(local_paths)
                     LOGGER.warning(f"[HLS Segment Decrypt Failed] {base_u.rsplit('/', 1)[-1]} -> {seg_ex}")
                     return None, f"segment decrypt failed: {seg_ex}"
                 stop_ev.set()
@@ -1501,6 +1688,22 @@ async def _download_from_hits(
     player_hls_key: str = "",
 ) -> tuple[str | None, str]:
     """Run Stage 1 (yt-dlp 16x) then Stage 2 (ffmpeg HLS) across verified candidate hits."""
+
+    def _flat(raw: str, limit: int = 1800) -> str:
+        return " | ".join(str(raw or "").split())[-limit:]
+
+    async def _finalize_mp4(src_path: str, label: str) -> tuple[str | None, str]:
+        mp4_path, remux_err = await _ensure_mp4_output(src_path, output_path)
+        if not mp4_path or not os.path.exists(mp4_path) or os.path.getsize(mp4_path) <= 0:
+            return None, remux_err or "MP4 finalize failed"
+        if remux_err:
+            LOGGER.warning(f"[{label}] MP4 finalize warning -> {_flat(remux_err, 500)}")
+        LOGGER.info(
+            f"[{label}] Downloaded: {video_name} "
+            f"({os.path.getsize(mp4_path)} bytes, {os.path.splitext(mp4_path)[1] or '.mp4'})"
+        )
+        return mp4_path, ""
+
     last_err = ""
     hls_checked: list[tuple[str, dict, str, str]] = []
     for cand, h_dict, h_str, ref in verified_hits[:4]:
@@ -1519,10 +1722,14 @@ async def _download_from_hits(
                     local_m3u8, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
                 )
                 if ok:
-                    LOGGER.info(f"[ffmpeg-hls-resolved] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
-                    return output_path, ""
-                last_err = err
-                LOGGER.warning(f"[ffmpeg-hls-resolved] Failed on {cand[:85]} -> {err[-220:]}")
+                    done_path, fin_err = await _finalize_mp4(output_path, "ffmpeg-hls-resolved")
+                    if done_path:
+                        return done_path, ""
+                    last_err = fin_err
+                    LOGGER.warning(f"[ffmpeg-hls-resolved] Finalize failed on {cand[:85]} -> {_flat(fin_err, 800)}")
+                else:
+                    last_err = err
+                    LOGGER.warning(f"[ffmpeg-hls-resolved] Failed on {cand[:85]} -> {_flat(err)}")
             finally:
                 for p in tmp_hls_files:
                     try:
@@ -1546,10 +1753,13 @@ async def _download_from_hits(
         if found:
             if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
                 _xor_decrypt_video_file(found, dec_key)
-            LOGGER.info(f"[yt-dlp-16x] Downloaded: {video_name} ({os.path.getsize(found)} bytes)")
-            return found, ""
+            done_path, fin_err = await _finalize_mp4(found, "yt-dlp-16x")
+            if done_path:
+                return done_path, ""
+            last_err = fin_err
+            continue
         last_err = err
-        LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {err[-220:]}")
+        LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {_flat(err)}")
 
     if not is_yt:
         for cand, h_dict, h_str, ref in hls_checked[:4]:
@@ -1559,10 +1769,13 @@ async def _download_from_hits(
             if ok:
                 if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
                     _xor_decrypt_video_file(output_path, dec_key)
-                LOGGER.info(f"[ffmpeg-hls] Downloaded: {video_name} ({os.path.getsize(output_path)} bytes)")
-                return output_path, ""
+                done_path, fin_err = await _finalize_mp4(output_path, "ffmpeg-hls")
+                if done_path:
+                    return done_path, ""
+                last_err = fin_err
+                continue
             last_err = err
-            LOGGER.warning(f"[ffmpeg-hls] Fallback failed on {cand[:85]} -> {err[-220:]}")
+            LOGGER.warning(f"[ffmpeg-hls] Fallback failed on {cand[:85]} -> {_flat(err)}")
     return None, last_err
 
 
@@ -1627,7 +1840,7 @@ async def download_video(
     try:
         video_name = await sanitize_name(name)
         os.makedirs(save_dir, exist_ok=True)
-        output_path = os.path.join(save_dir, f"{video_name}.mkv")
+        output_path = os.path.join(save_dir, f"{video_name}.mp4")
 
         def _set_err(msg_txt: str):
             if error_out is not None and msg_txt:
@@ -1828,6 +2041,15 @@ async def _video_dimensions(video) -> tuple[int, int]:
 async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None, fallback_thumbs=()):
     thumb = None
     try:
+        # Final safety net: uploads are always MP4 when the source is convertible.
+        try:
+            mp4_path, remux_err = await _ensure_mp4_output(filename, filename)
+            if mp4_path:
+                filename = mp4_path
+            if remux_err:
+                LOGGER.warning(f"[MP4 Finalize] send_vid fallback error -> {remux_err[:300]}")
+        except Exception as remux_ex:
+            LOGGER.warning(f"[MP4 Finalize] send_vid check failed -> {remux_ex}")
         frame_only = str(thumbs or "").strip().lower() in {"off", "__off__", "without"}
         if frame_only:
             # Skip custom/app thumbnail images, but extract a video frame so Telegram shows a proper preview.
@@ -1845,7 +2067,7 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
 
         dur = await duration(filename)
         vid_w, vid_h = await _video_dimensions(filename)
-        ext = os.path.splitext(filename)[1] or ".mkv"
+        ext = os.path.splitext(filename)[1] or ".mp4"
 
         last_edit = [0.0]
         start_up = time.time()

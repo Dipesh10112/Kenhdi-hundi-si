@@ -97,6 +97,55 @@ def _get_bot_session_key() -> str:
     return hashlib.sha256(str(Config.BOT_TOKEN or "").encode("utf-8")).hexdigest()[:16]
 
 
+def _install_pyrogram_reconnect_guard():
+    """Serialize Pyrogram Session.restart() calls.
+
+    Pyrofork schedules restart() independently from the ping worker, receive
+    worker and bad-packet handler. Under CPU pressure several can fire at once,
+    stopping/restarting the same session repeatedly. Coalesce them and give the
+    start handshake a more realistic timeout on free/low-CPU hosts.
+    """
+    try:
+        from pyrogram.session import Session as PgSession
+    except Exception as e:
+        LOGGER.warning(f"[Pyrogram Reconnect] Could not install guard: {e}")
+        return
+    if getattr(PgSession, "_reconnect_guard_installed", False):
+        return
+    orig_restart = PgSession.restart
+
+    async def _guarded_restart(self):
+        if getattr(self, "_restart_in_progress", False):
+            return
+        self._restart_in_progress = True
+        try:
+            # Small delay lets burst triggers (ping + recv + bad packet) coalesce.
+            await asyncio.sleep(0.25)
+            await orig_restart(self)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            LOGGER.warning(f"[Pyrogram Reconnect] Session restart failed: {e}")
+            try:
+                await asyncio.sleep(1.0)
+                if not getattr(self, "is_started", None) or not self.is_started.is_set():
+                    await orig_restart(self)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e2:
+                LOGGER.warning(f"[Pyrogram Reconnect] Session retry failed: {e2}")
+        finally:
+            self._restart_in_progress = False
+
+    PgSession.restart = _guarded_restart
+    PgSession._reconnect_guard_installed = True
+    try:
+        PgSession.START_TIMEOUT = max(int(getattr(PgSession, "START_TIMEOUT", 2)), 10)
+    except Exception:
+        pass
+    LOGGER.info("[Pyrogram Reconnect] Guard installed (serialized restarts, START_TIMEOUT=10s)")
+
+
 def _build_bot_client(session_string: str = "") -> Client:
     common = dict(
         api_id=Config.API_ID,
@@ -182,6 +231,7 @@ async def main():
     bot_started = False
 
     try:
+        _install_pyrogram_reconnect_guard()
         bot = await _start_bot_with_rotation()
         bot_started = True
 
