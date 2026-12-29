@@ -54,7 +54,7 @@ from modules.scheduler import is_schedule_off, parse_schedule_time, schedule_or_
 AES_KEY = b'638udh3829162018'
 AES_IV = b'fedcba9876543210'
 
-REQUEST_SEMAPHORE = asyncio.Semaphore(1)
+REQUEST_SEMAPHORE = asyncio.Semaphore(2)
 _SUPPRESS_404_LOG: contextvars.ContextVar[bool] = contextvars.ContextVar("_SUPPRESS_404_LOG", default=False)
 _LAST_FETCH_STATUS: contextvars.ContextVar[int] = contextvars.ContextVar("_LAST_FETCH_STATUS", default=0)
 
@@ -241,7 +241,7 @@ async def fetch(session, url, headers):
     _LAST_FETCH_STATUS.set(0)
     for attempt in range(2):
         async with REQUEST_SEMAPHORE:
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(0.6)
             try:
                 async with session.get(url, headers=headers) as response:
                     _LAST_FETCH_STATUS.set(response.status)

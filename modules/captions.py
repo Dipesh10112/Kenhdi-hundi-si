@@ -3,6 +3,7 @@ modules/captions.py - Telegram Captions, Progress Cards, Banners & Resolution Ke
 All visual text formatting for Video/PDF/Quiz captions, daily Auto-Upload banners,
 live progress cards, and progress bars lives here.
 """
+import asyncio
 import html
 import os
 import re
@@ -606,11 +607,11 @@ async def send_progress_card(
     return await bot.send_message(chat_id=cid, text=text, **send_kwargs)
 
 
-async def edit_progress_card(msg_obj, text: str):
+async def edit_progress_card(msg_obj, text: str, timeout: float = 10.0):
     """Update either a photo-based progress card (edit_caption) or a text message (edit_text)."""
     if not msg_obj:
         return
     if getattr(msg_obj, "photo", None):
-        await msg_obj.edit_caption(text)
+        await asyncio.wait_for(msg_obj.edit_caption(text), timeout=timeout)
     else:
-        await msg_obj.edit_text(text)
+        await asyncio.wait_for(msg_obj.edit_text(text), timeout=timeout)

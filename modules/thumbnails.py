@@ -131,9 +131,7 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
             LOGGER.warning(f"[Thumb Download Failed] url={image_url[:90]}")
             return False
 
-        with Image.open(dest_path) as img:
-            rgb_img = img.convert("RGB")
-            rgb_img.save(dest_path, format="JPEG", quality=90)
+        await asyncio.to_thread(_convert_image_to_jpeg, dest_path, dest_path)
         return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
     except Exception as e:
         LOGGER.warning(f"[Thumb Image Error] url={str(image_url)[:90]} err={e}")
@@ -217,13 +215,22 @@ async def _pick_best_video_frame(filename: str, raw_thumb: str) -> str | None:
                     pass
 
 
+def _convert_image_to_jpeg(src_path: str, dest_path: str):
+    with Image.open(src_path) as img:
+        img.convert("RGB").save(dest_path, format="JPEG", quality=90)
+
+
+def _get_image_height(image_path: str) -> int:
+    with Image.open(image_path) as img:
+        return int(img.size[1])
+
+
 async def watermark_image(image_path, watermark=None):
     try:
         wm_text = str(watermark if watermark is not None else THUMB_WATERMARK)
         if not wm_text.strip():
             return image_path
-        with Image.open(image_path) as img:
-            _, height = img.size
+        height = await asyncio.to_thread(_get_image_height, image_path)
         font_size = max(int(height * 0.05), 12)
 
         output_path = os.path.join(
@@ -281,7 +288,7 @@ async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
                 if src_path and os.path.exists(src_path) and os.path.getsize(src_path) > 0:
                     try:
                         shutil.copyfile(src_path, raw_thumb)
-                        _fit_tg_thumb(raw_thumb)
+                        await asyncio.to_thread(_fit_tg_thumb, raw_thumb)
                         LOGGER.info("[Thumb Source] Auto-generated topic thumbnail")
                         return raw_thumb
                     except Exception as ae:
@@ -293,8 +300,7 @@ async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
                     try:
                         dl_path = await bot.download_media(fid, file_name=os.path.abspath(raw_thumb))
                         if dl_path and os.path.exists(dl_path) and os.path.getsize(dl_path) > 0:
-                            with Image.open(dl_path) as im:
-                                im.convert("RGB").save(raw_thumb, format="JPEG", quality=90)
+                            await asyncio.to_thread(_convert_image_to_jpeg, dl_path, raw_thumb)
                             if os.path.abspath(dl_path) != os.path.abspath(raw_thumb):
                                 try:
                                     os.remove(dl_path)
@@ -303,7 +309,7 @@ async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
                             mark = await watermark_image(raw_thumb, THUMB_WATERMARK)
                             if mark != raw_thumb and os.path.exists(raw_thumb):
                                 os.remove(raw_thumb)
-                            _fit_tg_thumb(mark)
+                            await asyncio.to_thread(_fit_tg_thumb, mark)
                             LOGGER.info("[Thumb Source] Telegram photo")
                             return mark
                     except Exception as tge:
@@ -314,13 +320,13 @@ async def thumbnail_gen(thumb, filename, bot=None, fallback_thumbs=()):
                     mark = await watermark_image(raw_thumb, THUMB_WATERMARK)
                     if mark != raw_thumb and os.path.exists(raw_thumb):
                         os.remove(raw_thumb)
-                    _fit_tg_thumb(mark)
+                    await asyncio.to_thread(_fit_tg_thumb, mark)
                     LOGGER.info(f"[Thumb Source] URL -> {thumb_str[:70]}")
                     return mark
                 LOGGER.warning(f"[Thumb Fallback] URL failed ({thumb_str[:70]}), trying next thumbnail candidate")
             elif os.path.exists(thumb_str):
                 mark = await watermark_image(thumb_str, THUMB_WATERMARK)
-                _fit_tg_thumb(mark)
+                await asyncio.to_thread(_fit_tg_thumb, mark)
                 LOGGER.info("[Thumb Source] Local file")
                 return mark
 
