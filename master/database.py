@@ -1042,6 +1042,25 @@ class Database:
         doc = await self.msg_logs.find_one({"url_key": clean_u})
         return doc.get("msg_id") if doc else None
 
+    async def get_bot_session_state(self, bot_key: str) -> dict:
+        """Load persisted Pyrogram bot session string & deploy counter from MongoDB."""
+        doc = await self.settings.find_one({"_id": f"bot_session:{str(bot_key).strip()}"})
+        return doc if isinstance(doc, dict) else {}
+
+    async def save_bot_session_state(self, bot_key: str, session_string: str, deploy_count: int):
+        """Persist Pyrogram bot session string & deploy counter in MongoDB."""
+        await self.settings.update_one(
+            {"_id": f"bot_session:{str(bot_key).strip()}"},
+            {
+                "$set": {
+                    "session_string": str(session_string or "").strip(),
+                    "deploy_count": int(deploy_count),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+
 
 db_uri = (
     getattr(Config, "MONGO_URI", None)

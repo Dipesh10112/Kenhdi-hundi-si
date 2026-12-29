@@ -1,6 +1,7 @@
 import os
 import socket
 import asyncio
+import hashlib
 import threading
 import aiohttp
 
@@ -22,7 +23,14 @@ except ImportError:
     pass
 
 from pyrogram import filters
-from pyrogram.errors import FloodWait
+from pyrogram.errors import (
+    AuthKeyDuplicated,
+    AuthKeyInvalid,
+    AuthKeyUnregistered,
+    FloodWait,
+    SessionExpired,
+    SessionRevoked,
+)
 from pyrogram.handlers import MessageHandler
 
 from listener import Client
@@ -74,31 +82,106 @@ async def debug_message(client, message):
     )
 
 
-bot = Client(
-    "Bot",
-    bot_token=Config.BOT_TOKEN,
-    api_id=Config.API_ID,
-    api_hash=Config.API_HASH,
-    sleep_threshold=30,
-    plugins=dict(root="plugins"),
-    workers=24,
-    max_concurrent_transmissions=8,
+AUTH_KEY_ROTATE_EVERY = 4  # Reuse saved auth key across 4 deploys; rotate on deploy 5, 9, ...
+_INVALID_SESSION_ERRORS = (
+    AuthKeyUnregistered,
+    AuthKeyInvalid,
+    AuthKeyDuplicated,
+    SessionRevoked,
+    SessionExpired,
 )
 
 
+def _get_bot_session_key() -> str:
+    return hashlib.sha256(str(Config.BOT_TOKEN or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _build_bot_client(session_string: str = "") -> Client:
+    common = dict(
+        api_id=Config.API_ID,
+        api_hash=Config.API_HASH,
+        sleep_threshold=30,
+        plugins=dict(root="plugins"),
+        workers=24,
+        max_concurrent_transmissions=8,
+        in_memory=True,
+    )
+    if session_string:
+        return Client("Bot", session_string=session_string, **common)
+    return Client("Bot", bot_token=Config.BOT_TOKEN, **common)
+
+
+bot = None
+
+
+async def _start_bot_with_rotation():
+    """Reuse MongoDB-saved Pyrogram session for 4 deploys before creating a fresh auth key."""
+    bot_key = _get_bot_session_key()
+    saved_session = ""
+    prev_count = 0
+    try:
+        state = await db_instance.get_bot_session_state(bot_key)
+        saved_session = str(state.get("session_string") or "").strip()
+        prev_count = int(state.get("deploy_count") or 0)
+    except Exception as db_err:
+        LOGGER.warning(f"Could not read saved bot session state: {db_err}")
+
+    use_saved = bool(saved_session) and 0 < prev_count < AUTH_KEY_ROTATE_EVERY
+    if use_saved:
+        LOGGER.info(
+            f"[BotSession] Reusing saved auth key (deploy {prev_count + 1}/{AUTH_KEY_ROTATE_EVERY})"
+        )
+    elif saved_session and prev_count >= AUTH_KEY_ROTATE_EVERY:
+        LOGGER.info(
+            f"[BotSession] Reached {prev_count}/{AUTH_KEY_ROTATE_EVERY} deploys — generating fresh auth key"
+        )
+    else:
+        LOGGER.info("[BotSession] No saved session — generating fresh auth key")
+
+    client = _build_bot_client(saved_session if use_saved else "")
+    used_saved = use_saved
+    while True:
+        try:
+            await client.start()
+            break
+        except FloodWait as e:
+            wait = int(e.value) + 5
+            print(f"FLOOD_WAIT on login: sleeping {wait}s", flush=True)
+            await asyncio.sleep(wait)
+        except _INVALID_SESSION_ERRORS as sess_err:
+            if not used_saved:
+                raise
+            LOGGER.warning(f"[BotSession] Saved session invalid ({type(sess_err).__name__}), creating fresh auth key...")
+            try:
+                await client.stop()
+            except Exception:
+                pass
+            used_saved = False
+            client = _build_bot_client("")
+
+    try:
+        if used_saved:
+            new_count = prev_count + 1
+            await db_instance.save_bot_session_state(bot_key, saved_session, new_count)
+            LOGGER.info(f"[BotSession] Saved session reused (deploy {new_count}/{AUTH_KEY_ROTATE_EVERY})")
+        else:
+            exported = await client.export_session_string()
+            if exported:
+                await db_instance.save_bot_session_state(bot_key, exported, 1)
+                LOGGER.info(f"[BotSession] Fresh auth key stored (deploy 1/{AUTH_KEY_ROTATE_EVERY})")
+    except Exception as save_err:
+        LOGGER.warning(f"Could not persist bot session state: {save_err}")
+
+    return client
+
+
 async def main():
+    global bot
     tasks = []
     bot_started = False
 
     try:
-        while True:
-            try:
-                await bot.start()
-                break
-            except FloodWait as e:
-                wait = int(e.value) + 5
-                print(f"FLOOD_WAIT on login: sleeping {wait}s", flush=True)
-                await asyncio.sleep(wait)
+        bot = await _start_bot_with_rotation()
         bot_started = True
 
         bot.add_handler(MessageHandler(debug_message, filters.private), group=99)
