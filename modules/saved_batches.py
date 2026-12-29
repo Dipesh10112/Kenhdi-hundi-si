@@ -1330,7 +1330,7 @@ async def handle_batch_manager(client, query):
                 f"<blockquote><b>⏳ LOADING TOPICS...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=True)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=False)
             cur_items = level.get("items") or []
             subject_names = [it["path"] for it in cur_items]
             cur_sel = b.get("selected_subjects") or []
@@ -1343,7 +1343,7 @@ async def handle_batch_manager(client, query):
             return
 
         if action == "subjects_custom":
-            subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=True)
+            subject_names = await get_or_fetch_batch_subjects(uid, cid, b, force_refresh=False)
             numbered = (
                 "\n".join(f"<code>{i + 1}.</code> {html.escape(s[:65])}" for i, s in enumerate(subject_names[:60]))
                 if subject_names
@@ -1370,7 +1370,7 @@ async def handle_batch_manager(client, query):
                 f"<blockquote><b>⏳ LOADING SUBJECTS...</b></blockquote>\n"
                 f"🆔 <b>Batch ID:</b> <code>{cid}</code>",
             )
-            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=True)
+            level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=[], force_refresh=False)
             cur_items = level.get("items") or []
             subject_names = [it["path"] for it in cur_items]
             await edit_ui_message(

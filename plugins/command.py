@@ -91,12 +91,11 @@ async def start_msg(client, message):
     if len(parts) == 2:
         payload = parts[1].strip()
 
-    check_msg = await message.reply_text(
-        "<blockquote><b>🔍 CHECKING ACCESS...</b></blockquote>\n"
-        "<i>Verifying your authorization, please wait.</i>"
-    )
-
     if payload.startswith("verify_"):
+        check_msg = await message.reply_text(
+            "<blockquote><b>🔍 CHECKING ACCESS...</b></blockquote>\n"
+            "<i>Verifying your authorization, please wait.</i>"
+        )
         v_token = payload[len("verify_"):].strip()
         v_res = await db_instance.consume_verify_token(user_id, v_token)
         if v_res.get("ok"):
@@ -129,12 +128,10 @@ async def start_msg(client, message):
         await _require_verified_or_prompt(client, message, edit_msg=check_msg, extra_notice=notice)
         return
 
-    await asyncio.sleep(0.3)
-
-    if not await _require_verified_or_prompt(client, message, edit_msg=check_msg):
+    if not await _require_verified_or_prompt(client, message):
         return
 
-    await send_start_screen(client, message, is_admin=_is_admin(user_id), replace_msg=check_msg)
+    await send_start_screen(client, message, is_admin=_is_admin(user_id))
 
 
 @Client.on_message(filters.command("help"), group=-1)
