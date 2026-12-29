@@ -5,7 +5,7 @@ import hashlib
 import threading
 import aiohttp
 
-# uvloop is opt-in (USE_UVLOOP=1) because standard asyncio avoids TCPTransport hangs on low-CPU containers.
+# Optional uvloop (Linux only). Disabled by default; set USE_UVLOOP=1 to opt in.
 if os.environ.get("USE_UVLOOP", "0").strip() == "1":
     try:
         import uvloop

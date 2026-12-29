@@ -608,7 +608,10 @@ async def send_progress_card(
 
 
 async def edit_progress_card(msg_obj, text: str, timeout: float = 10.0):
-    """Update either a photo-based progress card (edit_caption) or a text message (edit_text)."""
+    """Update either a photo-based progress card (edit_caption) or a text message (edit_text).
+
+    Capped at 10s by default so a stalled Telegram edit never blocks the running upload.
+    """
     if not msg_obj:
         return
     if getattr(msg_obj, "photo", None):
