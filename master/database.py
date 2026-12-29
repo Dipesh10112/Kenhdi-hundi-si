@@ -6,6 +6,7 @@ Scheduled Batches, Imported AppX Apps, Deduplicated Forum Topics & Uploaded File
 
 import re
 import secrets
+import time
 from datetime import datetime, timezone, timedelta
 from motor.motor_asyncio import AsyncIOMotorClient
 from config import Config
@@ -38,6 +39,32 @@ class Database:
         self.verify_tokens = self.db.verify_tokens
         self.settings = self.db.settings
         self.app_logins = self.db.app_logins
+        self._auth_cache: dict[int, tuple[float, bool]] = {}
+        self._shortener_cache: tuple[float, dict] | None = None
+
+    async def ensure_indexes(self):
+        """Create non-unique MongoDB indexes once at startup to eliminate full collection scans."""
+        specs = (
+            (self.authorized_users, [("user_id", 1)]),
+            (self.verify_tokens, [("token", 1)]),
+            (self.app_logins, [("user_id", 1), ("api_key", 1)]),
+            (self.batches, [("course_id", 1)]),
+            (self.topics, [("chat_id", 1), ("subject_key", 1)]),
+            (self.topics, [("chat_id", 1), ("subject_name", 1)]),
+            (self.batch_topics, [("course_id", 1), ("chat_id", 1), ("topic_key", 1)]),
+            (self.uploaded_files, [("course_id", 1), ("url_key", 1)]),
+            (self.uploaded_files, [("course_id", 1), ("group_msg_id", 1)]),
+            (self.uploaded_files, [("course_id", 1), ("chat_id", 1), ("forum_id", 1), ("group_msg_id", 1)]),
+            (self.msg_logs, [("url_key", 1)]),
+        )
+        created = 0
+        for col, keys in specs:
+            try:
+                await col.create_index(keys, background=True)
+                created += 1
+            except Exception as ie:
+                LOGGER.warning(f"[DB Index] Could not create index {keys} on {col.name}: {ie}")
+        LOGGER.info(f"[DB Index] Ensured {created}/{len(specs)} MongoDB index(es)")
 
     # ==========================================
     # 1. USER ACCESS CONTROL (AUTH SYSTEM)
@@ -62,9 +89,12 @@ class Database:
             },
             upsert=True,
         )
+        self._auth_cache[uid] = (time.monotonic() + 20.0, True)
 
     async def remove_authorized_user(self, user_id: int) -> bool:
-        res = await self.authorized_users.delete_one({"user_id": int(user_id)})
+        uid = int(user_id)
+        res = await self.authorized_users.delete_one({"user_id": uid})
+        self._auth_cache.pop(uid, None)
         return res.deleted_count > 0
 
     def is_admin(self, user_id: int) -> bool:
@@ -86,8 +116,14 @@ class Database:
         if self.is_admin(uid):
             return True
 
+        now_mono = time.monotonic()
+        cached = self._auth_cache.get(uid)
+        if cached and now_mono < cached[0]:
+            return cached[1]
+
         doc = await self.authorized_users.find_one({"user_id": uid})
         if not doc:
+            self._auth_cache[uid] = (now_mono + 20.0, False)
             return False
 
         expires_at = doc.get("expires_at")
@@ -96,9 +132,11 @@ class Database:
                 exp_dt = _parse_utc_iso(expires_at)
                 if exp_dt and datetime.now(timezone.utc) > exp_dt:
                     await self.authorized_users.delete_one({"user_id": uid})
+                    self._auth_cache[uid] = (now_mono + 20.0, False)
                     return False
             except Exception:
                 pass
+        self._auth_cache[uid] = (now_mono + 20.0, True)
         return True
 
     async def get_all_authorized_users(self) -> list[dict]:
@@ -108,7 +146,11 @@ class Database:
     # 1B. URL SHORTENER VERIFICATION & EXPIRY
     # ==========================================
     async def get_shortener_config(self) -> dict:
-        """Return effective shortener settings (DB override merged over Config)."""
+        """Return effective shortener settings (DB override merged over Config, 30s cache)."""
+        now_mono = time.monotonic()
+        if self._shortener_cache and now_mono < self._shortener_cache[0]:
+            return dict(self._shortener_cache[1])
+
         default_url = str(getattr(Config, "SHORTENER_URL", "") or "").strip()
         default_api = str(getattr(Config, "SHORTENER_API", "") or "").strip()
         try:
@@ -133,12 +175,14 @@ class Database:
         if hours <= 0:
             hours = 4.0
 
-        return {
+        cfg = {
             "enabled": bool(enabled and api_url and api_key),
             "api_url": api_url,
             "api_key": api_key,
             "expire_hours": hours,
         }
+        self._shortener_cache = (now_mono + 30.0, cfg)
+        return dict(cfg)
 
     async def update_shortener_config(self, **fields) -> dict:
         """Persist shortener settings override (enabled, expire_hours, api_url, api_key)."""
@@ -154,6 +198,7 @@ class Database:
         if updates:
             updates["updated_at"] = datetime.now(timezone.utc).isoformat()
             await self.settings.update_one({"_id": "shortener"}, {"$set": updates}, upsert=True)
+        self._shortener_cache = None
         return await self.get_shortener_config()
 
     # ==========================================
@@ -244,14 +289,17 @@ class Database:
         if existing:
             ex_exp_raw = existing.get("expires_at")
             if ex_exp_raw is None:
+                self._auth_cache[uid] = (time.monotonic() + 20.0, True)
                 return {"ok": True, "expires_at": None, "hours": hours}
             try:
                 ex_dt = _parse_utc_iso(ex_exp_raw)
                 if ex_dt and ex_dt > new_exp:
+                    self._auth_cache[uid] = (time.monotonic() + 20.0, True)
                     return {"ok": True, "expires_at": ex_dt, "hours": hours}
             except Exception:
                 pass
 
+        self._auth_cache[uid] = (time.monotonic() + 20.0, True)
         await self.authorized_users.update_one(
             {"user_id": uid},
             {

@@ -3,6 +3,7 @@ constant/buttom.py - Keyboard button layouts & Telegram Bot API 9.4 color style 
 Supports native Telegram button colors ('primary', 'success', 'danger') via Bot API
 while remaining 100% compatible with Pyrofork 2.3.61 MTProto fallback.
 """
+import asyncio
 import json
 import os
 import re
@@ -90,6 +91,11 @@ def serialize_markup_for_bot_api(reply_markup) -> dict | None:
         if out_row:
             rows.append(out_row)
     return {"inline_keyboard": rows}
+
+
+def _read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
 
 
 def has_styled_buttons(reply_markup) -> bool:
@@ -287,8 +293,7 @@ async def send_ui_media_message(
 
     if has_styled_buttons(reply_markup) or is_local:
         if use_multipart:
-            with open(media, "rb") as fh:
-                raw_bytes = fh.read()
+            raw_bytes = await asyncio.to_thread(_read_file_bytes, media)
             form = aiohttp.FormData()
             form.add_field("chat_id", str(chat_id))
             if caption:
@@ -326,8 +331,7 @@ async def send_ui_media_message(
             # Retry once with fresh local upload if cached file_id became invalid
             if not ok and cached_entry and is_local:
                 _MEDIA_FILE_ID_CACHE.pop(cache_key, None)
-                with open(media, "rb") as fh:
-                    raw_bytes = fh.read()
+                raw_bytes = await asyncio.to_thread(_read_file_bytes, media)
                 form = aiohttp.FormData()
                 form.add_field("chat_id", str(chat_id))
                 if caption:

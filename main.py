@@ -205,6 +205,10 @@ async def main():
 
         # Startup auto-recovery disabled to prevent 429 rate limits on restart; use /reupload <batch_id> manually
         try:
+            await db_instance.ensure_indexes()
+        except Exception as idx_err:
+            LOGGER.warning(f"Failed to ensure MongoDB indexes on startup: {idx_err}")
+        try:
             await load_and_apply_ui_config()
         except Exception as ui_err:
             LOGGER.warning(f"Failed to load saved UI config on startup: {ui_err}")

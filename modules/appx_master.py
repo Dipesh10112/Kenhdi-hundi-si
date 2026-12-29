@@ -56,6 +56,20 @@ AES_KEY = b'638udh3829162018'
 AES_IV = b'fedcba9876543210'
 
 REQUEST_SEMAPHORE = asyncio.Semaphore(2)
+INTERACTIVE_SEMAPHORE = asyncio.Semaphore(4)
+_SHARED_APPX_SESSIONS: dict[int, aiohttp.ClientSession] = {}
+_INTERACTIVE_FETCH: contextvars.ContextVar[bool] = contextvars.ContextVar("_INTERACTIVE_FETCH", default=False)
+
+
+async def _get_shared_appx_session() -> aiohttp.ClientSession:
+    """Reuse a keep-alive aiohttp ClientSession per event loop to avoid fresh TLS handshakes."""
+    loop_id = id(asyncio.get_running_loop())
+    sess = _SHARED_APPX_SESSIONS.get(loop_id)
+    if sess is None or sess.closed:
+        connector = aiohttp.TCPConnector(limit=24, ttl_dns_cache=300, enable_cleanup_closed=True)
+        sess = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=30, connect=8))
+        _SHARED_APPX_SESSIONS[loop_id] = sess
+    return sess
 _SUPPRESS_404_LOG: contextvars.ContextVar[bool] = contextvars.ContextVar("_SUPPRESS_404_LOG", default=False)
 _LAST_FETCH_STATUS: contextvars.ContextVar[int] = contextvars.ContextVar("_LAST_FETCH_STATUS", default=0)
 
@@ -241,8 +255,10 @@ async def fetch(session, url, headers):
     """Async fetch helper: stops immediately on 429; retries once on transient network/5xx errors."""
     _LAST_FETCH_STATUS.set(0)
     for attempt in range(2):
-        async with REQUEST_SEMAPHORE:
-            await asyncio.sleep(0.6)
+        is_fast = _INTERACTIVE_FETCH.get()
+        sem = INTERACTIVE_SEMAPHORE if is_fast else REQUEST_SEMAPHORE
+        async with sem:
+            await asyncio.sleep(0.15 if is_fast else 0.6)
             try:
                 async with session.get(url, headers=headers) as response:
                     _LAST_FETCH_STATUS.set(response.status)
@@ -1272,7 +1288,8 @@ async def fetch_batch_thumbnail(api_base: str, batch_id, token: str = "", userid
         "language": "en",
     }
     try:
-        async with aiohttp.ClientSession() as session:
+        session = await _get_shared_appx_session()
+        if True:
             for ep in (
                 f"{base}/get/course_by_id?id={batch_id}",
                 f"{base}/get/coursedetails?id={batch_id}",
@@ -1527,8 +1544,10 @@ async def fetch_batch_folder_level(
     }
     items: list[dict] = []
     seen_paths: set[str] = set()
+    fast_tok = _INTERACTIVE_FETCH.set(True)
     try:
-        async with aiohttp.ClientSession() as session:
+        session = await _get_shared_appx_session()
+        if True:
             if not target_path:
                 subj_res = await fetch(
                     session,
@@ -1632,6 +1651,8 @@ async def fetch_batch_folder_level(
             result["items"] = items
     except Exception as e:
         LOGGER.warning(f"Could not fetch folder level for batch {batch_id} path={target_path}: {e}")
+    finally:
+        _INTERACTIVE_FETCH.reset(fast_tok)
     return result
 
 
