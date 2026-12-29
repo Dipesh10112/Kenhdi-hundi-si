@@ -430,7 +430,7 @@ async def _run_fast_ytdlp(
     if HAS_ARIA2 and is_direct_file:
         aria_flags = '--downloader aria2c --downloader-args "aria2c:-x 16 -s 16 -k 1M --min-split-size=1M" '
     elif not is_direct_file:
-        aria_flags = '--downloader-args "ffmpeg_i:-allowed_extensions ALL -allowed_segment_extensions ALL" '
+        aria_flags = '--downloader-args "ffmpeg_i:-allowed_extensions ALL" '
 
     res_digits = str(resolution or "best").lower().rstrip("p").strip()
     format_flag = ""
@@ -503,17 +503,33 @@ async def _run_ffmpeg_hls(
     stream_url: str, save_dir: str, video_name: str, output_path: str, headers_arg: str, progress_cb=None
 ) -> tuple[bool, str]:
     """Direct ffmpeg HLS / AES-128 fallback downloader."""
-    is_mpd = stream_url.split("?", 1)[0].lower().endswith(".mpd")
-    hls_opts = "" if is_mpd else "-allowed_extensions ALL -allowed_segment_extensions ALL "
-    cmd = (
-        f'ffmpeg -y -loglevel error '
-        f'-rw_timeout 15000000 '
-        f'-headers {shlex.quote(headers_arg)} '
-        f'{hls_opts}'
-        f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
-        f'-i {shlex.quote(stream_url)} '
-        f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
-    )
+    stream_url_str = str(stream_url)
+    is_local_input = not stream_url_str.lower().startswith(("http://", "https://"))
+    is_mpd = stream_url_str.split("?", 1)[0].lower().endswith(".mpd")
+    hls_opts = "" if is_mpd else "-allowed_extensions ALL "
+    if is_local_input:
+        # Local rewritten/decrypted manifests use the `file` protocol. HTTP-only
+        # input options (`-headers`, `-rw_timeout`) are rejected by ffmpeg for
+        # local inputs with "Option headers not found", and
+        # `-allowed_segment_extensions` does not exist in ffmpeg < 8.
+        cmd = (
+            f'ffmpeg -y -loglevel error '
+            f'{hls_opts}'
+            f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
+            f'-i {shlex.quote(stream_url_str)} '
+            f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
+        )
+    else:
+        headers_part = f'-headers {shlex.quote(headers_arg)} ' if headers_arg else ""
+        cmd = (
+            f'ffmpeg -y -loglevel error '
+            f'-rw_timeout 15000000 '
+            f'{headers_part}'
+            f'{hls_opts}'
+            f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
+            f'-i {shlex.quote(stream_url_str)} '
+            f'-c copy -bsf:a aac_adtstoasc {shlex.quote(output_path)}'
+        )
     proc = await asyncio.create_subprocess_shell(
         cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
@@ -775,6 +791,15 @@ def _playlist_segment_extensions(playlist_text: str) -> set[str]:
     return exts
 
 
+_OBF_LAYER_TRANSFORMS = {
+    "a": lambda cp: cp - 20,
+    "b": lambda cp: (cp >> 3) ^ 42,
+    "c": lambda cp: cp - 10,
+    "d": lambda cp: cp >> 2,
+    "e": lambda cp: (cp ^ 42) >> 3,
+}
+
+
 def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
     """Layer-1 deobfuscation for AppX .tsa-.tse / .cssa-.csse segments (matches player.js)."""
     e = str(ext or "").lower().lstrip(".")
@@ -784,23 +809,38 @@ def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
         layer = e[2]
     else:
         return raw
-    text = raw.decode("utf-8")
-    if layer == "a":
-        shifted = "".join(chr(ord(ch) - 20) for ch in text)
-    elif layer == "b":
-        shifted = "".join(chr((ord(ch) >> 3) ^ 42) for ch in text)
-    elif layer == "c":
-        shifted = "".join(chr(ord(ch) - 10) for ch in text)
-    elif layer == "d":
-        shifted = "".join(chr(ord(ch) >> 2) for ch in text)
-    elif layer == "e":
-        shifted = "".join(chr((ord(ch) ^ 42) >> 3) for ch in text)
-    else:
+    transform = _OBF_LAYER_TRANSFORMS.get(layer)
+    if not transform:
         return raw
+    text = raw.decode("utf-8")
+    # Map only the unique characters actually present (usually ~64 for base64
+    # payloads) and let C-level str.translate do the full-segment pass. This
+    # avoids a multi-million-iteration Python chr/ord loop blocking asyncio.
+    char_map = {ord(ch): chr(transform(ord(ch))) for ch in set(text)}
+    shifted = text.translate(char_map)
     try:
         return base64.b64decode(shifted)
     except Exception:
         return b""
+
+
+def _decode_decrypt_segment_to_file(
+    raw_seg: bytes,
+    ext: str,
+    key_bytes: bytes,
+    iv_bytes: bytes | None,
+    seq_no: int,
+    path: str,
+) -> None:
+    cipher = _deobfuscate_ts_segment(raw_seg, ext) if ext in _OBF_TS_EXTS else raw_seg
+    if not cipher:
+        raise RuntimeError("segment deobfuscate failed")
+    use_iv = iv_bytes if (iv_bytes and len(iv_bytes) == 16) else int(seq_no).to_bytes(16, "big")
+    plain = _decrypt_hls_cbc(cipher, key_bytes, use_iv)
+    if not plain:
+        raise RuntimeError("segment AES decrypt failed")
+    with open(path, "wb") as sf:
+        sf.write(plain)
 
 
 def _decrypt_hls_cbc(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
@@ -1212,15 +1252,15 @@ async def _prepare_hls_manifest(
                                     raw_seg = await sr.read()
                             if st_seg != 200 or not raw_seg:
                                 raise RuntimeError(f"segment HTTP {st_seg}")
-                            cipher = _deobfuscate_ts_segment(raw_seg, ext) if ext in _OBF_TS_EXTS else raw_seg
-                            if not cipher:
-                                raise RuntimeError("segment deobfuscate failed")
-                            use_iv = iv_bytes if (iv_bytes and len(iv_bytes) == 16) else int(seq_no).to_bytes(16, "big")
-                            plain = _decrypt_hls_cbc(cipher, key_bytes, use_iv)
-                            if not plain:
-                                raise RuntimeError("segment AES decrypt failed")
-                            with open(path, "wb") as sf:
-                                sf.write(plain)
+                            await asyncio.to_thread(
+                                _decode_decrypt_segment_to_file,
+                                raw_seg,
+                                ext,
+                                key_bytes,
+                                iv_bytes,
+                                seq_no,
+                                path,
+                            )
                             created.append(path)
                             return
                         except Exception as ex:
