@@ -697,52 +697,69 @@ async def resolve_player_hls_key(
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
-    timeout = aiohttp.ClientTimeout(total=25, connect=8)
-    try:
-        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout) as session:
-            for host in _PLAYER_HOSTS:
-                url = f"{host}/combined-img-player?isMobile=true&debug=true&token={quote(token)}"
-                headers = {
-                    "User-Agent": ua,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Referer": f"{host}/",
-                    "Origin": host,
-                }
-                try:
-                    async with session.get(url, headers=headers, allow_redirects=True) as r:
-                        if r.status != 200:
-                            continue
-                        page = await r.text(errors="ignore")
-                except Exception:
-                    continue
-                dt, ivb6, entries = _parse_player_page_data(page)
-                if not entries or not dt or not ivb6:
-                    if "token expired" in page.lower() or "expired" in page.lower():
-                        LOGGER.warning("[PlayerHLSKey] combined-img-player token expired before page could be read")
-                    continue
+    # Short per-host timeout + one retry round with a short backoff so a temporary
+    # network blip does not leave the stream without its player HLS key.
+    timeout = aiohttp.ClientTimeout(total=12, connect=6)
+    max_attempts = 2
+    retry_backoff = 2.0
+    token_expired = False
+    for attempt in range(max_attempts):
+        if attempt:
+            LOGGER.info(f"[PlayerHLSKey] retrying player page fetch (attempt {attempt + 1}/{max_attempts})")
+            await asyncio.sleep(retry_backoff * attempt)
+        try:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout) as session:
+                for host in _PLAYER_HOSTS:
+                    url = f"{host}/combined-img-player?isMobile=true&debug=true&token={quote(token)}"
+                    headers = {
+                        "User-Agent": ua,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Referer": f"{host}/",
+                        "Origin": host,
+                    }
+                    try:
+                        async with session.get(url, headers=headers, allow_redirects=True) as r:
+                            if r.status != 200:
+                                continue
+                            page = await r.text(errors="ignore")
+                    except Exception:
+                        continue
+                    dt, ivb6, entries = _parse_player_page_data(page)
+                    if not entries or not dt or not ivb6:
+                        page_low = page.lower()
+                        if "token expired" in page_low or "expired token" in page_low:
+                            LOGGER.warning("[PlayerHLSKey] combined-img-player token expired before page could be read")
+                            token_expired = True
+                            break
+                        if "expired" in page_low:
+                            LOGGER.warning("[PlayerHLSKey] combined-img-player page looked expired before it could be read")
+                        continue
 
-                def _score(entry: dict) -> int:
-                    q = str(entry.get("quality") or "").lower()
-                    score = 0
-                    if stream_q and q == stream_q:
-                        score += 4
-                    if res_q and q == res_q:
-                        score += 2
-                    entry_url = str(entry.get("url") or "").lower()
-                    if stream_q and stream_q in entry_url:
-                        score += 2
-                    return score
+                    def _score(entry: dict) -> int:
+                        q = str(entry.get("quality") or "").lower()
+                        score = 0
+                        if stream_q and q == stream_q:
+                            score += 4
+                        if res_q and q == res_q:
+                            score += 2
+                        entry_url = str(entry.get("url") or "").lower()
+                        if stream_q and stream_q in entry_url:
+                            score += 2
+                        return score
 
-                for entry in sorted(entries, key=_score, reverse=True):
-                    raw_key = _decrypt_player_kstr(entry.get("kstr", ""), dt, token, ivb6)
-                    if len(raw_key) == 16:
-                        LOGGER.info(
-                            f"[PlayerHLSKey] Resolved HLS key from kstr "
-                            f"(quality={entry.get('quality') or '?'}, entries={len(entries)})"
-                        )
-                        return base64.b64encode(raw_key).decode("ascii")
-    except Exception as e:
-        LOGGER.debug(f"[PlayerHLSKey] resolve failed: {e}")
+                    for entry in sorted(entries, key=_score, reverse=True):
+                        raw_key = _decrypt_player_kstr(entry.get("kstr", ""), dt, token, ivb6)
+                        if len(raw_key) == 16:
+                            LOGGER.info(
+                                f"[PlayerHLSKey] Resolved HLS key from kstr "
+                                f"(quality={entry.get('quality') or '?'}, entries={len(entries)})"
+                            )
+                            return base64.b64encode(raw_key).decode("ascii")
+        except Exception as e:
+            LOGGER.debug(f"[PlayerHLSKey] resolve attempt {attempt + 1} failed: {e}")
+        if token_expired:
+            break
+    LOGGER.warning(f"[PlayerHLSKey] player key not resolved after {max_attempts} attempt(s) (network/page issue)")
     return ""
 
 
