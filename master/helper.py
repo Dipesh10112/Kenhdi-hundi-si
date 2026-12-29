@@ -7,7 +7,10 @@ Includes:
 - Rate-Limit Safe Progress Updates (6s interval to avoid Telegram EditMessage FloodWait)
 """
 import asyncio
+import base64
 import glob
+import hashlib
+import html as _html_lib
 import os
 import re
 import shlex
@@ -15,7 +18,7 @@ import shutil
 import ssl
 import time
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 import aiohttp
 from logger import LOGGER
 from config import Config
@@ -198,7 +201,7 @@ def _ordered_quality_list(resolution: str = "best") -> tuple[str, ...]:
         pref = f"{res_digits}p"
         ordered = [pref] + [q for q in base if q != pref]
         return tuple(ordered)
-    return ("720p", "480p", "360p")
+    return tuple(base)
 
 
 def _generate_candidate_urls(clean_url: str, resolution: str = "best") -> list[str]:
@@ -560,12 +563,401 @@ def _decode_hls_key_bytes(dec_key: str) -> bytes:
     return b""
 
 
+_PLAYER_HOSTS = (
+    "https://appx-play.classx.co.in",
+    "https://appx-play.akamai.net.in",
+    "https://appx-play.appx.co.in",
+)
+_OBF_TS_EXTS = ("tsa", "tsb", "tsc", "tsd", "tse", "cssa", "cssb", "cssc", "cssd", "csse")
+
+
+def _derive_player_key_bytes(datetime_str: str, token: str) -> bytes:
+    """Derive the 16/24/32-byte player key from page datetime + video_player_token."""
+    dt = str(datetime_str or "").strip()
+    if len(dt) < 4 or not token:
+        return b""
+    try:
+        n = dt[-4:]
+        start = int(n[0])
+        end = int(n[1:3])
+        mode = int(n[3])
+    except Exception:
+        return b""
+    digest = hashlib.sha256((dt + str(token)[start:end]).encode("utf-8")).digest()
+    if mode == 6:
+        return digest[:16]
+    if mode == 7:
+        return digest[:24]
+    return digest
+
+
+def _decrypt_player_kstr(kstr_b64: str, datetime_str: str, token: str, ivb6_b64: str) -> bytes:
+    """Decrypt player `kstr` (AES-CBC) -> base64 HLS key -> 16 raw AES key bytes."""
+    try:
+        key_enc = base64.b64decode(str(kstr_b64 or "").strip(), validate=True)
+        iv = base64.b64decode(str(ivb6_b64 or "").strip())
+        derive_key = _derive_player_key_bytes(datetime_str, token)
+        if len(key_enc) < 16 or len(key_enc) % 16 != 0 or len(iv) != 16 or not derive_key:
+            return b""
+        from Crypto.Cipher import AES
+        from Crypto.Util.Padding import unpad
+
+        pt = AES.new(derive_key, AES.MODE_CBC, iv).decrypt(key_enc)
+        try:
+            pt = unpad(pt, 16)
+        except Exception:
+            pass
+        for cand in (pt, pt.strip()):
+            try:
+                raw_key = base64.b64decode(cand.strip(), validate=True)
+                if len(raw_key) == 16:
+                    return raw_key
+            except Exception:
+                continue
+        return b""
+    except Exception:
+        return b""
+
+
+def _parse_player_page_data(page_html: str) -> tuple[str, str, list[dict]]:
+    """Extract datetime, ivb6 and per-quality {kstr,url,quality} entries from combined-img-player HTML."""
+    if not page_html:
+        return "", "", []
+    txt = _html_lib.unescape(page_html)
+    # Next.js flight payload usually has JSON escaped inside JS strings: \"kstr\":\"...\".
+    txt = re.sub(r'\\+"', '"', txt)
+    txt = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), txt)
+    txt = txt.replace("\\/", "/")
+
+    m_iv = re.search(r'"ivb6"\s*:\s*"([^"]+)"', txt) or re.search(r'\bivb6\b\s*[:=]\s*["\']([^"\']+)', txt)
+    ivb6 = m_iv.group(1).strip() if m_iv else ""
+    m_dt = (
+        re.search(r'"(?:date.?time)"\s*:\s*"?(\d{10,16})"?', txt, re.I)
+        or re.search(r'\bdate.?time\b\s*[:=]\s*["\']?(\d{10,16})', txt, re.I)
+    )
+    datetime_str = m_dt.group(1).strip() if m_dt else ""
+
+    entries: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    text_norm = txt
+    for m in re.finditer(r'"kstr"\s*:\s*"([^"]+)"', text_norm):
+        kstr = m.group(1).strip()
+        if not kstr:
+            continue
+        ctx = text_norm[max(0, m.start() - 1800):m.start()]
+        url = ""
+        url_matches = list(re.finditer(r'"url"\s*:\s*"([^"]+)"', ctx))
+        if url_matches:
+            url = url_matches[-1].group(1).strip()
+        quality = ""
+        for probe in (url, ctx[-500:]):
+            mq = (
+                re.search(r"(?:quality=|[?&]q=)(\d{3,4}p?)", probe, re.I)
+                or re.search(r"/(\d{3,4})p(?:/|$|&)", probe, re.I)
+                or re.search(r'"(?:quality|resolution|label)"\s*:\s*"([^"]*?\d{3,4}p?)"', probe, re.I)
+            )
+            if mq:
+                quality = mq.group(1).strip().lower()
+                qm = re.search(r"(\d{3,4})p?", quality)
+                if qm:
+                    quality = f"{qm.group(1)}p"
+                    break
+        sig = (kstr, url)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        entries.append({"kstr": kstr, "url": url, "quality": quality})
+    return datetime_str, ivb6, entries
+
+
+async def resolve_player_hls_key(
+    player_token: str,
+    stream_url: str = "",
+    resolution: str = "best",
+) -> str:
+    """Fetch combined-img-player page and resolve the real HLS AES key from `kstr`.
+
+    Returns base64-encoded 16-byte key (accepted by `_decode_hls_key_bytes`) or "".
+    """
+    token = str(player_token or "").strip()
+    if not token:
+        return ""
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+    stream_q = ""
+    m_sq = re.search(r"/(\d{3,4})p/", str(stream_url or ""), re.I)
+    if m_sq:
+        stream_q = f"{m_sq.group(1)}p"
+    res_q = str(resolution or "").lower().rstrip("p").strip()
+    if res_q.isdigit():
+        res_q = f"{res_q}p"
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+    timeout = aiohttp.ClientTimeout(total=25, connect=8)
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout) as session:
+            for host in _PLAYER_HOSTS:
+                url = f"{host}/combined-img-player?isMobile=true&debug=true&token={quote(token)}"
+                headers = {
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Referer": f"{host}/",
+                    "Origin": host,
+                }
+                try:
+                    async with session.get(url, headers=headers, allow_redirects=True) as r:
+                        if r.status != 200:
+                            continue
+                        page = await r.text(errors="ignore")
+                except Exception:
+                    continue
+                dt, ivb6, entries = _parse_player_page_data(page)
+                if not entries or not dt or not ivb6:
+                    if "token expired" in page.lower() or "expired" in page.lower():
+                        LOGGER.warning("[PlayerHLSKey] combined-img-player token expired before page could be read")
+                    continue
+
+                def _score(entry: dict) -> int:
+                    q = str(entry.get("quality") or "").lower()
+                    score = 0
+                    if stream_q and q == stream_q:
+                        score += 4
+                    if res_q and q == res_q:
+                        score += 2
+                    entry_url = str(entry.get("url") or "").lower()
+                    if stream_q and stream_q in entry_url:
+                        score += 2
+                    return score
+
+                for entry in sorted(entries, key=_score, reverse=True):
+                    raw_key = _decrypt_player_kstr(entry.get("kstr", ""), dt, token, ivb6)
+                    if len(raw_key) == 16:
+                        LOGGER.info(
+                            f"[PlayerHLSKey] Resolved HLS key from kstr "
+                            f"(quality={entry.get('quality') or '?'}, entries={len(entries)})"
+                        )
+                        return base64.b64encode(raw_key).decode("ascii")
+    except Exception as e:
+        LOGGER.debug(f"[PlayerHLSKey] resolve failed: {e}")
+    return ""
+
+
+def _playlist_segment_extensions(playlist_text: str) -> set[str]:
+    exts: set[str] = set()
+    for ln in str(playlist_text or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        ext = os.path.splitext(urlparse(s).path)[1].lower().lstrip(".")
+        if ext:
+            exts.add(ext)
+    return exts
+
+
+def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
+    """Layer-1 deobfuscation for AppX .tsa-.tse / .cssa-.csse segments (matches player.js)."""
+    e = str(ext or "").lower().lstrip(".")
+    if e.startswith("css") and len(e) == 4:
+        layer = e[3]
+    elif e.startswith("ts") and len(e) == 3:
+        layer = e[2]
+    else:
+        return raw
+    text = raw.decode("utf-8")
+    if layer == "a":
+        shifted = "".join(chr(ord(ch) - 20) for ch in text)
+    elif layer == "b":
+        shifted = "".join(chr((ord(ch) >> 3) ^ 42) for ch in text)
+    elif layer == "c":
+        shifted = "".join(chr(ord(ch) - 10) for ch in text)
+    elif layer == "d":
+        shifted = "".join(chr(ord(ch) >> 2) for ch in text)
+    elif layer == "e":
+        shifted = "".join(chr((ord(ch) ^ 42) >> 3) for ch in text)
+    else:
+        return raw
+    try:
+        return base64.b64decode(shifted)
+    except Exception:
+        return b""
+
+
+def _decrypt_hls_cbc(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    if not ciphertext or len(ciphertext) % 16 != 0 or not key or len(iv) != 16:
+        return b""
+    try:
+        from Crypto.Cipher import AES
+        return AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext)
+    except Exception:
+        return b""
+
+
+_KEY_MIRROR_HOSTS = (
+    "https://transcoded-videos-legacy.classx.co.in",
+    "https://appx-transcoded-videos-mcdn.akamai.net.in",
+    "https://transcoded-videos-v2.classx.co.in",
+    "https://transcoded-videos-v3.classx.co.in",
+    "https://transcoded-videos.classx.co.in",
+    "https://transcoded-videos-v1.classx.co.in",
+)
+_HLS_QUALITY_DIRS = ("240p", "360p", "480p", "720p", "1080p")
+
+
+def _extract_variant_height(url: str, attrs: str = "") -> int:
+    m = re.search(r"RESOLUTION=\d+x(\d+)", attrs or "", re.I)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?<!\d)(\d{3,4})p(?!\d)", url or "", re.I)
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+def _parse_master_variants(manifest: str, base_u: str, base_q: str, resolution: str = "best") -> list[str]:
+    """Return all variant playlist URLs from a master playlist, preferred resolution first."""
+    variants: list[tuple[str, int, int]] = []
+    pending_attrs = ""
+    for ln in manifest.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.upper().startswith("#EXT-X-STREAM-INF"):
+            pending_attrs = s
+            continue
+        if s.startswith("#"):
+            continue
+        variant_u = urljoin(base_u, s)
+        if base_q and "?" not in variant_u:
+            variant_u = f"{variant_u}?{base_q}"
+        height = _extract_variant_height(variant_u, pending_attrs)
+        variants.append((variant_u, height, len(variants)))
+        pending_attrs = ""
+    if not variants:
+        return []
+    res_digits = str(resolution or "best").lower().rstrip("p").strip()
+
+    def _rank(item: tuple[str, int, int]):
+        _, height, idx = item
+        if res_digits.isdigit():
+            target = int(res_digits)
+            if height == target:
+                return (0, 0, idx)
+            if height and height < target:
+                return (1, target - height, idx)
+            if height > target:
+                return (2, height - target, idx)
+            return (3, idx, 0)
+        if height:
+            return (0, -height, idx)
+        return (1, idx, 0)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for variant_u, _, _ in sorted(variants, key=_rank):
+        if variant_u not in seen:
+            seen.add(variant_u)
+            out.append(variant_u)
+    return out
+
+
+def _build_key_candidate_urls(
+    abs_key_url: str,
+    base_q: str,
+    resolution: str = "best",
+    include_sibling: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Build ordered key URL candidates as (exact_path_candidates, fallback_dir_candidates)."""
+    parsed_k = urlparse(abs_key_url)
+    orig_host = f"{parsed_k.scheme}://{parsed_k.netloc}"
+    orig_dir, _, k_file = parsed_k.path.rpartition("/")
+    q = parsed_k.query
+    signed = "edge-cache-token=" in (base_q or "").lower() or "edge-cache-token=" in (q or "").lower()
+    hosts = [orig_host] + [
+        mh for mh in _KEY_MIRROR_HOSTS if mh.rstrip("/").lower() != orig_host.rstrip("/").lower()
+    ]
+    dir_hosts = [orig_host] + [
+        mh for mh in ("https://transcoded-videos-legacy.classx.co.in", "https://appx-transcoded-videos-mcdn.akamai.net.in")
+        if mh.rstrip("/").lower() != orig_host.rstrip("/").lower()
+    ]
+    exact: list[str] = []
+    fallback: list[str] = []
+    seen: set[str] = set()
+
+    def _add(bucket: list[str], u: str):
+        if u and u not in seen:
+            seen.add(u)
+            bucket.append(u)
+
+    def _add_queries(bucket: list[str], host: str, path: str, is_orig: bool):
+        if q and is_orig:
+            _add(bucket, f"{host}{path}?{q}")
+        # Signed edge-cache tokens are scoped to the requested host; do not replay them on mirrors.
+        if base_q and (is_orig or not signed):
+            _add(bucket, f"{host}{path}?{base_q}")
+        _add(bucket, f"{host}{path}")
+
+    _add(exact, abs_key_url)
+    # 1. Exact key path: original host then CDN mirrors
+    for idx, host in enumerate(hosts):
+        _add_queries(exact, host, parsed_k.path, idx == 0)
+
+    if not k_file:
+        return exact, fallback
+
+    # 2. Sibling quality folders (higher requested quality first; used only as a fallback)
+    sibling_dirs: list[str] = []
+    m_qdir = re.match(r"^(.*)/(240p|360p|480p|720p|1080p)$", orig_dir, re.I)
+    if include_sibling and m_qdir:
+        q_parent = m_qdir.group(1)
+        cur_q = m_qdir.group(2).lower()
+        for qq in _ordered_quality_list(resolution):
+            if qq.lower() != cur_q:
+                sibling_dirs.append(f"{q_parent}/{qq}")
+        for qq in _HLS_QUALITY_DIRS:
+            cand_dir = f"{q_parent}/{qq}"
+            if qq.lower() != cur_q and cand_dir not in sibling_dirs:
+                sibling_dirs.append(cand_dir)
+
+    # 3. Parent folders (e.g. .../hls-drm-xxx/<key>)
+    parent_dirs: list[str] = []
+    cur_dir = orig_dir
+    for _ in range(3):
+        if "/" not in cur_dir:
+            break
+        cur_dir = cur_dir.rsplit("/", 1)[0]
+        if not cur_dir or cur_dir in ("/videos", "/"):
+            break
+        parent_dirs.append(cur_dir)
+
+    for alt_dir in sibling_dirs + parent_dirs:
+        alt_path = f"{alt_dir}/{k_file}"
+        for idx, host in enumerate(dir_hosts):
+            _add_queries(fallback, host, alt_path, idx == 0)
+    return exact, fallback
+
+
 async def _prepare_hls_manifest(
-    stream_url: str, headers_dict: dict, save_dir: str, dec_key: str = ""
+    stream_url: str,
+    headers_dict: dict,
+    save_dir: str,
+    dec_key: str = "",
+    resolution: str = "best",
+    header_profiles: list | None = None,
+    player_token: str = "",
+    player_hls_key: str = "",
+    video_name: str = "",
+    progress_cb=None,
 ) -> tuple[str | None, list[str], str]:
     """
     Resolve HLS playlist & AES-128 key for ClassX hls-drm / edge-cache-token streams.
-    - Inherits parent query token onto relative key/segment URIs when missing.
+    - Prefers the requested/best quality variant instead of blindly taking the first (often 240p).
+    - Falls back across other quality variants when a variant's key file is missing.
+    - Resolves missing #EXT-X-KEY files via AppX player page `kstr` (video_player_token).
+    - Decrypts obfuscated `.tsa`-.tse segments to local plain `.ts` before ffmpeg.
     - Fast-fails immediately if the #EXT-X-KEY returns 404 across mirrors (avoids 200x ffmpeg retries).
     Returns (local_m3u8_path_or_none, temp_files_to_cleanup, fatal_err_or_empty).
     """
@@ -575,160 +967,465 @@ async def _prepare_hls_manifest(
     ):
         return None, [], ""
 
+    profiles: list[dict] = []
+    for prof in [headers_dict] + list(header_profiles or []):
+        hd = prof[0] if isinstance(prof, tuple) else prof
+        if isinstance(hd, dict) and hd and hd not in profiles:
+            profiles.append(hd)
+    primary_headers = profiles[0] if profiles else (headers_dict or {})
+
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
-    timeout = aiohttp.ClientTimeout(total=12, connect=6)
+    timeout = aiohttp.ClientTimeout(total=10, connect=5)
     cleanup_files: list[str] = []
+    budget_deadline = time.monotonic() + 45.0
+
+    def _cleanup_files(files: list[str]):
+        for p in files:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
 
     try:
         async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_ctx), timeout=timeout) as session:
-            async def _fetch_text(u: str) -> tuple[int, str]:
-                async with session.get(u, headers=headers_dict, allow_redirects=True) as r:
+            active_headers = primary_headers
+
+            async def _fetch_text(u: str, headers: dict) -> tuple[int, str]:
+                async with session.get(u, headers=headers, allow_redirects=True) as r:
                     return r.status, await r.text(errors="ignore")
 
-            st, manifest = await _fetch_text(stream_url)
+            async def _fetch_manifest(u: str) -> tuple[int, str, dict]:
+                st, txt, hd_used = 0, "", active_headers
+                for hd in profiles:
+                    try:
+                        st, txt = await _fetch_text(u, hd)
+                    except Exception:
+                        continue
+                    hd_used = hd
+                    if st == 200 and "#EXTM3U" in txt:
+                        return st, txt, hd
+                return st, txt, hd_used
+
+            st, manifest, active_headers = await _fetch_manifest(stream_url)
             if st != 200 or "#EXTM3U" not in manifest:
                 return None, [], ""
 
-            base_u = stream_url
-            base_q = urlparse(base_u).query
-            # Resolve master playlist -> first media variant playlist
+            stream_q = urlparse(stream_url).query
+            playlists: list[tuple[str, str, str]] = []
             if "#EXT-X-STREAM-INF" in manifest:
-                variant_u = ""
-                for ln in manifest.splitlines():
-                    s = ln.strip()
-                    if s and not s.startswith("#"):
-                        variant_u = urljoin(base_u, s)
-                        if base_q and "?" not in variant_u:
-                            variant_u = f"{variant_u}?{base_q}"
-                        break
-                if variant_u:
-                    vst, vtext = await _fetch_text(variant_u)
+                variants = _parse_master_variants(manifest, stream_url, stream_q, resolution=resolution)
+                for variant_u in variants[:8]:
+                    vst, vtext, v_headers = await _fetch_manifest(variant_u)
                     if vst == 200 and "#EXTM3U" in vtext:
-                        base_u = variant_u
-                        base_q = urlparse(base_u).query or base_q
-                        manifest = vtext
+                        active_headers = v_headers
+                        playlists.append((variant_u, vtext, urlparse(variant_u).query or stream_q))
+            else:
+                playlists.append((stream_url, manifest, stream_q))
 
-            key_match = re.search(r'#EXT-X-KEY:[^\n]*URI="([^"]+)"', manifest)
-            if not key_match:
+            if not playlists:
                 return None, [], ""
 
-            raw_key_uri = key_match.group(1).strip()
-            abs_key_url = urljoin(base_u, raw_key_uri)
-            parsed_k = urlparse(abs_key_url)
-            key_cands = []
-            if base_q and not parsed_k.query:
-                key_cands.append(f"{abs_key_url}?{base_q}")
-            key_cands.append(abs_key_url)
-            if parsed_k.query:
-                key_cands.append(f"{parsed_k.scheme}://{parsed_k.netloc}{parsed_k.path}")
-            # Signed edge-cache tokens are host/path scoped. Do not replay them
-            # against guessed CDN mirrors; only request the exact authorized URI.
-            if "edge-cache-token=" not in base_q.lower():
-                for alt_host in (
-                    "https://transcoded-videos-legacy.classx.co.in",
-                    "https://transcoded-videos-v2.classx.co.in",
-                    "https://appx-transcoded-videos-mcdn.akamai.net.in",
-                ):
-                    alt_u = f"{alt_host}{parsed_k.path}"
-                    if base_q:
-                        key_cands.append(f"{alt_u}?{base_q}")
-                    key_cands.append(alt_u)
-
-            # Check parent folders (e.g. .../hls-drm-xxx/<key>) in case key sits above quality dir
-            k_dir, _, k_file = parsed_k.path.rpartition("/")
-            if "/" in k_dir and k_file:
-                up1 = k_dir.rsplit("/", 1)[0]
-                up2 = up1.rsplit("/", 1)[0] if "/" in up1 else ""
-                for rel_dir in (up1, up2):
-                    if not rel_dir or rel_dir == "/videos":
-                        continue
-                    for khost in (
-                        f"{parsed_k.scheme}://{parsed_k.netloc}",
-                        "https://appx-transcoded-videos-mcdn.akamai.net.in",
-                    ):
-                        ku = f"{khost}{rel_dir}/{k_file}"
-                        if base_q:
-                            key_cands.append(f"{ku}?{base_q}")
-                        key_cands.append(ku)
-
-            key_bytes = b""
-            last_kst = 0
             k_statuses: list[str] = []
-            seen_kc = set()
-            for kc in key_cands:
-                if kc in seen_kc:
-                    continue
-                seen_kc.add(kc)
+            failed_hosts: set[str] = set()
+            tried_key_requests: set[tuple[str, int]] = set()
+            key_request_count = 0
+            max_key_requests = 160
+            last_key_url = ""
+            last_kst = 0
+            player_key_bytes = _decode_hls_key_bytes(player_hls_key)
+            player_key_attempted = False
+
+            def _note_status(u: str, status: int):
+                nonlocal last_kst
+                last_kst = status
+                lbl = f"{urlparse(u).netloc.split('.')[0]}:{status}"
+                if lbl not in k_statuses and len(k_statuses) < 8:
+                    k_statuses.append(lbl)
+
+            async def _request_key(key_url: str, hd: dict) -> tuple[bytes, bool, bool]:
+                """Returns (key_bytes, fatal_token_expired, host_network_failed)."""
                 try:
-                    async with session.get(kc, headers=headers_dict, allow_redirects=True) as kr:
-                        last_kst = kr.status
-                        st_lbl = f"{urlparse(kc).netloc.split('.')[0]}:{kr.status}"
-                        if st_lbl not in k_statuses and len(k_statuses) < 6:
-                            k_statuses.append(st_lbl)
+                    async with session.get(key_url, headers=hd, allow_redirects=True) as kr:
+                        _note_status(key_url, kr.status)
                         if kr.status == 200:
                             data = await kr.read()
                             # Some edge authorization failures are returned as HTTP 200 HTML.
                             # Detect the public error text without storing/logging response bodies.
                             body_hint = data[:4096].decode("utf-8", errors="ignore").lower()
                             if "token expired" in body_hint or "expired token" in body_hint:
-                                return None, [], "ClassX playback authorization expired (ck.cssb returned Token Expired)"
+                                return b"", True, False
                             if 8 <= len(data) <= 128:
-                                key_bytes = data
-                                break
+                                return data, False, False
                         elif kr.status in (401, 403):
                             data = await kr.content.read(4096)
                             body_hint = data.decode("utf-8", errors="ignore").lower()
                             if "token expired" in body_hint or "expired token" in body_hint:
-                                return None, [], "ClassX playback authorization expired (key endpoint rejected token)"
+                                return b"", True, False
+                        return b"", False, False
                 except Exception:
-                    continue
+                    return b"", False, True
 
-            if not key_bytes and dec_key:
-                key_bytes = _decode_hls_key_bytes(dec_key)
+            async def _try_key_candidates(urls: list[str], header_options: list[dict]) -> tuple[bytes, bool]:
+                nonlocal key_request_count
+                for kc in urls:
+                    if time.monotonic() > budget_deadline or key_request_count >= max_key_requests:
+                        break
+                    kh = f"{urlparse(kc).scheme}://{urlparse(kc).netloc}"
+                    if kh in failed_hosts:
+                        continue
+                    for hd in header_options:
+                        req_sig = (kc, id(hd))
+                        if req_sig in tried_key_requests:
+                            continue
+                        tried_key_requests.add(req_sig)
+                        key_request_count += 1
+                        data, fatal, host_fail = await _request_key(kc, hd)
+                        if host_fail:
+                            failed_hosts.add(kh)
+                            break
+                        if fatal:
+                            return b"", True
+                        if data:
+                            return data, False
+                return b"", False
 
-            if not key_bytes:
-                key_line = next((ln.strip() for ln in manifest.splitlines() if ln.strip().startswith("#EXT-X-KEY:")), "")
-                LOGGER.warning(f"[HLS Key Tag] {key_line[:160]}")
-                st_summary = ",".join(k_statuses) if k_statuses else f"HTTP {last_kst}"
-                return None, [], f"HLS key missing ({st_summary}) at {abs_key_url}"
+            async def _resolve_key_for_uri(abs_key_url: str, base_q: str, allow_sibling: bool) -> tuple[bytes, bool]:
+                """Return (key_bytes, fatal_token_expired)."""
+                nonlocal last_key_url
+                last_key_url = abs_key_url
+                exact, fallback = _build_key_candidate_urls(
+                    abs_key_url, base_q, resolution=resolution, include_sibling=allow_sibling
+                )
+                data, fatal = await _try_key_candidates(exact, [active_headers])
+                if not data and not fatal:
+                    alt_headers = [hd for hd in profiles if hd != active_headers][:3]
+                    if alt_headers:
+                        data, fatal = await _try_key_candidates(exact[:6], alt_headers)
+                if not data and not fatal:
+                    data, fatal = await _try_key_candidates(fallback, [active_headers])
+                return data, fatal
 
-            os.makedirs(save_dir, exist_ok=True)
-            tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}"
-            key_fname = f".hls_key_{tag}.bin"
-            key_path = os.path.join(save_dir, key_fname)
-            with open(key_path, "wb") as kf:
-                kf.write(key_bytes)
-            cleanup_files.append(key_path)
-
-            rewritten_lines = []
-            for ln in manifest.splitlines():
-                s = ln.strip()
-                if s.startswith("#EXT-X-KEY:") and 'URI="' in s:
-                    rewritten_lines.append(re.sub(r'URI="[^"]+"', f'URI="{key_fname}"', s, count=1))
-                elif s and not s.startswith("#"):
+            async def _build_decrypted_local_manifest(
+                base_u: str,
+                vtext: str,
+                base_q: str,
+                key_map: dict[str, bytes],
+                default_key: bytes,
+                headers_used: dict,
+            ) -> tuple[str | None, str]:
+                """Download .tsa-.tse obfuscated segments, decode + AES-CBC decrypt to local .ts files."""
+                specs: list[tuple[str, bytes, bytes | None, int]] = []
+                cur_key = default_key or b""
+                cur_iv: bytes | None = None
+                seq = 0
+                for ln in vtext.splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    up = s.upper()
+                    if up.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                        try:
+                            seq = int(s.split(":", 1)[1].strip())
+                        except Exception:
+                            pass
+                        continue
+                    if up.startswith("#EXT-X-KEY"):
+                        m_method = re.search(r"METHOD=([^,\s]+)", s, re.I)
+                        method = (m_method.group(1) if m_method else "AES-128").upper()
+                        if method == "NONE":
+                            cur_key = b""
+                            cur_iv = None
+                            continue
+                        m_uri = re.search(r'URI="([^"]+)"', s)
+                        raw_uri = m_uri.group(1).strip() if m_uri else ""
+                        cur_key = key_map.get(raw_uri) or (
+                            next(iter(key_map.values())) if len(key_map) == 1 else (default_key or b"")
+                        )
+                        m_iv = re.search(r"IV=0x([0-9a-fA-F]+)", s)
+                        if m_iv:
+                            try:
+                                cur_iv = bytes.fromhex(m_iv.group(1).zfill(32)[-32:])
+                            except Exception:
+                                cur_iv = None
+                        else:
+                            cur_iv = None
+                        continue
+                    if s.startswith("#"):
+                        continue
                     seg_u = urljoin(base_u, s)
                     if base_q and "edge-cache-token" in base_q.lower() and "edge-cache-token" not in seg_u.lower():
                         sep = "&" if "?" in seg_u else "?"
                         seg_u = f"{seg_u}{sep}{base_q}"
-                    rewritten_lines.append(seg_u)
-                else:
-                    rewritten_lines.append(ln)
+                    specs.append((seg_u, cur_key, cur_iv, seq))
+                    seq += 1
 
-            m3u8_path = os.path.join(save_dir, f".hls_manifest_{tag}.m3u8")
-            with open(m3u8_path, "w", encoding="utf-8") as mf:
-                mf.write("\n".join(rewritten_lines) + "\n")
-            cleanup_files.append(m3u8_path)
-            LOGGER.info(f"[HLS Key Resolved] key={len(key_bytes)}B -> local manifest ready")
-            return m3u8_path, cleanup_files, ""
+                if not specs:
+                    return None, "no media segments found"
+
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(video_name or "video")).strip("._")[:80] or "video"
+                tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}"
+                os.makedirs(save_dir, exist_ok=True)
+                local_paths = [
+                    os.path.join(save_dir, f"{safe_name}.hlsseg_{tag}_{idx:05d}.ts")
+                    for idx in range(len(specs))
+                ]
+                created: list[str] = []
+                sem = asyncio.Semaphore(8)
+                hd_options = [headers_used] + [hd for hd in profiles if hd != headers_used][:2]
+
+                async def _fetch_decrypt_one(spec: tuple[str, bytes, bytes | None, int], path: str):
+                    seg_url, key_bytes, iv_bytes, seq_no = spec
+                    ext = os.path.splitext(urlparse(seg_url).path)[1].lower().lstrip(".")
+                    if len(key_bytes) != 16:
+                        raise RuntimeError("HLS key unavailable")
+                    last_exc: Exception | None = None
+                    for attempt in range(3):
+                        try:
+                            hd = hd_options[attempt % len(hd_options)]
+                            async with sem:
+                                async with session.get(
+                                    seg_url,
+                                    headers=hd,
+                                    timeout=aiohttp.ClientTimeout(total=90, sock_read=40),
+                                ) as sr:
+                                    st_seg = sr.status
+                                    raw_seg = await sr.read()
+                            if st_seg != 200 or not raw_seg:
+                                raise RuntimeError(f"segment HTTP {st_seg}")
+                            cipher = _deobfuscate_ts_segment(raw_seg, ext) if ext in _OBF_TS_EXTS else raw_seg
+                            if not cipher:
+                                raise RuntimeError("segment deobfuscate failed")
+                            use_iv = iv_bytes if (iv_bytes and len(iv_bytes) == 16) else int(seq_no).to_bytes(16, "big")
+                            plain = _decrypt_hls_cbc(cipher, key_bytes, use_iv)
+                            if not plain:
+                                raise RuntimeError("segment AES decrypt failed")
+                            with open(path, "wb") as sf:
+                                sf.write(plain)
+                            created.append(path)
+                            return
+                        except Exception as ex:
+                            last_exc = ex
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                    raise RuntimeError(str(last_exc) or "segment download failed")
+
+                stop_ev = asyncio.Event()
+                mon_task = None
+                if progress_cb and video_name:
+                    mon_task = asyncio.create_task(
+                        _monitor_dir_growth(save_dir, safe_name, time.time(), progress_cb, stop_ev)
+                    )
+                seg_tasks = [
+                    asyncio.create_task(_fetch_decrypt_one(spec, path))
+                    for spec, path in zip(specs, local_paths)
+                ]
+                try:
+                    await asyncio.gather(*seg_tasks)
+                except Exception as seg_ex:
+                    for t in seg_tasks:
+                        if not t.done():
+                            t.cancel()
+                    try:
+                        results = await asyncio.gather(*seg_tasks, return_exceptions=True)
+                        for res in results:
+                            if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                                LOGGER.debug(f"[HLS Segment Task] {res}")
+                    except Exception:
+                        pass
+                    stop_ev.set()
+                    if mon_task:
+                        try:
+                            await mon_task
+                        except Exception:
+                            pass
+                    _cleanup_files(created)
+                    LOGGER.warning(f"[HLS Segment Decrypt Failed] {base_u.rsplit('/', 1)[-1]} -> {seg_ex}")
+                    return None, f"segment decrypt failed: {seg_ex}"
+                stop_ev.set()
+                if mon_task:
+                    try:
+                        await mon_task
+                    except Exception:
+                        pass
+
+                out_lines = ["#EXTM3U"]
+                idx = 0
+                for ln in vtext.splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    up = s.upper()
+                    if up.startswith("#EXTM3U") or up.startswith("#EXT-X-KEY") or up.startswith("#EXT-X-BYTERANGE") or up.startswith("#EXT-X-MAP"):
+                        continue
+                    if s.startswith("#"):
+                        out_lines.append(s)
+                    else:
+                        if idx < len(local_paths):
+                            out_lines.append(os.path.basename(local_paths[idx]))
+                            idx += 1
+                if not any(ln.strip().upper().startswith("#EXT-X-ENDLIST") for ln in out_lines):
+                    out_lines.append("#EXT-X-ENDLIST")
+                m3u8_path = os.path.join(save_dir, f".hls_manifest_{tag}.m3u8")
+                with open(m3u8_path, "w", encoding="utf-8") as mf:
+                    mf.write("\n".join(out_lines) + "\n")
+                cleanup_files.extend(local_paths)
+                cleanup_files.append(m3u8_path)
+                LOGGER.info(
+                    f"[HLS Obfuscated Segments Decrypted] count={len(local_paths)} "
+                    f"ext={','.join(sorted(_playlist_segment_extensions(vtext)))}"
+                )
+                return m3u8_path, ""
+
+            async def _process_variant(
+                base_u: str, vtext: str, base_q: str, allow_sibling: bool
+            ) -> tuple[str | None, str]:
+                nonlocal player_key_bytes, player_key_attempted
+                key_lines = [
+                    ln.strip() for ln in vtext.splitlines()
+                    if ln.strip().upper().startswith("#EXT-X-KEY")
+                ]
+                key_fname_by_uri: dict[str, str] = {}
+                key_bytes_by_uri: dict[str, bytes] = {}
+                variant_key_files: list[str] = []
+                variant_ok = True
+                variant_had_key = False
+
+                for ln in key_lines:
+                    m_method = re.search(r"METHOD=([^,\s]+)", ln, re.I)
+                    method = (m_method.group(1) if m_method else "AES-128").upper()
+                    if method == "NONE":
+                        continue
+                    m_uri = re.search(r'URI="([^"]+)"', ln)
+                    if not m_uri:
+                        continue
+                    variant_had_key = True
+                    raw_key_uri = m_uri.group(1).strip()
+                    if raw_key_uri in key_fname_by_uri:
+                        continue
+                    key_bytes = b""
+                    fatal = False
+                    # Prefer player-page kstr key when available; CDN key files are often missing for hls-drm.
+                    if player_key_bytes:
+                        key_bytes = player_key_bytes
+                    elif player_token and not player_key_attempted:
+                        player_key_attempted = True
+                        dyn_key_b64 = await resolve_player_hls_key(player_token, base_u, resolution)
+                        if dyn_key_b64:
+                            player_key_bytes = _decode_hls_key_bytes(dyn_key_b64)
+                            key_bytes = player_key_bytes
+                    if not key_bytes:
+                        abs_key_url = urljoin(base_u, raw_key_uri)
+                        key_bytes, fatal = await _resolve_key_for_uri(abs_key_url, base_q, allow_sibling)
+                    if fatal:
+                        return None, "ClassX playback authorization expired (key endpoint returned Token Expired)"
+                    if not key_bytes and dec_key:
+                        key_bytes = _decode_hls_key_bytes(dec_key)
+                    if not key_bytes:
+                        variant_ok = False
+                        continue
+                    key_bytes_by_uri[raw_key_uri] = key_bytes
+                    tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}_{len(cleanup_files)}"
+                    key_fname = f".hls_key_{tag}.bin"
+                    os.makedirs(save_dir, exist_ok=True)
+                    key_path = os.path.join(save_dir, key_fname)
+                    with open(key_path, "wb") as kf:
+                        kf.write(key_bytes)
+                    cleanup_files.append(key_path)
+                    variant_key_files.append(key_path)
+                    key_fname_by_uri[raw_key_uri] = key_fname
+
+                if variant_had_key and not variant_ok:
+                    # This variant's own key is unavailable; clean partial key files and try next variant.
+                    _cleanup_files(variant_key_files)
+                    for p in variant_key_files:
+                        if p in cleanup_files:
+                            cleanup_files.remove(p)
+                    LOGGER.warning(
+                        f"[HLS Variant Key Missing] {base_u.rsplit('/', 1)[-1]} "
+                        f"(sibling_keys={'on' if allow_sibling else 'off'}) -> trying next variant"
+                    )
+                    return None, ""
+
+                seg_exts = _playlist_segment_extensions(vtext)
+                if any(ext in _OBF_TS_EXTS for ext in seg_exts):
+                    if not player_key_bytes and player_token and not player_key_attempted:
+                        player_key_attempted = True
+                        dyn_key_b64 = await resolve_player_hls_key(player_token, base_u, resolution)
+                        if dyn_key_b64:
+                            player_key_bytes = _decode_hls_key_bytes(dyn_key_b64)
+                    default_key = player_key_bytes or (next(iter(key_bytes_by_uri.values())) if len(key_bytes_by_uri) == 1 else b"")
+                    if not key_bytes_by_uri and default_key:
+                        key_bytes_by_uri = {"": default_key}
+                    m3u8_path, seg_err = await _build_decrypted_local_manifest(
+                        base_u, vtext, base_q, key_bytes_by_uri, default_key, active_headers
+                    )
+                    if m3u8_path:
+                        return m3u8_path, ""
+                    _cleanup_files(variant_key_files)
+                    for p in variant_key_files:
+                        if p in cleanup_files:
+                            cleanup_files.remove(p)
+                    LOGGER.warning(
+                        f"[HLS Variant Segment Decrypt Failed] {base_u.rsplit('/', 1)[-1]} -> {seg_err}; trying next variant"
+                    )
+                    return None, ""
+
+                rewritten_lines = []
+                for ln in vtext.splitlines():
+                    s = ln.strip()
+                    if s.upper().startswith("#EXT-X-KEY") and 'URI="' in s:
+                        m_uri = re.search(r'URI="([^"]+)"', s)
+                        raw_uri = m_uri.group(1).strip() if m_uri else ""
+                        if raw_uri in key_fname_by_uri:
+                            rewritten_lines.append(
+                                re.sub(r'URI="[^"]+"', f'URI="{key_fname_by_uri[raw_uri]}"', s, count=1)
+                            )
+                        else:
+                            rewritten_lines.append(ln)
+                    elif s and not s.startswith("#"):
+                        seg_u = urljoin(base_u, s)
+                        if base_q and "edge-cache-token" in base_q.lower() and "edge-cache-token" not in seg_u.lower():
+                            sep = "&" if "?" in seg_u else "?"
+                            seg_u = f"{seg_u}{sep}{base_q}"
+                        rewritten_lines.append(seg_u)
+                    else:
+                        rewritten_lines.append(ln)
+
+                tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}"
+                m3u8_path = os.path.join(save_dir, f".hls_manifest_{tag}.m3u8")
+                with open(m3u8_path, "w", encoding="utf-8") as mf:
+                    mf.write("\n".join(rewritten_lines) + "\n")
+                cleanup_files.append(m3u8_path)
+                return m3u8_path, ""
+
+            # Phase A: resolve each variant using its own key path/parents only.
+            # Phase B: if nothing worked, retry variants allowing sibling-quality key folders.
+            for allow_sibling in (False, True):
+                for base_u, vtext, base_q in playlists:
+                    m3u8_path, fatal_msg = await _process_variant(base_u, vtext, base_q, allow_sibling)
+                    if fatal_msg:
+                        _cleanup_files(cleanup_files)
+                        return None, [], fatal_msg
+                    if m3u8_path:
+                        LOGGER.info(
+                            f"[HLS Key Resolved] variants={len(playlists)} "
+                            f"keys={len([f for f in cleanup_files if '.hls_key_' in f])} -> local manifest ready"
+                        )
+                        return m3u8_path, cleanup_files, ""
+                    if time.monotonic() > budget_deadline:
+                        break
+
+            key_line = next(
+                (ln.strip() for ln in playlists[0][1].splitlines() if ln.strip().startswith("#EXT-X-KEY:")), ""
+            )
+            if key_line:
+                LOGGER.warning(f"[HLS Key Tag] {key_line[:160]}")
+            st_summary = ",".join(k_statuses) if k_statuses else f"HTTP {last_kst}"
+            return None, [], f"HLS key missing ({st_summary}) at {last_key_url}"
     except Exception as he:
-        for p in cleanup_files:
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
+        _cleanup_files(cleanup_files)
         LOGGER.debug(f"HLS pre-resolve skipped: {he}")
         return None, [], ""
 
@@ -742,12 +1439,19 @@ async def _download_from_hits(
     resolution: str = "best",
     dec_key: str = "",
     is_yt: bool = False,
+    header_profiles: list | None = None,
+    player_token: str = "",
+    player_hls_key: str = "",
 ) -> tuple[str | None, str]:
     """Run Stage 1 (yt-dlp 16x) then Stage 2 (ffmpeg HLS) across verified candidate hits."""
     last_err = ""
     hls_checked: list[tuple[str, dict, str, str]] = []
     for cand, h_dict, h_str, ref in verified_hits[:4]:
-        local_m3u8, tmp_hls_files, key_fatal = await _prepare_hls_manifest(cand, h_dict, save_dir, dec_key=dec_key)
+        local_m3u8, tmp_hls_files, key_fatal = await _prepare_hls_manifest(
+            cand, h_dict, save_dir, dec_key=dec_key, resolution=resolution, header_profiles=header_profiles,
+            player_token=player_token, player_hls_key=player_hls_key,
+            video_name=video_name, progress_cb=progress_cb,
+        )
         if key_fatal:
             last_err = key_fatal
             LOGGER.warning(f"[HLS Key 404 Fast-Skip] {key_fatal[:140]}")
@@ -860,6 +1564,8 @@ async def download_video(
     api_base="",
     cookie="",
     error_out: dict | None = None,
+    player_token="",
+    player_hls_key="",
 ):
     try:
         video_name = await sanitize_name(name)
@@ -940,6 +1646,8 @@ async def download_video(
                     downloaded, err = await _download_from_hits(
                         fast_hits, save_dir, video_name, output_path,
                         progress_cb=progress_cb, resolution=resolution, dec_key=d_key, is_yt=False,
+                        header_profiles=h_profs,
+                        player_token=player_token, player_hls_key=player_hls_key,
                     )
                     if downloaded:
                         return downloaded
@@ -992,6 +1700,8 @@ async def download_video(
             downloaded, err = await _download_from_hits(
                 verified_hits, save_dir, video_name, output_path,
                 progress_cb=progress_cb, resolution=resolution, dec_key=dec_key, is_yt=is_yt,
+                header_profiles=header_profiles,
+                player_token=player_token, player_hls_key=player_hls_key,
             )
             if downloaded:
                 return downloaded

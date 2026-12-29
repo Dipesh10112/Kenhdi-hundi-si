@@ -48,12 +48,6 @@ from modules.captions import (  # noqa: F401
     get_resolution_selector_keyboard,
     send_progress_card,
 )
-from modules.auto_thumb import (
-    clean_video_thumb_title,
-    generate_topic_thumbnail,
-    is_auto_thumb_mode,
-    split_topic_title_and_badge,
-)
 from modules.forum_topics import (  # noqa: F401
     CHANNEL_LAST_TOPIC,
     CHAT_IS_FORUM_CACHE,
@@ -66,10 +60,8 @@ from modules.forum_topics import (  # noqa: F401
     _build_telegram_topic_link,
     _chat_supports_topics,
     _copy_to_log_group,
-    _ensure_inner_subtopic_header,
     _ensure_topic_header_text,
     _ensure_topic_thumbnail,
-    _extract_inner_subtopic_name,
     _get_chat_username,
     _get_or_create_error_log_topic,
     _get_or_create_forum_topic,
@@ -331,6 +323,10 @@ async def _refresh_video_url(url_data: dict) -> str:
                 url_data["cookie"] = vid_meta["cookie"]
             if vid_meta.get("thumbnail") and not url_data.get("thumbnail"):
                 url_data["thumbnail"] = vid_meta["thumbnail"]
+            if vid_meta.get("video_player_token"):
+                url_data["video_player_token"] = vid_meta["video_player_token"]
+            if vid_meta.get("hls_key"):
+                url_data["hls_key"] = vid_meta["hls_key"]
             return refreshed
     except RateLimitError:
         raise
@@ -396,50 +392,33 @@ async def process_single_item(
             return False
 
         target_thread_id: int | None = int(forum_id)
+        app_topic_thumb = str(url_data.get("topicThumbnail") or "").strip()
+        if app_topic_thumb.lower() in {"", "no", "none", "null", "0"}:
+            app_topic_thumb = ""
+        _thumb_lower = str(thumb or "").strip().lower()
+        if _thumb_lower in {"off", "__off__", "without"}:
+            topic_thumb = None
+            topic_fallback_thumbs = ()
+        elif app_topic_thumb:
+            topic_thumb = app_topic_thumb
+            topic_fallback_thumbs = tuple(
+                x for x in (
+                    thumb if _thumb_lower not in {"", "no", "none", "null"} else None,
+                    batch_thumb,
+                    url_data.get("thumbnail"),
+                )
+                if x
+            )
+        elif _thumb_lower not in {"", "no", "none", "null"}:
+            topic_thumb = thumb
+            topic_fallback_thumbs = tuple(x for x in (batch_thumb, url_data.get("thumbnail")) if x)
+        else:
+            topic_thumb = batch_thumb or url_data.get("thumbnail") or None
+            topic_fallback_thumbs = tuple(x for x in (url_data.get("thumbnail"),) if x and x != topic_thumb)
     else:
         target_thread_id = None
-
-    app_topic_thumb = str(url_data.get("topicThumbnail") or "").strip()
-    if app_topic_thumb.lower() in {"", "no", "none", "null", "0"}:
-        app_topic_thumb = ""
-    _thumb_lower = str(thumb or "").strip().lower()
-    _is_auto_thumb = is_auto_thumb_mode(thumb)
-    gen_title, gen_badge = "", ""
-    if _thumb_lower in {"off", "__off__", "without"}:
         topic_thumb = None
         topic_fallback_thumbs = ()
-    elif _is_auto_thumb:
-        gen_title, gen_badge = split_topic_title_and_badge(forum_title, subjectname)
-        auto_topic_path = generate_topic_thumbnail(
-            gen_title,
-            subjectname,
-            badge=gen_badge,
-            for_video_thumb=False,
-        )
-        if auto_topic_path:
-            topic_thumb = auto_topic_path
-            topic_fallback_thumbs = ()
-        else:
-            topic_thumb = app_topic_thumb or batch_thumb or url_data.get("thumbnail") or None
-            topic_fallback_thumbs = tuple(
-                x for x in (batch_thumb, url_data.get("thumbnail")) if x and x != topic_thumb
-            )
-    elif app_topic_thumb:
-        topic_thumb = app_topic_thumb
-        topic_fallback_thumbs = tuple(
-            x for x in (
-                thumb if _thumb_lower not in {"", "no", "none", "null"} else None,
-                batch_thumb,
-                url_data.get("thumbnail"),
-            )
-            if x
-        )
-    elif _thumb_lower not in {"", "no", "none", "null"}:
-        topic_thumb = thumb
-        topic_fallback_thumbs = tuple(x for x in (batch_thumb, url_data.get("thumbnail")) if x)
-    else:
-        topic_thumb = batch_thumb or url_data.get("thumbnail") or None
-        topic_fallback_thumbs = tuple(x for x in (url_data.get("thumbnail"),) if x and x != topic_thumb)
     ts_str = await _maybe_await(helper.convert_timestamp(timestamp)) if timestamp else "N/A"
     display_topic = forum_title if forum_title and forum_title != "General" else topicname
     folder_path = _build_folder_path(subjectname, topicname, chapter_name, forum_title)
@@ -534,37 +513,6 @@ async def process_single_item(
             course_id=course_id,
             scheduled=scheduled,
             scheduled_posted_keys=scheduled_posted_keys,
-            out_msg_id=hdr_ids,
-            thumb=None if target_thread_id else topic_thumb,
-            fallback_thumbs=() if target_thread_id else topic_fallback_thumbs,
-        )
-        _subtopic_thumb_val = ""
-        if _thumb_lower in {"off", "__off__", "without"}:
-            _subtopic_thumb_val = ""
-        elif _is_auto_thumb:
-            _inner_sub = _extract_inner_subtopic_name(forum_title, subjectname, topicname)
-            if _inner_sub:
-                _subtopic_thumb_val = (
-                    generate_topic_thumbnail(
-                        _inner_sub,
-                        subjectname,
-                        badge=gen_title[:28],
-                        for_video_thumb=False,
-                    )
-                    or ""
-                )
-        else:
-            _subtopic_thumb_val = str(url_data.get("subtopicThumbnail") or "").strip()
-        await _ensure_inner_subtopic_header(
-            bot,
-            chat_id,
-            course_name,
-            forum_title,
-            subject_name=subjectname,
-            topic_name=topicname,
-            forum_id=target_thread_id,
-            course_id=course_id,
-            subtopic_thumb=_subtopic_thumb_val,
             out_msg_id=hdr_ids,
         )
         first_topic_mid = min([int(m) for m in (thumb_ids + hdr_ids) if m and int(m) > 0], default=0)
@@ -668,6 +616,8 @@ async def process_single_item(
                     api_base=url_data.get("api_base", ""),
                     cookie=url_data.get("cookie", ""),
                     error_out=dl_err_meta,
+                    player_token=url_data.get("video_player_token", ""),
+                    player_hls_key=url_data.get("hls_key", ""),
                 )
                 if is_batch_stopped(course_id):
                     return False
@@ -683,23 +633,6 @@ async def process_single_item(
                     if _thumb_lower in {"off", "__off__", "without"}:
                         effective_video_thumb = "__OFF__"
                         video_fallback_thumbs = ()
-                    elif _is_auto_thumb:
-                        _vid_title = clean_video_thumb_title(raw_name or name, credit=credit) or gen_title
-                        _vid_badge = (gen_title or subjectname).strip()[:28]
-                        if _vid_badge.casefold() in ("general", _vid_title.casefold()):
-                            _vid_badge = ""
-                        v_auto = generate_topic_thumbnail(
-                            _vid_title,
-                            f"{gen_title} {subjectname}".strip(),
-                            badge=_vid_badge,
-                            for_video_thumb=True,
-                        )
-                        if v_auto:
-                            effective_video_thumb = f"autothumb:{v_auto}"
-                            video_fallback_thumbs = (_app_vthumb,) if _app_vthumb else ()
-                        else:
-                            effective_video_thumb = _app_vthumb or None
-                            video_fallback_thumbs = ()
                     elif _thumb_lower not in {"", "no", "none", "null"}:
                         effective_video_thumb = thumb
                         video_fallback_thumbs = (_app_vthumb,) if _app_vthumb else ()
@@ -992,9 +925,9 @@ async def start_live_stream_batch(
             await db_instance.update_batch_thumb(course_id, batch_thumb)
 
     _thumb_lower = str(thumb or "").strip().lower()
-    _has_custom_thumb = _thumb_lower not in {"", "no", "none", "null", "off", "__off__", "without", "auto", "__auto__", "autogen"}
+    _has_custom_thumb = _thumb_lower not in {"", "no", "none", "null", "off", "__off__", "without"}
     report_thumb = batch_thumb or (thumb if _has_custom_thumb else None)
-    if _thumb_lower in {"off", "__off__", "without"} or is_auto_thumb_mode(thumb):
+    if _thumb_lower in {"off", "__off__", "without"}:
         topic_thumb = None
     elif _has_custom_thumb:
         topic_thumb = thumb
@@ -1365,31 +1298,11 @@ async def start_live_stream_batch(
             subj = item.get("subjectName", "General")
             topc = item.get("topicName", "General")
             chap = item.get("chapterName", "")
-            clean_sub_t = " ".join(str(subj or "").split()).strip()
-            clean_topc = " ".join(str(topc or "").split()).strip()
-            clean_chap = " ".join(str(chap or "").split()).strip()
-            topc_root = str(topc or "").split("▸")[0].strip()
-            item_name_clean = " ".join(str(item.get("name") or "").split()).strip()
-            path_priority = []
-            if clean_sub_t:
-                for nested_tail in (clean_topc, topc_root, clean_chap, item_name_clean):
-                    if nested_tail and nested_tail.casefold() != clean_sub_t.casefold():
-                        cand_path = f"{clean_sub_t} ▸ {nested_tail}"
-                        if cand_path not in path_priority:
-                            path_priority.append(cand_path)
-            path_priority_tup = tuple(path_priority)
-            # Avoid letting a bare nested leaf (e.g. 'ENGLISH' inside 'Assignment Of All Chapters')
-            # get hijacked by a top-level 'English' group or topic-mode rule.
-            is_disambiguated_nested = "▸" in clean_chap or (
-                bool(clean_topc) and "▸" in clean_topc and clean_sub_t.casefold() != topc_root.casefold()
-            )
-            route_fallbacks = (clean_chap,) if is_disambiguated_nested else (chap, topc_root)
             raw_item_chat = db_instance.resolve_subject_group(
                 latest_doc.get("subject_groups"),
                 subj,
                 chat_id,
-                fallback_names=route_fallbacks,
-                priority_names=path_priority_tup,
+                fallback_names=(chap, str(topc or "").split("▸")[0].strip()),
             )
             item_chat_id = (
                 int(str(raw_item_chat).strip())
