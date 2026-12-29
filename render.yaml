@@ -4,9 +4,9 @@ services:
     plan: free
     env: docker
     dockerfilePath: Dockerfile
-    repo: https://github.com/yassuhacks750/Autoappx
+    repo: https://github.com/Dipesh10112/Kenhdi-hundi-si
     branch: main
-    autoDeploy: false
+    autoDeploy: true
     envVars:
       - key: BOT_TOKEN
         sync: false
