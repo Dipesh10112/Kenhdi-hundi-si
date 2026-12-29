@@ -136,17 +136,18 @@ async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
 _FFMPEG_MP4_ATTEMPTS = (
     ("copy", "-c copy"),
     ("audio-aac", "-c:v copy -c:a aac -b:a 192k -ac 2"),
+    # Last resorts for streams with completely unreadable audio (bad ADTS):
+    # a playable video-only MP4 is better than skipping the whole lesson.
+    # Try the fast copy rescue before any slow full re-encode.
+    ("video-only", "-c:v copy -an"),
+    (
+        "video-only-reencode",
+        "-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -an",
+    ),
     (
         "reencode",
         "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "
         "-c:a aac -b:a 128k -ac 2",
-    ),
-    # Last resorts for streams with completely unreadable audio (bad ADTS):
-    # a playable video-only MP4 is better than skipping the whole lesson.
-    ("video-only", "-c:v copy -an"),
-    (
-        "video-only-reencode",
-        "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -an",
     ),
 )
 
@@ -156,9 +157,81 @@ def _ffmpeg_err_tail(err: str, limit: int = 500) -> str:
     return flat[-limit:]
 
 
+def _local_manifest_duration(stream_url: str) -> float:
+    """Sum #EXTINF durations from a local HLS manifest (0.0 when unknown/remote)."""
+    try:
+        su = str(stream_url or "")
+        if not su or su.lower().startswith(("http://", "https://")) or not os.path.exists(su):
+            return 0.0
+        total = 0.0
+        with open(su, "r", encoding="utf-8", errors="ignore") as mf:
+            for ln in mf:
+                s = ln.strip()
+                if not s.upper().startswith("#EXTINF:"):
+                    continue
+                try:
+                    total += float(s.split(":", 1)[1].split(",", 1)[0].strip())
+                except Exception:
+                    continue
+        return total
+    except Exception:
+        return 0.0
+
+
+async def _probe_duration_sec(path: str) -> float | None:
+    """Return container duration in seconds via ffprobe, or None if unreadable."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        lines = out.decode(errors="ignore").strip().splitlines()
+        if not lines:
+            return None
+        dur = float(lines[0].strip())
+        return dur if dur > 0 else None
+    except Exception:
+        return None
+
+
+async def _probe_has_video_stream(path: str) -> bool:
+    """True when the output contains a decodable/muxed video stream with dimensions."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_type,width,height",
+            "-of", "csv=p=0", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        parts = [p.strip() for p in out.decode(errors="ignore").strip().splitlines()[0].split(",")]
+        if not parts:
+            return False
+        has_video = any(p == "video" for p in parts)
+        dims = [p for p in parts if p.isdigit()]
+        return has_video and len(dims) >= 2 and int(dims[0]) > 0 and int(dims[1]) > 0
+    except Exception:
+        return False
+
+
+def _output_duration_ok(out_dur: float | None, expected_dur: float) -> tuple[bool, str]:
+    """Reject tiny/truncated ffmpeg outputs (corrupt streams often yield GIF-like clips)."""
+    if expected_dur > 4.0:
+        if out_dur is None:
+            return False, f"unreadable/invalid output (expected ~{expected_dur:.1f}s)"
+        min_dur = max(3.0, expected_dur * 0.8)
+        if out_dur < min_dur:
+            return False, f"too short ({out_dur:.1f}s vs expected ~{expected_dur:.1f}s)"
+    elif out_dur is not None and out_dur < 1.0:
+        return False, f"too short ({out_dur:.1f}s)"
+    return True, ""
+
+
 async def _ensure_mp4_output(src_path: str, output_path: str) -> tuple[str, str]:
     """Return a real MP4 file: skip if already MP4, otherwise remux it to MP4
-    with copy -> audio transcode -> full transcode -> video-only fallbacks."""
+    with copy -> audio transcode -> video-only -> full transcode fallbacks."""
     if not src_path or not os.path.exists(src_path):
         return src_path, ""
     dst = output_path if output_path else src_path
@@ -646,7 +719,7 @@ async def _run_ffmpeg_hls(
         input_part = (
             f'{hls_opts}'
             f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
-            f'-fflags +genpts -ignore_unknown '
+            f'-fflags +genpts+discardcorrupt -err_detect ignore_err -ignore_unknown '
             f'-i {shlex.quote(stream_url_str)} '
         )
     else:
@@ -656,7 +729,7 @@ async def _run_ffmpeg_hls(
             f'{headers_part}'
             f'{hls_opts}'
             f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
-            f'-fflags +genpts -ignore_unknown '
+            f'-fflags +genpts+discardcorrupt -err_detect ignore_err -ignore_unknown '
             f'-i {shlex.quote(stream_url_str)} '
         )
 
@@ -672,9 +745,10 @@ async def _run_ffmpeg_hls(
     # 1) Fast stream copy (mp4 muxer auto-inserts aac_adtstoasc when needed, but
     #    malformed ADTS frames can make that bsf fail with -22).
     # 2) Copy video + transcode only audio (fixes broken AAC headers/extradata).
-    # 3) Full re-encode for corrupt/unsupported video+audio.
-    # 4/5) Drop audio only if it is completely undecodable (bad ADTS).
+    # 3/4) Drop undecodable audio fast (copy, then ultrafast video-only re-encode).
+    # 5) Full re-encode as the final fallback for corrupt/unsupported video+audio.
     attempts = _FFMPEG_MP4_ATTEMPTS
+    expected_dur = _local_manifest_duration(stream_url_str)
 
     stop_event = asyncio.Event()
     watcher = None
@@ -693,14 +767,38 @@ async def _run_ffmpeg_hls(
             cmd = f"{base_cmd}{codec_args} {out_tail}"
             rc, err = await _exec_ffmpeg_cmd(cmd)
             if rc == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                out_dur = await _probe_duration_sec(output_path)
+                dur_ok, dur_reason = _output_duration_ok(out_dur, expected_dur)
+                if not dur_ok:
+                    errors.append(f"[{label}] {dur_reason}")
+                    LOGGER.warning(
+                        f"[ffmpeg-hls:{label}] Rejected bad output -> {dur_reason}"
+                    )
+                    try:
+                        os.remove(output_path)
+                    except Exception:
+                        pass
+                    continue
+                if expected_dur > 0 and not await _probe_has_video_stream(output_path):
+                    errors.append(f"[{label}] missing video stream in output")
+                    LOGGER.warning(
+                        f"[ffmpeg-hls:{label}] Rejected bad output -> missing video stream"
+                    )
+                    try:
+                        os.remove(output_path)
+                    except Exception:
+                        pass
+                    continue
                 if label != "copy":
                     LOGGER.info(
-                        f"[ffmpeg-hls:{label}] OK (fallback after {len(errors)} failed attempt(s))"
+                        f"[ffmpeg-hls:{label}] OK (fallback after {len(errors)} failed "
+                        f"attempt(s), dur={out_dur:.1f}s)" if out_dur is not None
+                        else f"[ffmpeg-hls:{label}] OK (fallback after {len(errors)} failed attempt(s))"
                     )
                 if label.startswith("video-only"):
                     LOGGER.warning(
-                        f"[ffmpeg-hls:{label}] Audio could not be decoded; saved video-only MP4: "
-                        f"{os.path.basename(output_path)}"
+                        f"[ffmpeg-hls:{label}] Audio could not be decoded; saved video-only "
+                        f"MP4: {os.path.basename(output_path)}"
                     )
                 return True, ""
             tail = _ffmpeg_err_tail(err)
