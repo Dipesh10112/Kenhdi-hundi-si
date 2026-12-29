@@ -1101,7 +1101,7 @@ async def start_live_stream_batch(
         if stats.get("rate_limited") or is_batch_stopped(batch_key):
             return
         now = time.time()
-        if not force and (now - last_render_ts[0] < 6.0):
+        if not force and (now - last_render_ts[0] < 8.0):
             return
         last_render_ts[0] = now
         card_text = _build_progress_text()

@@ -390,7 +390,7 @@ async def _monitor_dir_growth(save_dir: str, video_name: str, start_time: float,
     pulse_step = 0
     prefix = os.path.join(save_dir, video_name)
     while not stop_event.is_set():
-        await asyncio.sleep(6.0)
+        await asyncio.sleep(8.0)
         if stop_event.is_set():
             break
         try:
@@ -1812,7 +1812,7 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
 
         async def _tg_upload_progress(current, total):
             now = time.time()
-            if progress_cb and (now - last_edit[0] >= 6.0 or current == total):
+            if progress_cb and (now - last_edit[0] >= 8.0 or current == total):
                 last_edit[0] = now
                 pct = (current / total * 100) if total else 0
                 speed = current / max(now - start_up, 1.0)

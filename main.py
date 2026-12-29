@@ -5,12 +5,13 @@ import hashlib
 import threading
 import aiohttp
 
-# Enable uvloop on Linux for high-speed network & event loop I/O BEFORE creating loop/Client
-try:
-    import uvloop
-    uvloop.install()
-except ImportError:
-    pass
+# Optional uvloop (Linux only). Disabled by default; set USE_UVLOOP=1 to opt in.
+if os.environ.get("USE_UVLOOP", "0").strip() == "1":
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
 
 # IMPORTANT: Set the loop BEFORE creating the Client and all other modules.
 loop = asyncio.new_event_loop()
@@ -102,8 +103,8 @@ def _build_bot_client(session_string: str = "") -> Client:
         api_hash=Config.API_HASH,
         sleep_threshold=30,
         plugins=dict(root="plugins"),
-        workers=24,
-        max_concurrent_transmissions=8,
+        workers=8,
+        max_concurrent_transmissions=4,
         in_memory=True,
     )
     if session_string:
