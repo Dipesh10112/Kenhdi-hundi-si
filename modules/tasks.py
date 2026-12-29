@@ -411,7 +411,8 @@ async def process_single_item(
             topic_fallback_thumbs = ()
         elif _is_auto_thumb:
             gen_title, gen_badge = split_topic_title_and_badge(forum_title, subjectname)
-            auto_topic_path = generate_topic_thumbnail(
+            auto_topic_path = await asyncio.to_thread(
+                generate_topic_thumbnail,
                 gen_title,
                 subjectname,
                 badge=gen_badge,
@@ -551,7 +552,8 @@ async def process_single_item(
             _inner_sub = _extract_inner_subtopic_name(forum_title, subjectname, topicname)
             if _inner_sub:
                 _subtopic_thumb_val = (
-                    generate_topic_thumbnail(
+                    await asyncio.to_thread(
+                        generate_topic_thumbnail,
                         _inner_sub,
                         subjectname,
                         badge=(gen_title or subjectname)[:28],
@@ -696,7 +698,8 @@ async def process_single_item(
                         _vid_badge = (gen_title or subjectname).strip()[:28]
                         if _vid_badge.casefold() in ("general", _vid_title.casefold()):
                             _vid_badge = ""
-                        v_auto = generate_topic_thumbnail(
+                        v_auto = await asyncio.to_thread(
+                            generate_topic_thumbnail,
                             _vid_title,
                             f"{gen_title} {subjectname}".strip(),
                             badge=_vid_badge,
