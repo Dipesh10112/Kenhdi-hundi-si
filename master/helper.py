@@ -133,9 +133,32 @@ async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
     return proc.returncode, stderr.decode(errors="ignore").strip()
 
 
+_FFMPEG_MP4_ATTEMPTS = (
+    ("copy", "-c copy"),
+    ("audio-aac", "-c:v copy -c:a aac -b:a 192k -ac 2"),
+    (
+        "reencode",
+        "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "
+        "-c:a aac -b:a 128k -ac 2",
+    ),
+    # Last resorts for streams with completely unreadable audio (bad ADTS):
+    # a playable video-only MP4 is better than skipping the whole lesson.
+    ("video-only", "-c:v copy -an"),
+    (
+        "video-only-reencode",
+        "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -an",
+    ),
+)
+
+
+def _ffmpeg_err_tail(err: str, limit: int = 500) -> str:
+    flat = " | ".join(ln.strip() for ln in str(err or "").splitlines() if ln.strip())
+    return flat[-limit:]
+
+
 async def _ensure_mp4_output(src_path: str, output_path: str) -> tuple[str, str]:
     """Return a real MP4 file: skip if already MP4, otherwise remux it to MP4
-    (stream-copy first, then audio AAC transcode, then full transcode fallback)."""
+    with copy -> audio transcode -> full transcode -> video-only fallbacks."""
     if not src_path or not os.path.exists(src_path):
         return src_path, ""
     dst = output_path if output_path else src_path
@@ -152,26 +175,21 @@ async def _ensure_mp4_output(src_path: str, output_path: str) -> tuple[str, str]
         same_path = os.path.abspath(src_path) == os.path.abspath(dst)
         tmp_dst = (os.path.splitext(dst)[0] + ".remux.mp4") if same_path else dst
         base_cmd = (
-            f'ffmpeg -y -hide_banner -loglevel error -nostdin -fflags +genpts '
+            f'ffmpeg -y -hide_banner -nostdin -loglevel error -fflags +genpts '
             f'-i {shlex.quote(src_path)} -map "0:v:0?" -map "0:a:0?" -sn -dn '
         )
         out_args = (
             f'-avoid_negative_ts make_zero -max_muxing_queue_size 4096 '
             f'-movflags +faststart -f mp4 {shlex.quote(tmp_dst)}'
         )
-        attempts = (
-            "-c copy",
-            "-c:v copy -c:a aac -b:a 192k -ac 2",
-            "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a aac -b:a 128k -ac 2",
-        )
         errors: list[str] = []
-        for codec_args in attempts:
+        for label, codec_args in _FFMPEG_MP4_ATTEMPTS:
             try:
                 if os.path.exists(tmp_dst):
                     os.remove(tmp_dst)
             except Exception:
                 pass
-            rc, err = await _exec_ffmpeg_cmd(base_cmd + codec_args + " " + out_args)
+            rc, err = await _exec_ffmpeg_cmd(f"{base_cmd}{codec_args} {out_args}")
             if rc == 0 and os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) > 0:
                 if same_path:
                     try:
@@ -184,20 +202,29 @@ async def _ensure_mp4_output(src_path: str, output_path: str) -> tuple[str, str]
                         os.remove(src_path)
                     except Exception:
                         pass
-                LOGGER.info(f"[MP4 Remux OK] {os.path.basename(src_path)} -> {os.path.basename(dst)}")
+                LOGGER.info(
+                    f"[MP4 Remux OK] ({label}) {os.path.basename(src_path)} -> {os.path.basename(dst)}"
+                )
+                if label.startswith("video-only"):
+                    LOGGER.warning(
+                        f"[MP4 Remux] Audio could not be decoded; saved video-only MP4: "
+                        f"{os.path.basename(dst)}"
+                    )
                 return dst, ""
-            errors.append(err or f"ffmpeg exited with code {rc}")
+            tail = _ffmpeg_err_tail(err)
+            errors.append(f"[{label}] {tail or f'ffmpeg exited with code {rc}'}")
+            LOGGER.warning(f"[MP4 Remux:{label}] Failed ({rc}) -> {tail or 'no stderr'}")
             try:
                 if os.path.exists(tmp_dst):
                     os.remove(tmp_dst)
             except Exception:
                 pass
-        first_err = (errors[0] if errors else "mp4 remux failed")
+        final_err = errors[-1] if errors else "mp4 remux failed"
         LOGGER.warning(
             f"[MP4 Remux Failed] {os.path.basename(src_path)} -> "
-            f"{' | '.join(' '.join(e.split())[-400:] for e in errors[:2])}"
+            f"{' || '.join(e[-350:] for e in errors[-3:])}"
         )
-        return src_path, first_err
+        return src_path, final_err
     except Exception as exc:
         LOGGER.warning(f"[MP4 Remux Error] {os.path.basename(src_path)} -> {exc}")
         return src_path, str(exc)
@@ -642,18 +669,12 @@ async def _run_ffmpeg_hls(
         f'-avoid_negative_ts make_zero -max_muxing_queue_size 4096 '
         + (f'-movflags +faststart -f mp4 {shlex.quote(output_path)}' if want_mp4 else f'{shlex.quote(output_path)}')
     )
-    # 1) Fast stream copy (mp4 muxer auto-inserts aac_adtstoasc when needed).
-    # 2) Copy video + transcode only audio (fixes broken AAC extradata/sample rate).
-    # 3) Full re-encode as last resort for corrupt/unsupported streams.
-    attempts = (
-        ("copy", "-c copy"),
-        ("audio-aac", "-c:v copy -c:a aac -b:a 192k -ac 2"),
-        (
-            "reencode",
-            "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "
-            "-c:a aac -b:a 128k -ac 2",
-        ),
-    )
+    # 1) Fast stream copy (mp4 muxer auto-inserts aac_adtstoasc when needed, but
+    #    malformed ADTS frames can make that bsf fail with -22).
+    # 2) Copy video + transcode only audio (fixes broken AAC headers/extradata).
+    # 3) Full re-encode for corrupt/unsupported video+audio.
+    # 4/5) Drop audio only if it is completely undecodable (bad ADTS).
+    attempts = _FFMPEG_MP4_ATTEMPTS
 
     stop_event = asyncio.Event()
     watcher = None
@@ -672,11 +693,20 @@ async def _run_ffmpeg_hls(
             cmd = f"{base_cmd}{codec_args} {out_tail}"
             rc, err = await _exec_ffmpeg_cmd(cmd)
             if rc == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                if label != "copy":
+                    LOGGER.info(
+                        f"[ffmpeg-hls:{label}] OK (fallback after {len(errors)} failed attempt(s))"
+                    )
+                if label.startswith("video-only"):
+                    LOGGER.warning(
+                        f"[ffmpeg-hls:{label}] Audio could not be decoded; saved video-only MP4: "
+                        f"{os.path.basename(output_path)}"
+                    )
                 return True, ""
-            flat_err = " | ".join(ln.strip() for ln in err.splitlines() if ln.strip())
-            errors.append(f"[{label}] {(flat_err or f'ffmpeg exit {rc}')[-500:]}")
+            tail = _ffmpeg_err_tail(err)
+            errors.append(f"[{label}] {tail or f'ffmpeg exit {rc}'}")
             LOGGER.warning(
-                f"[ffmpeg-hls:{label}] Failed ({rc}) -> {(flat_err or 'no stderr')[-800:]}"
+                f"[ffmpeg-hls:{label}] Failed ({rc}) -> {tail or 'no stderr'}"
             )
             try:
                 if os.path.exists(output_path):
@@ -1807,9 +1837,19 @@ def _format_short_dl_error(raw_err: str) -> str:
         }
         suffix = f" {labels[code]}" if code in labels else ""
         return f"HTTP {code}{suffix}"
-    # Strip query strings (signed tokens) before returning fallback text
+    # Strip query strings (signed tokens) and noisy ffmpeg context/pointer prefixes.
     cleaned = re.sub(r"\?[^\s]+", "", txt)
-    return cleaned[:180]
+    cleaned = re.sub(r"\[[^\]]{1,70}@\s*0x[0-9a-fA-F]+\]\s*", "", cleaned).strip()
+    # ffmpeg fallback chains look like: [copy] err || [audio-aac] err || [reencode] err
+    attempt_labels = "|".join(re.escape(lbl) for lbl, _ in _FFMPEG_MP4_ATTEMPTS)
+    parts = re.split(rf"\s*\|\|\s*(?=\[(?:{attempt_labels})\])", cleaned)
+    if len(parts) > 1:
+        detail = parts[-1]
+    else:
+        detail = cleaned
+    # Warnings like "Picture timing SEI payload too large" start the log; the
+    # actual mux/decode failure is at the end, so keep the tail.
+    return detail[-220:].strip()
 
 
 def _url_dedup_sig(u: str) -> str:
