@@ -1723,7 +1723,7 @@ async def resolve_single_video_url(
             if not isinstance(candidate, dict):
                 continue
             tok = str(candidate.get("video_player_token") or "").strip()
-            if tok and tok.lower() not in ("0", "none", "null", "false"):
+            if tok and tok.lower() not in ("0", "none", "null", "false", "1234"):
                 extra_meta["video_player_token"] = tok
                 return
 

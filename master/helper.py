@@ -922,17 +922,30 @@ def _parse_player_page_data(page_html: str) -> tuple[str, str, list[dict]]:
         kstr = m.group(1).strip()
         if not kstr:
             continue
-        ctx = text_norm[max(0, m.start() - 1800):m.start()]
+        # Prefer the JSON object that owns this kstr. Entries may carry huge
+        # fields (e.g. jstr) before/after kstr, so a fixed backward window can
+        # land in the previous entry and pick the wrong quality/path.
+        obj_start = text_norm.rfind("{", 0, m.start())
+        obj_end = text_norm.find("}", m.end())
+        obj = (
+            text_norm[obj_start:obj_end + 1]
+            if 0 <= obj_start < m.start() and obj_end > m.end()
+            else ""
+        )
+        ctx = obj or text_norm[max(0, m.start() - 1800):m.start()]
         url = ""
-        url_matches = list(re.finditer(r'"url"\s*:\s*"([^"]+)"', ctx))
+        url_matches = list(re.finditer(r'"(?:url|path)"\s*:\s*"([^"]+)"', ctx))
         if url_matches:
             url = url_matches[-1].group(1).strip()
         quality = ""
-        for probe in (url, ctx[-500:]):
+        probes = (url, obj) if obj else (url, ctx[-500:])
+        for probe in probes:
+            if not probe:
+                continue
             mq = (
                 re.search(r"(?:quality=|[?&]q=)(\d{3,4}p?)", probe, re.I)
+                or re.search(r'"(?:quality|resolution|label|bitrate)"\s*:\s*"([^"]*?\d{3,4}p?)"', probe, re.I)
                 or re.search(r"/(\d{3,4})p(?:/|$|&)", probe, re.I)
-                or re.search(r'"(?:quality|resolution|label)"\s*:\s*"([^"]*?\d{3,4}p?)"', probe, re.I)
             )
             if mq:
                 quality = mq.group(1).strip().lower()
@@ -1088,6 +1101,7 @@ def _build_obf_byte_tables():
 
 
 _OBF_SHIFT_TABLES, _OBF_PAIR_TABLES = _build_obf_byte_tables()
+_OBF_ASCII_BYTES = bytes(range(0x80))
 
 
 def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
@@ -1128,6 +1142,10 @@ def _deobfuscate_ts_segment(raw: bytes, ext: str) -> bytes:
                 data = data.replace(b"\x08", b"\xc0\x88")
             if b"\x28" in data:
                 data = data.replace(b"\x28", b"\xc0\xa8")
+        # Other single-byte ASCII values (e.g. newline encoded as 0x28 in
+        # layer d) are not part of any 2-byte UTF-8 sequence. Drop them so
+        # lead/continuation bytes stay aligned in pairs.
+        data = data.translate(None, _OBF_ASCII_BYTES)
         if not data or len(data) % 2:
             return b""
         half = len(data) // 2
