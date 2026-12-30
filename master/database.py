@@ -645,6 +645,22 @@ class Database:
         )
         return entries
 
+    async def clear_batch_subject_groups(self, course_id) -> list[dict]:
+        """Remove all custom subject group mappings for a batch."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "subject_groups": [],
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+        return []
+
     async def update_batch_schedule(self, course_id, time_str: str | None):
         """Persist or clear daily IST auto-upload time for an existing batch."""
         query_ids = (
