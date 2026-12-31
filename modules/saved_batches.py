@@ -120,7 +120,7 @@ def _rate_limit_message_safe(func):
     return wrapper
 
 
-async def _run_batch_task_safe(coro, client=None, message=None):
+async def _run_batch_task_safe(coro, client=None, message=None, prefer_edit: bool = False):
     """Run a background batch/prompt task and surface 429 cooldown failures in UI."""
     try:
         result = await coro
@@ -132,12 +132,20 @@ async def _run_batch_task_safe(coro, client=None, message=None):
         text = rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE")
         if message is not None:
             try:
-                if hasattr(message, "reply_text"):
+                if prefer_edit and client is not None:
+                    await edit_ui_message(client, message, text)
+                elif hasattr(message, "reply_text"):
                     await message.reply_text(text)
                 else:
                     await edit_ui_message(client, message, text)
             except Exception:
-                pass
+                try:
+                    if hasattr(message, "reply_text"):
+                        await message.reply_text(text)
+                    elif client is not None:
+                        await edit_ui_message(client, message, text)
+                except Exception:
+                    pass
 
 
 def can_view_batch(user_id: int, batch_doc: dict | None) -> bool:
@@ -1610,6 +1618,7 @@ async def handle_batch_manager(client, query):
                     prompt_custom_subjects(client, query.message, uid, cid, subject_names),
                     client=client,
                     message=query.message,
+                    prefer_edit=True,
                 )
             )
             return
@@ -1739,16 +1748,15 @@ async def handle_batch_manager(client, query):
                     f"<blockquote><b>⚠️ ALREADY RUNNING</b>\nBatch <code>{cid}</code> is currently active.</blockquote>",
                 )
                 return
-            if rate_limit_remaining() > 0:
+            api_base = b.get("api", "")
+            if rate_limit_remaining(api_base) > 0:
                 await edit_ui_message(
                     client,
                     query.message,
-                    rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE"),
+                    rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE", url_or_host=api_base),
                     reply_markup=back_close_keyboard(),
                 )
                 return
-
-            api_base = b.get("api", "")
             token = b.get("token", "").replace("Bearer ", "").strip()
             userid = str(b.get("userid") or extract_userid_from_jwt(token))
             force_reup = action == "reupload"
@@ -1773,6 +1781,7 @@ async def handle_batch_manager(client, query):
                     ),
                     client=client,
                     message=query.message,
+                    prefer_edit=True,
                 )
             )
 
@@ -2190,8 +2199,10 @@ async def handle_reupload_command(client, message):
     if not can_view_batch(uid, batch_doc):
         await message.reply_text(f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{cid}</code> is not in your saved batches.</blockquote>")
         return
-    if rate_limit_remaining() > 0:
-        await message.reply_text(rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE"))
+    if rate_limit_remaining(batch_doc.get("api", "")) > 0:
+        await message.reply_text(
+            rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE", url_or_host=batch_doc.get("api", ""))
+        )
         return
 
     query_ids = [cid, int(cid)] if cid.isdigit() else [cid]

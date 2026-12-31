@@ -995,7 +995,7 @@ async def start_live_stream_batch(
             batch_thumb = await fetch_batch_thumbnail(api_base, course_id, token, userid=str(userid or ""))
         except RateLimitError as rle:
             LOGGER.warning(f"[Pre-scan 429] Thumbnail fetch paused for batch {course_id}: {rle}")
-            cooldown_msg = rate_limit_cooldown_text("🛑 RATE LIMIT (429) — PAUSED SAFELY")
+            cooldown_msg = rate_limit_cooldown_text("🛑 RATE LIMIT (429) — PAUSED SAFELY", url_or_host=api_base)
             if status_msg:
                 try:
                     await edit_progress_card(status_msg, cooldown_msg)
@@ -1076,8 +1076,6 @@ async def start_live_stream_batch(
                             fid_to_title[(c_str, tfid)] = tname
                 url_map: dict[tuple[str, str], str] = {}
                 title_map: dict[tuple[str, str, str], str] = {}
-                title_any_map: dict[tuple[str, str], str] = {}
-                title_any_conflicts: set[tuple[str, str]] = set()
                 for doc in all_up:
                     c_str = str(doc.get("chat_id") or "").strip()
                     uk = str(doc.get("url_key") or "").strip()
@@ -1087,26 +1085,14 @@ async def start_live_stream_batch(
                         continue
                     url_map[(c_str, uk)] = uk
                     if tk.startswith("video:"):
-                        title_any_key = (c_str, tk)
-                        prev_uk = title_any_map.get(title_any_key)
-                        if prev_uk and prev_uk != uk:
-                            title_any_conflicts.add(title_any_key)
-                        else:
-                            title_any_map[title_any_key] = uk
                         tname_low = fid_to_title.get((c_str, fid), "")
                         if tname_low:
                             title_map[(c_str, tname_low, tk)] = uk
-                for conflict_key in title_any_conflicts:
-                    title_any_map.pop(conflict_key, None)
-                if url_map or title_map or title_any_map:
-                    stats["_uploaded_video_map"] = {
-                        "url": url_map,
-                        "title": title_map,
-                        "title_any": title_any_map,
-                    }
+                if url_map or title_map:
+                    stats["_uploaded_video_map"] = {"url": url_map, "title": title_map}
                     LOGGER.info(
-                        f"[Scan Cache] Preloaded {len(url_map)} URL(s), {len(title_map)} topic title key(s), "
-                        f"{len(title_any_map)} fallback title key(s) for batch {course_id}"
+                        f"[Scan Cache] Preloaded {len(url_map)} URL(s), {len(title_map)} topic-scoped "
+                        f"video title key(s) for batch {course_id}"
                     )
         except Exception as cache_err:
             LOGGER.warning(f"[Scan Cache] Could not preload uploaded_files for {course_id}: {cache_err}")
@@ -1225,7 +1211,7 @@ async def start_live_stream_batch(
                 f"<blockquote><b>🛑 RATE LIMIT (429) — PAUSED SAFELY</b></blockquote>\n\n"
                 f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
                 f"⚠️ <b>Reason:</b> {html.escape(str(rle))}\n"
-                f"⏳ <b>Retry in:</b> <code>{html.escape(rate_limit_wait_label())}</code>\n"
+                f"⏳ <b>Retry in:</b> <code>{html.escape(rate_limit_wait_label(url_or_host=api_base))}</code>\n"
                 f"✅ <b>Saved:</b> <code>{counters['video']}</code> Videos • <code>{counters['pdf']}</code> PDFs/Quizzes</blockquote>\n\n"
                 f"💡 <i>Cooldown ke baad tap <b>▶️ Resume</b> in My Batches.</i>"
             )
@@ -1559,6 +1545,21 @@ async def start_live_stream_batch(
                     item_force_reupload = True
                     existing_up = None
 
+                # A scan-cache URL lookup is chat-wide, but uploads are topic-scoped. If the
+                # cached URL belongs to another topic (same title reused in a new chapter),
+                # do not skip it: clear it so the fresh URL is resolved and uploaded here.
+                if (
+                    existing_up is not None
+                    and item.get("_needs_url_resolve")
+                    and int(existing_up.get("forum_id") or 0) != topic_scope_id
+                ):
+                    LOGGER.info(
+                        f"[Scan Cache Topic Mismatch] Batch={course_id} | Chat={item_chat_id} | "
+                        f"cached_topic={int(existing_up.get('forum_id') or 0)} current_topic={topic_scope_id} "
+                        f"— resolving fresh URL instead of skipping"
+                    )
+                    existing_up = None
+
                 # Look for duplicates / same file in the same topic (by title_key or URL)
                 title_matches = []
                 if first_seen_title:
@@ -1741,7 +1742,7 @@ async def start_live_stream_batch(
                     f"<blockquote><b>🛑 RATE LIMIT (429) — PAUSED SAFELY</b></blockquote>\n\n"
                     f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
                     f"⚠️ <b>Reason:</b> {html.escape(str(rate_limit_hit))}\n"
-                    f"⏳ <b>Retry in:</b> <code>{html.escape(rate_limit_wait_label())}</code>\n"
+                    f"⏳ <b>Retry in:</b> <code>{html.escape(rate_limit_wait_label(url_or_host=api_base))}</code>\n"
                     f"✅ <b>Saved:</b> <code>{counters['video']}</code> Videos • <code>{counters['pdf']}</code> PDFs/Quizzes</blockquote>\n\n"
                     f"💡 <i>Cooldown khatam hone ke baad My Batches se <b>▶️ Resume</b> karein.</i>"
                 )
@@ -2046,7 +2047,9 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
         ACTIVE_BATCHES.pop(batch_key, None)
 
     if rate_limit_hit is not None:
-        cooldown_msg = rate_limit_cooldown_text("🛑 RATE LIMIT (429) — PAUSED SAFELY")
+        cooldown_msg = rate_limit_cooldown_text(
+            "🛑 RATE LIMIT (429) — PAUSED SAFELY", url_or_host=data.get("api", "")
+        )
         for target_msg in (status_msg,):
             if target_msg:
                 try:

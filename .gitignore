@@ -1,0 +1,7 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Runtime cache & downloaded media (regenerated locally / per deploy)
+/cache/
+/downloads/

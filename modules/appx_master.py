@@ -70,8 +70,22 @@ _WORKING_SUBTOPIC_EP_CACHE: dict[tuple[str, str], int] = {}
 _WORKING_VID_FWC_CACHE: dict[tuple[str, str], int] = {}
 RATE_LIMIT_DEFAULT_COOLDOWN = 3600.0
 RATE_LIMIT_MAX_COOLDOWN = 86400.0
-_GLOBAL_RATE_LIMIT_UNTIL: float = 0.0
-_GLOBAL_RATE_LIMIT_SOURCE: str = ""
+# Per-AppX-host 429 cooldowns: blocking one API host must not freeze other apps/hosts.
+_HOST_RATE_LIMIT_UNTIL: dict[str, float] = {}
+_HOST_RATE_LIMIT_SOURCE: dict[str, str] = {}
+
+
+def _rate_limit_host(url_or_host: str) -> str:
+    """Extract a lowercase hostname from a URL or bare host string."""
+    s = str(url_or_host or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            return (urlparse(s).hostname or "").lower()
+        except Exception:
+            return ""
+    return s.split("/", 1)[0].split("?", 1)[0].split(":", 1)[0].strip().lower()
 
 
 def _format_retry_after(raw_val: str) -> str:
@@ -144,7 +158,7 @@ GENERIC_CONTAINER_NAMES = {
 
 
 class RateLimitError(Exception):
-    """Raised immediately when server returns HTTP 429 or a global cooldown is active."""
+    """Raised immediately when server returns HTTP 429 or the target host cooldown is active."""
     pass
 
 
@@ -185,47 +199,68 @@ def _format_wait_seconds(seconds: float) -> str:
     return f"{secs}s"
 
 
-def rate_limit_remaining() -> float:
-    """Seconds left in the process-wide AppX 429 cooldown."""
-    return max(0.0, _GLOBAL_RATE_LIMIT_UNTIL - time.time())
+def rate_limit_remaining(url_or_host: str | None = None) -> float:
+    """Seconds left in the 429 cooldown for a specific host, or the longest active host cooldown."""
+    now = time.time()
+    if url_or_host:
+        host = _rate_limit_host(url_or_host)
+        rem = 0.0
+        for key in [k for k in (host, "*") if k]:
+            until = _HOST_RATE_LIMIT_UNTIL.get(key, 0.0)
+            if until > now:
+                rem = max(rem, until - now)
+            elif until:
+                _HOST_RATE_LIMIT_UNTIL.pop(key, None)
+                _HOST_RATE_LIMIT_SOURCE.pop(key, None)
+        return rem
+    rem = 0.0
+    for key, until in list(_HOST_RATE_LIMIT_UNTIL.items()):
+        if until <= now:
+            _HOST_RATE_LIMIT_UNTIL.pop(key, None)
+            _HOST_RATE_LIMIT_SOURCE.pop(key, None)
+        else:
+            rem = max(rem, until - now)
+    return rem
 
 
-def rate_limit_wait_label(seconds: float | None = None) -> str:
-    return _format_wait_seconds(rate_limit_remaining() if seconds is None else seconds)
+def rate_limit_wait_label(seconds: float | None = None, url_or_host: str | None = None) -> str:
+    return _format_wait_seconds(rate_limit_remaining(url_or_host) if seconds is None else seconds)
 
 
-def rate_limit_cooldown_text(title: str = "⏳ RATE LIMIT COOLDOWN ACTIVE") -> str:
-    wait = rate_limit_wait_label()
+def rate_limit_cooldown_text(title: str = "⏳ RATE LIMIT COOLDOWN ACTIVE", url_or_host: str | None = None) -> str:
+    wait = rate_limit_wait_label(url_or_host=url_or_host)
     return (
         f"<blockquote><b>{html.escape(str(title))}</b></blockquote>\n\n"
         f"<blockquote>⏳ <b>Retry in:</b> <code>{html.escape(wait)}</code>\n"
         f"🛑 <i>AppX server ne temporary 429 rate limit lagaya hai. "
-        f"Cooldown khatam hone tak koi naya API / scan / resume request nahi jayega.</i></blockquote>"
+        f"Cooldown khatam hone tak us API host par koi naya request nahi jayega.</i></blockquote>"
     )
 
 
 def _activate_rate_limit(retry_after_raw: str = "", source: str = "") -> float:
-    """Set/extend the shared global cooldown after any HTTP 429."""
-    global _GLOBAL_RATE_LIMIT_UNTIL, _GLOBAL_RATE_LIMIT_SOURCE
+    """Set/extend the 429 cooldown for the source API host only (other hosts stay usable)."""
+    host = _rate_limit_host(source) or "*"
     secs = _parse_retry_after_seconds(retry_after_raw)
     until = time.time() + secs
-    if until > _GLOBAL_RATE_LIMIT_UNTIL:
-        _GLOBAL_RATE_LIMIT_UNTIL = until
-        _GLOBAL_RATE_LIMIT_SOURCE = str(source or "")[:180]
-    remaining = rate_limit_remaining()
+    if until > _HOST_RATE_LIMIT_UNTIL.get(host, 0.0):
+        _HOST_RATE_LIMIT_UNTIL[host] = until
+        _HOST_RATE_LIMIT_SOURCE[host] = str(source or "")[:180]
+    remaining = rate_limit_remaining(source) if host != "*" else rate_limit_remaining()
     LOGGER.error(
-        f"[RateLimit] Global cooldown active for {_format_wait_seconds(remaining)} "
+        f"[RateLimit] Host cooldown {host} active for {_format_wait_seconds(remaining)} "
         f"(source={str(source or 'unknown')[:100]})"
     )
     return remaining
 
 
-def _raise_if_rate_limited():
-    """Fail fast locally while the global 429 cooldown is active (no outbound request)."""
-    rem = rate_limit_remaining()
+def _raise_if_rate_limited(url_or_host: str = ""):
+    """Fail fast locally while the target host's 429 cooldown is active (no outbound request)."""
+    rem = rate_limit_remaining(url_or_host or None)
     if rem > 0:
+        host = _rate_limit_host(url_or_host)
+        where = f" for {host}" if host else ""
         raise RateLimitError(
-            f"Global rate-limit cooldown active — retry in {rate_limit_wait_label(rem)}."
+            f"Rate-limit cooldown active{where} — retry in {rate_limit_wait_label(rem)}."
         )
 
 
@@ -374,9 +409,9 @@ def _sort_bottom_to_top(records: list) -> list:
 
 
 async def fetch(session, url, headers):
-    """Async fetch helper: stops immediately on 429 + activates shared cooldown; retries once on transient errors."""
+    """Async fetch helper: stops immediately on 429 + activates per-host cooldown; retries once on transient errors."""
     _LAST_FETCH_STATUS.set(0)
-    _raise_if_rate_limited()
+    _raise_if_rate_limited(url)
     for attempt in range(2):
         is_fast = _INTERACTIVE_FETCH.get()
         sem = INTERACTIVE_SEMAPHORE if is_fast else REQUEST_SEMAPHORE
@@ -389,7 +424,7 @@ async def fetch(session, url, headers):
             min_gap = 0.9
         async with sem:
             await _wait_host_slot(url, min_gap)
-            _raise_if_rate_limited()
+            _raise_if_rate_limited(url)
             try:
                 async with session.get(url, headers=headers) as response:
                     _LAST_FETCH_STATUS.set(response.status)
@@ -1539,10 +1574,10 @@ _TEST_SERIES_CACHE_TTL = 300.0
 
 
 async def _quick_json_get(session, url: str, headers: dict, timeout_s: float = 6.0) -> dict:
-    """Throttled optional endpoint GET with per-host pacing and shared 429 cooldown awareness."""
-    _raise_if_rate_limited()
+    """Throttled optional endpoint GET with per-host pacing and per-host 429 cooldown awareness."""
+    _raise_if_rate_limited(url)
     await _wait_host_slot(url, 0.55)
-    _raise_if_rate_limited()
+    _raise_if_rate_limited(url)
     try:
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
             if resp.status == 429:
@@ -1550,7 +1585,7 @@ async def _quick_json_get(session, url: str, headers: dict, timeout_s: float = 6
                 wait_note = _format_retry_after(retry_raw)
                 cooldown_s = _activate_rate_limit(retry_raw, source=url)
                 LOGGER.warning(
-                    f"[QuickGET 429] {url} ({wait_note}) — global cooldown {_format_wait_seconds(cooldown_s)}"
+                    f"[QuickGET 429] {url} ({wait_note}) — host cooldown {_format_wait_seconds(cooldown_s)}"
                 )
                 raise RateLimitError(
                     f"Server returned 429 Too Many Requests ({wait_note}). "
@@ -1686,7 +1721,7 @@ async def fetch_batch_folder_level(
     - Folder-wise courses unwrap single generic wrapper root folders (like 'Home') and support
       browsing arbitrary nested folder_path (e.g. ['Batch 1.0 Recorded Content', 'PHYSICS']) plus loose files.
     """
-    _raise_if_rate_limited()
+    _raise_if_rate_limited(api_base)
     target_path = [" ".join(str(p).split()).strip() for p in (folder_path or []) if str(p or "").strip()]
     result = {
         "is_folder_course": False,
@@ -2768,9 +2803,9 @@ async def _enqueue_content_items(
                 if not matched_url_key:
                     tk = _build_item_title_key(title, "video")
                     if tk:
+                        # Topic-scoped only: the same title can exist in another chapter with a
+                        # different video URL, so never fall back to chat-wide title matching here.
                         matched_url_key = uploaded_vmap.get("title", {}).get((t_chat_str, forum_chapter.casefold(), tk), "")
-                    if not matched_url_key and tk:
-                        matched_url_key = uploaded_vmap.get("title_any", {}).get((t_chat_str, tk), "")
 
             if matched_url_key:
                 LOGGER.info(f"[Scan Skip API] Already uploaded — skipping fetchVideoDetailsById for id={video_id} '{title[:40]}'")
@@ -4435,7 +4470,7 @@ async def add_batch(bot, m, api, app_name):
             raise RateLimitError(str(run_res["rate_limited"]))
 
     except RateLimitError:
-        cooldown_text = rate_limit_cooldown_text("⚠️ RATE LIMIT (429) — PAUSED")
+        cooldown_text = rate_limit_cooldown_text("⚠️ RATE LIMIT (429) — PAUSED", url_or_host=api)
         if group_status_msg:
             try:
                 await edit_progress_card(group_status_msg, cooldown_text)

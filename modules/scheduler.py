@@ -173,16 +173,16 @@ async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="
                 await asyncio.sleep(60)
                 continue
 
-            if rate_limit_remaining() > 0:
+            if rate_limit_remaining(fresh_api) > 0:
                 LOGGER.warning(
-                    f"Skip scheduled batch {key}: global 429 cooldown active ({rate_limit_wait_label()} left)"
+                    f"Skip scheduled batch {key}: 429 cooldown active for host ({rate_limit_wait_label(url_or_host=fresh_api)} left)"
                 )
                 try:
                     await bot.send_message(
                         int(fresh_gid),
                         f"<blockquote><b>⏳ AUTO-UPDATE SKIPPED — RATE LIMIT COOLDOWN</b></blockquote>\n\n"
                         f"<blockquote>📚 <b>Batch:</b> {html.escape(fresh_name)} (<code>{key}</code>)\n"
-                        f"⏳ <b>Cooldown left:</b> <code>{html.escape(rate_limit_wait_label())}</code>\n"
+                        f"⏳ <b>Cooldown left:</b> <code>{html.escape(rate_limit_wait_label(url_or_host=fresh_api))}</code>\n"
                         f"📅 <b>Next Run:</b> Tomorrow at <code>{updated_time} IST</code></blockquote>",
                     )
                 except Exception:

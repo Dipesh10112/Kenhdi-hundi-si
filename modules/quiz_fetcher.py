@@ -61,7 +61,8 @@ _QUIZ_CACHE_FILE = os.path.join(
 )
 _QUIZ_CACHE_LOADED = False
 _QUIZ_EMPTY_TTL = 3600.0
-_QUIZ_GLOBAL_EMPTY_AFTER = 3
+_QUIZ_GLOBAL_EMPTY_TTL = 1800.0
+_QUIZ_GLOBAL_EMPTY_AFTER = 8
 _MAX_QUIZ_PROBES_PER_FETCH = 28
 
 
@@ -174,11 +175,25 @@ def _quiz_endpoint_group_key(base_key: str, url: str) -> tuple[str, str, tuple[s
     return (base_key, path, keys)
 
 
+def _quiz_endpoint_is_known_working(base_key: str, url: str) -> bool:
+    """True if this exact endpoint signature is cached as a working quiz/list endpoint."""
+    sig = _endpoint_sig(url)
+    for (base, _kind), cached_sig in _QUIZ_ENDPOINT_CACHE.items():
+        if base == base_key and tuple(cached_sig) == sig:
+            return True
+    for (base, _gkey), cached_sig in _QUIZ_LIST_ENDPOINT_CACHE.items():
+        if base == base_key and tuple(cached_sig) == sig:
+            return True
+    return False
+
+
 def _quiz_is_empty_skipped(base_key: str, url: str) -> bool:
     now = time.time()
     per_key = (base_key, *_endpoint_full_sig(url))
     if _QUIZ_EMPTY_EP_CACHE.get(per_key, 0.0) > now:
         return True
+    if _quiz_endpoint_is_known_working(base_key, url):
+        return False
     return _QUIZ_GLOBAL_EMPTY.get(_quiz_endpoint_group_key(base_key, url), 0.0) > now
 
 
@@ -188,8 +203,13 @@ def _quiz_note_endpoint_empty(base_key: str, url: str):
     _, params = _endpoint_full_sig(url)
     strikes = _QUIZ_EMPTY_STRIKES.setdefault(gkey, set())
     strikes.add(params)
-    if len(strikes) >= _QUIZ_GLOBAL_EMPTY_AFTER:
-        _QUIZ_GLOBAL_EMPTY[gkey] = time.time() + _QUIZ_EMPTY_TTL
+    # Never blacklist a known-working endpoint globally just because a few resources
+    # legitimately have zero questions; only unknown paths/queries get the shorter global TTL.
+    if (
+        len(strikes) >= _QUIZ_GLOBAL_EMPTY_AFTER
+        and not _quiz_endpoint_is_known_working(base_key, url)
+    ):
+        _QUIZ_GLOBAL_EMPTY[gkey] = time.time() + _QUIZ_GLOBAL_EMPTY_TTL
         _save_quiz_caches()
 
 
