@@ -19,6 +19,7 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from fractions import Fraction
 from urllib.parse import quote, urljoin, urlparse
 import aiohttp
 from logger import LOGGER
@@ -133,23 +134,180 @@ async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
     return proc.returncode, stderr.decode(errors="ignore").strip()
 
 
-_FFMPEG_MP4_ATTEMPTS = (
+_FFMPEG_MP4_BASE_ATTEMPTS = (
     ("copy", "-c copy"),
     ("audio-aac", "-c:v copy -c:a aac -b:a 192k -ac 2"),
     # Last resorts for streams with completely unreadable audio (bad ADTS):
     # a playable video-only MP4 is better than skipping the whole lesson.
     # Try the fast copy rescue before any slow full re-encode.
     ("video-only", "-c:v copy -an"),
-    (
-        "video-only-reencode",
-        "-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -an",
-    ),
-    (
-        "reencode",
-        "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p "
-        "-c:a aac -b:a 128k -ac 2",
-    ),
 )
+
+_FFMPEG_MP4_ATTEMPT_LABELS = (
+    "copy",
+    "audio-aac",
+    "video-only",
+    "pts-normalize",
+    "pts-normalize-audio",
+    "video-only-reencode",
+    "reencode",
+)
+
+
+def _fps_time_base(fps: str) -> str:
+    """Convert an ffprobe/ffmpeg frame-rate value (e.g. 24000/1001) to its inverse time base."""
+    try:
+        fr = Fraction(str(fps).strip())
+        if fr > 0:
+            return f"{fr.denominator}/{fr.numerator}"
+    except Exception:
+        pass
+    return ""
+
+
+def _build_mp4_attempts(
+    video_fps: str = "", audio_sr: str = "", audio_codec: str = ""
+) -> list[tuple[str, str]]:
+    """Build ordered MP4 attempts; timestamp-corrupt HLS needs explicit PTS/DTS repair."""
+    fps = str(video_fps or "").strip()
+    sr = str(audio_sr or "").strip()
+    ac = str(audio_codec or "").strip().lower()
+    has_fps = bool(fps and fps not in ("0", "0/0") and _fps_time_base(fps))
+    base_attempts = list(_FFMPEG_MP4_BASE_ATTEMPTS)
+    attempts = base_attempts[:1]  # fast plain copy first
+
+    # E1 / obfuscated HLS segments can contain valid H.264/AAC with scrambled
+    # PTS/DTS. Stream copy into MP4 then fails with AVERROR_PATCHWELCOME.
+    # Fast path: give the H.264 bsf a clean decode-order DTS, let dts2pts
+    # rebuild display-order PTS from slice POC, and rebuild AAC packet clocks.
+    # Keep it right after plain copy: audio transcode fallback can spend a long
+    # time before noticing the MP4 muxer rejects the video timestamps.
+    tb = _fps_time_base(fps) if has_fps else ""
+    if tb and sr.isdigit() and int(sr) > 0 and ac == "aac":
+        attempts.append(
+            (
+                "pts-normalize",
+                f'-c:v copy -bsf:v "setts=pts=N:dts=N:duration=1:time_base={tb},dts2pts" '
+                f"-r {fps} -c:a copy "
+                f'-bsf:a "setts=pts=N*1024:dts=N*1024:duration=1024:time_base=1/{sr}"',
+            )
+        )
+    attempts.extend(base_attempts[1:])
+
+    norm = "-vf setpts=N/(FRAME_RATE*TB) " + (f"-r {fps} " if has_fps else "")
+    attempts.append(
+        (
+            "pts-normalize-audio",
+            f"{norm}-af asetpts=N/SR/TB -c:v libx264 -preset ultrafast -crf 28 "
+            f"-pix_fmt yuv420p -c:a aac -b:a 128k -ac 2",
+        )
+    )
+    attempts.append(
+        (
+            "video-only-reencode",
+            f"{norm}-c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -an",
+        )
+    )
+    attempts.append(
+        (
+            "reencode",
+            f"{norm}-af asetpts=N/SR/TB -c:v libx264 -preset veryfast -crf 23 "
+            f"-pix_fmt yuv420p -c:a aac -b:a 128k -ac 2",
+        )
+    )
+    return attempts
+
+
+async def _probe_clock_params(input_path: str, local_input: bool = True) -> tuple[str, str, str]:
+    """Return (video_fps_fraction, audio_sample_rate, audio_codec) for a local media input."""
+    path = str(input_path or "")
+    if not path:
+        return "", "", ""
+    fps = sr = acodec = ""
+    input_args: list[str] = []
+    if local_input:
+        is_hls_manifest = os.path.splitext(path)[1].lower() in (".m3u8", ".m3u")
+        if is_hls_manifest:
+            input_args = [
+                "-allowed_extensions",
+                "ALL",
+                "-protocol_whitelist",
+                "file,http,https,tcp,tls,crypto",
+            ]
+        input_args += ["-fflags", "+genpts+discardcorrupt"]
+    try:
+        args = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,r_frame_rate,sample_rate",
+            "-of",
+            "default=noprint_wrappers=1",
+        ] + input_args + ["-i", path]
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        if proc.returncode == 0:
+            streams: list[dict[str, str]] = []
+            cur: dict[str, str] = {}
+            for ln in out.decode(errors="ignore").splitlines():
+                if "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k in cur:
+                    streams.append(cur)
+                    cur = {}
+                cur[k] = v
+            if cur:
+                streams.append(cur)
+            for st in streams:
+                ctype = st.get("codec_type", "")
+                if ctype == "video" and not fps:
+                    rate = st.get("r_frame_rate", "")
+                    if rate and rate not in ("0/0", "0"):
+                        fps = rate
+                elif ctype == "audio" and not sr:
+                    rate = st.get("sample_rate", "")
+                    if rate:
+                        sr = rate
+                        acodec = st.get("codec_name", "").lower()
+            if fps or sr:
+                return fps, sr, acodec
+    except Exception:
+        pass
+    # Fallback for environments where only ffmpeg (no ffprobe) is installed.
+    try:
+        args2 = ["ffmpeg", "-hide_banner", "-nostdin"] + input_args + ["-i", path]
+        proc2 = await asyncio.create_subprocess_exec(
+            *args2, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+        _, err = await asyncio.wait_for(proc2.communicate(), timeout=15)
+        for ln in err.decode(errors="ignore").splitlines():
+            if "Stream #0:" not in ln:
+                continue
+            if " Video:" in ln and not fps:
+                mfps = re.search(r"(\d+(?:\.\d+)?)\s+fps\b", ln) or re.search(
+                    r"(\d+(?:\.\d+)?)\s+tbr\b", ln
+                )
+                if mfps:
+                    try:
+                        fr = Fraction(mfps.group(1)).limit_denominator(1001)
+                        fps = f"{fr.numerator}/{fr.denominator}"
+                    except Exception:
+                        pass
+            elif " Audio:" in ln and not sr:
+                mcodec = re.search(r"Audio:\s*([A-Za-z0-9_]+)", ln)
+                msr = re.search(r"(\d+)\s+Hz\b", ln)
+                if mcodec:
+                    acodec = mcodec.group(1).lower()
+                if msr:
+                    sr = msr.group(1)
+    except Exception:
+        pass
+    return fps, sr, acodec
 
 
 def _ffmpeg_err_tail(err: str, limit: int = 500) -> str:
@@ -256,7 +414,8 @@ async def _ensure_mp4_output(src_path: str, output_path: str) -> tuple[str, str]
             f'-movflags +faststart -f mp4 {shlex.quote(tmp_dst)}'
         )
         errors: list[str] = []
-        for label, codec_args in _FFMPEG_MP4_ATTEMPTS:
+        fps, sr, acodec = await _probe_clock_params(src_path, local_input=True)
+        for label, codec_args in _build_mp4_attempts(fps, sr, acodec):
             try:
                 if os.path.exists(tmp_dst):
                     os.remove(tmp_dst)
@@ -745,9 +904,14 @@ async def _run_ffmpeg_hls(
     # 1) Fast stream copy (mp4 muxer auto-inserts aac_adtstoasc when needed, but
     #    malformed ADTS frames can make that bsf fail with -22).
     # 2) Copy video + transcode only audio (fixes broken AAC headers/extradata).
-    # 3/4) Drop undecodable audio fast (copy, then ultrafast video-only re-encode).
-    # 5) Full re-encode as the final fallback for corrupt/unsupported video+audio.
-    attempts = _FFMPEG_MP4_ATTEMPTS
+    # 3) Drop undecodable audio fast (copy).
+    # 4) Timestamp-normalized paths for corrupt E1-style PTS/DTS: dts2pts
+    #    stream-copy fast path, then setpts/asetpts re-encode fallbacks.
+    if is_local_input:
+        fps, sr, acodec = await _probe_clock_params(stream_url_str, local_input=True)
+    else:
+        fps = sr = acodec = ""
+    attempts = _build_mp4_attempts(fps, sr, acodec)
     expected_dur = _local_manifest_duration(stream_url_str)
 
     stop_event = asyncio.Event()
@@ -1957,7 +2121,7 @@ def _format_short_dl_error(raw_err: str) -> str:
     cleaned = re.sub(r"\?[^\s]+", "", txt)
     cleaned = re.sub(r"\[[^\]]{1,70}@\s*0x[0-9a-fA-F]+\]\s*", "", cleaned).strip()
     # ffmpeg fallback chains look like: [copy] err || [audio-aac] err || [reencode] err
-    attempt_labels = "|".join(re.escape(lbl) for lbl, _ in _FFMPEG_MP4_ATTEMPTS)
+    attempt_labels = "|".join(re.escape(lbl) for lbl in _FFMPEG_MP4_ATTEMPT_LABELS)
     parts = re.split(rf"\s*\|\|\s*(?=\[(?:{attempt_labels})\])", cleaned)
     if len(parts) > 1:
         detail = parts[-1]
