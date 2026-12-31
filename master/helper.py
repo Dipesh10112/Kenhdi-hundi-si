@@ -118,8 +118,15 @@ def _looks_like_mp4(path: str) -> bool:
 
 
 async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
-    proc = await asyncio.create_subprocess_shell(
-        cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    """Run ffmpeg directly (no shell) so filter parens like N/(FRAME_RATE*TB) are not syntax errors."""
+    try:
+        args = shlex.split(cmd)
+    except ValueError as exc:
+        return 1, f"invalid ffmpeg command: {exc}"
+    if not args:
+        return 1, "empty ffmpeg command"
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
         _, stderr = await proc.communicate()
@@ -194,11 +201,11 @@ def _build_mp4_attempts(
         )
     attempts.extend(base_attempts[1:])
 
-    norm = "-vf setpts=N/(FRAME_RATE*TB) " + (f"-r {fps} " if has_fps else "")
+    norm = f"-vf {shlex.quote('setpts=N/(FRAME_RATE*TB)')} " + (f"-r {fps} " if has_fps else "")
     attempts.append(
         (
             "pts-normalize-audio",
-            f"{norm}-af asetpts=N/SR/TB -c:v libx264 -preset ultrafast -crf 28 "
+            f"{norm}-af {shlex.quote('asetpts=N/SR/TB')} -c:v libx264 -preset ultrafast -crf 28 "
             f"-pix_fmt yuv420p -c:a aac -b:a 128k -ac 2",
         )
     )
@@ -211,21 +218,35 @@ def _build_mp4_attempts(
     attempts.append(
         (
             "reencode",
-            f"{norm}-af asetpts=N/SR/TB -c:v libx264 -preset veryfast -crf 23 "
+            f"{norm}-af {shlex.quote('asetpts=N/SR/TB')} -c:v libx264 -preset veryfast -crf 23 "
             f"-pix_fmt yuv420p -c:a aac -b:a 128k -ac 2",
         )
     )
     return attempts
 
 
-async def _probe_clock_params(input_path: str, local_input: bool = True) -> tuple[str, str, str]:
-    """Return (video_fps_fraction, audio_sample_rate, audio_codec) for a local media input."""
+async def _probe_clock_params(
+    input_path: str, local_input: bool = True, headers_arg: str = ""
+) -> tuple[str, str, str]:
+    """Return (video_fps_fraction, audio_sample_rate, audio_codec) for a local/remote manifest input."""
     path = str(input_path or "")
     if not path:
         return "", "", ""
     fps = sr = acodec = ""
     input_args: list[str] = []
-    if local_input:
+    is_remote_input = path.lower().startswith(("http://", "https://"))
+    if is_remote_input:
+        if headers_arg:
+            input_args += ["-headers", str(headers_arg)]
+        input_args += [
+            "-allowed_extensions",
+            "ALL",
+            "-protocol_whitelist",
+            "file,http,https,tcp,tls,crypto",
+            "-fflags",
+            "+genpts+discardcorrupt",
+        ]
+    elif local_input:
         is_hls_manifest = os.path.splitext(path)[1].lower() in (".m3u8", ".m3u")
         if is_hls_manifest:
             input_args = [
@@ -869,6 +890,145 @@ async def _run_fast_ytdlp(
     return None, concise_err
 
 
+def _propagate_base_query(target_url: str, base_url: str, base_q: str) -> str:
+    """Carry signed playlist query strings onto same-host relative segment URLs."""
+    if not target_url or not base_q:
+        return target_url
+    try:
+        t_parsed = urlparse(target_url)
+        b_parsed = urlparse(base_url)
+    except Exception:
+        return target_url
+    if t_parsed.scheme not in ("http", "https"):
+        return target_url
+    if t_parsed.netloc.lower() != b_parsed.netloc.lower():
+        return target_url
+    if not t_parsed.query:
+        sep = "&" if "?" in target_url else "?"
+        return f"{target_url}{sep}{base_q}"
+    if "edge-cache-token" in base_q.lower() and "edge-cache-token" not in t_parsed.query.lower():
+        return f"{target_url}&{base_q}"
+    return target_url
+
+
+def _local_manifest_has_remote_segments(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh:
+                s = ln.strip()
+                if s and not s.startswith("#") and s.lower().startswith(("http://", "https://")):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+class _LocalManifestServer:
+    """Serve a rewritten manifest over loopback so ffmpeg forwards -headers to remote segments.
+
+    ffmpeg copies HTTP options (headers/user_agent/cookies/referer/rw_timeout) from the
+    input AVIOContext to HLS segment requests (`ffio_copy_url_options`). With file://
+    input those headers are lost, so protected CDNs reject segment requests and ffmpeg
+    reports "Invalid data found when processing input"/"Error when loading first segment".
+    """
+
+    def __init__(self, manifest_path: str):
+        self.manifest_path = os.path.abspath(manifest_path)
+        self.base_dir = os.path.dirname(self.manifest_path)
+        self.files: dict[str, str] = {"manifest.m3u8": self.manifest_path}
+        self._server = None
+        self.url = ""
+
+    def _collect_dependencies(self):
+        try:
+            with open(self.manifest_path, "r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+        except Exception:
+            return
+        names: set[str] = set()
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                for m in re.finditer(r'URI="([^"]+)"', s):
+                    uri = m.group(1).strip()
+                    if uri and "://" not in uri and not uri.startswith("/"):
+                        names.add(os.path.basename(uri))
+            elif "://" not in s and not s.startswith("/"):
+                names.add(os.path.basename(s))
+        for name in names:
+            if not name or os.path.basename(name) != name or name in self.files:
+                continue
+            fpath = os.path.join(self.base_dir, name)
+            if os.path.isfile(fpath):
+                self.files[name] = fpath
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=10)
+            if not request_line:
+                return
+            while True:
+                hdr = await asyncio.wait_for(reader.readline(), timeout=10)
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            parts = request_line.decode("latin-1", errors="ignore").split(" ", 2)
+            method = parts[0].upper() if parts else ""
+            raw_path = parts[1] if len(parts) > 1 else "/"
+            name = urlparse(raw_path).path.lstrip("/")
+            fpath = self.files.get(name)
+            if method in ("GET", "HEAD") and fpath and os.path.isfile(fpath):
+                with open(fpath, "rb") as fh:
+                    body = fh.read()
+                if name.endswith((".m3u8", ".m3u")):
+                    ctype = "application/vnd.apple.mpegurl"
+                elif name.endswith(".ts"):
+                    ctype = "video/mp2t"
+                else:
+                    ctype = "application/octet-stream"
+                head = (
+                    "HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: {ctype}\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                writer.write(head)
+                if method == "GET":
+                    writer.write(body)
+            else:
+                writer.write(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def start(self) -> str:
+        self._collect_dependencies()
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        port = 0
+        if self._server.sockets:
+            port = int(self._server.sockets[0].getsockname()[1])
+        self.url = f"http://127.0.0.1:{port}/manifest.m3u8"
+        return self.url
+
+    async def close(self):
+        srv = self._server
+        self._server = None
+        if srv is not None:
+            srv.close()
+            try:
+                await srv.wait_closed()
+            except Exception:
+                pass
+
+
 async def _run_ffmpeg_hls(
     stream_url: str, save_dir: str, video_name: str, output_path: str, headers_arg: str, progress_cb=None
 ) -> tuple[bool, str]:
@@ -880,11 +1040,23 @@ async def _run_ffmpeg_hls(
     out_lower = str(output_path).lower()
     want_mp4 = out_lower.endswith(".mp4")
     want_mkv = out_lower.endswith((".mkv", ".matroska"))
-    # Local rewritten/decrypted manifests use the `file` protocol. HTTP-only
-    # input options (`-headers`, `-rw_timeout`) are rejected by ffmpeg for
-    # local inputs with "Option headers not found", and
-    # `-allowed_segment_extensions` does not exist in ffmpeg < 8.
-    if is_local_input:
+
+    manifest_server = None
+    ffmpeg_input_url = stream_url_str
+    served_manifest = False
+    if is_local_input and headers_arg and _local_manifest_has_remote_segments(stream_url_str):
+        manifest_server = _LocalManifestServer(stream_url_str)
+        try:
+            ffmpeg_input_url = await manifest_server.start()
+            served_manifest = True
+        except Exception as srv_err:
+            manifest_server = None
+            LOGGER.warning(f"[HLS Local Manifest Server] Loopback start failed: {srv_err}")
+
+    # Local rewritten/decrypted manifests normally use the `file` protocol; HTTP-only
+    # options (`-headers`, `-rw_timeout`) are rejected there. When remote segments need
+    # headers, serve the manifest over loopback HTTP so ffmpeg applies them to segments.
+    if is_local_input and not served_manifest:
         input_part = (
             f'{hls_opts}'
             f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
@@ -899,7 +1071,7 @@ async def _run_ffmpeg_hls(
             f'{hls_opts}'
             f'-protocol_whitelist "file,http,https,tcp,tls,crypto" '
             f'-fflags +genpts+discardcorrupt -err_detect ignore_err -ignore_unknown '
-            f'-i {shlex.quote(stream_url_str)} '
+            f'-i {shlex.quote(ffmpeg_input_url)} '
         )
 
     base_cmd = (
@@ -920,13 +1092,6 @@ async def _run_ffmpeg_hls(
     # 3) Drop undecodable audio fast (copy).
     # 4) Timestamp-normalized paths for corrupt E1-style PTS/DTS: dts2pts
     #    stream-copy fast path, then setpts/asetpts re-encode fallbacks.
-    if is_local_input:
-        fps, sr, acodec = await _probe_clock_params(stream_url_str, local_input=True)
-    else:
-        fps = sr = acodec = ""
-    attempts = _build_mp4_attempts(fps, sr, acodec)
-    expected_dur = _local_manifest_duration(stream_url_str)
-
     stop_event = asyncio.Event()
     watcher = None
     if progress_cb:
@@ -935,6 +1100,17 @@ async def _run_ffmpeg_hls(
         )
     errors: list[str] = []
     try:
+        if is_local_input:
+            if served_manifest:
+                fps, sr, acodec = await _probe_clock_params(
+                    ffmpeg_input_url, local_input=False, headers_arg=headers_arg
+                )
+            else:
+                fps, sr, acodec = await _probe_clock_params(stream_url_str, local_input=True)
+        else:
+            fps = sr = acodec = ""
+        attempts = _build_mp4_attempts(fps, sr, acodec)
+        expected_dur = _local_manifest_duration(stream_url_str)
         for label, codec_args in attempts:
             try:
                 if os.path.exists(output_path):
@@ -996,6 +1172,8 @@ async def _run_ffmpeg_hls(
                 await watcher
             except asyncio.CancelledError:
                 pass
+        if manifest_server is not None:
+            await manifest_server.close()
     return False, " || ".join(errors)
 
 
@@ -1581,16 +1759,42 @@ async def _prepare_hls_manifest(
                 return None, [], ""
 
             stream_q = urlparse(stream_url).query
-            playlists: list[tuple[str, str, str]] = []
-            if "#EXT-X-STREAM-INF" in manifest:
-                variants = _parse_master_variants(manifest, stream_url, stream_q, resolution=resolution)
-                for variant_u in variants[:8]:
+
+            def _has_media_segments(pl_text: str) -> bool:
+                return any(
+                    ln.strip() and not ln.strip().startswith("#")
+                    for ln in pl_text.splitlines()
+                )
+
+            async def _collect_media_playlists(
+                pl_text: str, pl_url: str, pl_q: str, depth: int = 0
+            ) -> list[tuple[str, str, str]]:
+                nonlocal active_headers
+                found: list[tuple[str, str, str]] = []
+                if "#EXT-X-STREAM-INF" not in pl_text:
+                    if _has_media_segments(pl_text):
+                        found.append((pl_url, pl_text, pl_q))
+                    return found
+                if depth >= 2:
+                    return found
+                for variant_u in _parse_master_variants(
+                    pl_text, pl_url, pl_q, resolution=resolution
+                )[:8]:
                     vst, vtext, v_headers = await _fetch_manifest(variant_u)
-                    if vst == 200 and "#EXTM3U" in vtext:
-                        active_headers = v_headers
-                        playlists.append((variant_u, vtext, urlparse(variant_u).query or stream_q))
-            else:
-                playlists.append((stream_url, manifest, stream_q))
+                    if vst != 200 or "#EXTM3U" not in vtext:
+                        continue
+                    active_headers = v_headers
+                    vq = urlparse(variant_u).query or pl_q
+                    found.extend(
+                        await _collect_media_playlists(vtext, variant_u, vq, depth + 1)
+                    )
+                    if len(found) >= 8:
+                        break
+                return found
+
+            playlists: list[tuple[str, str, str]] = await _collect_media_playlists(
+                manifest, stream_url, stream_q
+            )
 
             if not playlists:
                 return None, [], ""
@@ -1722,10 +1926,7 @@ async def _prepare_hls_manifest(
                         continue
                     if s.startswith("#"):
                         continue
-                    seg_u = urljoin(base_u, s)
-                    if base_q and "edge-cache-token" in base_q.lower() and "edge-cache-token" not in seg_u.lower():
-                        sep = "&" if "?" in seg_u else "?"
-                        seg_u = f"{seg_u}{sep}{base_q}"
+                    seg_u = _propagate_base_query(urljoin(base_u, s), base_u, base_q)
                     specs.append((seg_u, cur_key, cur_iv, seq))
                     seq += 1
 
@@ -1940,6 +2141,7 @@ async def _prepare_hls_manifest(
                     return None, ""
 
                 rewritten_lines = []
+                has_media_segment = False
                 for ln in vtext.splitlines():
                     s = ln.strip()
                     if s.upper().startswith("#EXT-X-KEY") and 'URI="' in s:
@@ -1951,14 +2153,25 @@ async def _prepare_hls_manifest(
                             )
                         else:
                             rewritten_lines.append(ln)
+                    elif s.upper().startswith("#EXT-X-MAP") and 'URI="' in s:
+                        m_map = re.search(r'URI="([^"]+)"', s)
+                        raw_map = m_map.group(1).strip() if m_map else ""
+                        if raw_map:
+                            map_u = _propagate_base_query(urljoin(base_u, raw_map), base_u, base_q)
+                            rewritten_lines.append(
+                                re.sub(r'URI="[^"]+"', lambda _m, u=map_u: f'URI="{u}"', s, count=1)
+                            )
+                        else:
+                            rewritten_lines.append(ln)
                     elif s and not s.startswith("#"):
-                        seg_u = urljoin(base_u, s)
-                        if base_q and "edge-cache-token" in base_q.lower() and "edge-cache-token" not in seg_u.lower():
-                            sep = "&" if "?" in seg_u else "?"
-                            seg_u = f"{seg_u}{sep}{base_q}"
+                        has_media_segment = True
+                        seg_u = _propagate_base_query(urljoin(base_u, s), base_u, base_q)
                         rewritten_lines.append(seg_u)
                     else:
                         rewritten_lines.append(ln)
+
+                if not has_media_segment:
+                    return None, ""
 
                 tag = f"{int(time.time() * 1000)}_{abs(hash(base_u)) % 100000}"
                 m3u8_path = os.path.join(save_dir, f".hls_manifest_{tag}.m3u8")
@@ -2205,18 +2418,23 @@ async def download_video(
         attempted_fast_urls: set[str] = set()
         probed_sigs: set[str] = set()
 
-        def _record_err(err_txt: str):
-            nonlocal last_err, best_err
+        best_rank = 0
+
+        def _record_err(err_txt: str, probe: bool = False):
+            nonlocal last_err, best_err, best_rank
             if not err_txt:
                 return
             last_err = err_txt
             low = err_txt.lower()
+            rank = 1 if probe else 2
             if "token expired" in low or "authorization expired" in low:
-                best_err = err_txt
+                rank = 5
             elif "hls key missing" in low or "drm protected" in low:
+                rank = 4
+            # Keep a real download failure visible over an earlier mirror's probe 404.
+            if not best_err or rank >= best_rank:
                 best_err = err_txt
-            elif not best_err:
-                best_err = err_txt
+                best_rank = rank
 
         def _is_web_player_wrapper(u: str) -> bool:
             lu = str(u or "").lower()
@@ -2259,7 +2477,7 @@ async def download_video(
                         return downloaded
                     _record_err(err)
                 else:
-                    _record_err(f"{fast_status} on {c_url[:160]}")
+                    _record_err(f"{fast_status} on {c_url[:160]}", probe=True)
 
         probed_candidates: set[str] = set(attempted_fast_urls)
 
@@ -2294,7 +2512,7 @@ async def download_video(
                     continue
                 verified_hits, probe_status = await _verify_working_candidate_urls(raw_candidates, header_profiles)
                 if not verified_hits:
-                    _record_err(f"{probe_status} on {clean_url[:160]}")
+                    _record_err(f"{probe_status} on {clean_url[:160]}", probe=True)
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
                     # If blocked by non-404 (e.g. 403/timeout/TLS), still attempt mobile ffmpeg/yt-dlp on primary URL
                     if "404" not in probe_status and not clean_url.split("?", 1)[0].lower().endswith(".mpd"):
