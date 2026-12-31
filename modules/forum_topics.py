@@ -889,7 +889,8 @@ async def _sync_group_branding_for_batch(
             seen_vals.add(s)
             candidates.append((s, f"{target_cid}|{s}"))
 
-    if not candidates and safe_title:
+    thumb_disabled = str(custom_thumb or "").strip().lower() in {"off", "__off__", "without"}
+    if not candidates and safe_title and not thumb_disabled:
         from modules.auto_thumb import generate_topic_thumbnail, is_auto_thumb_mode
 
         if is_auto_thumb_mode(custom_thumb):
@@ -922,6 +923,7 @@ async def _sync_group_branding_for_batch(
             raw_path = os.path.join(work_dir, f".chat_photo_raw_{tag}.jpg")
             prep_path = os.path.join(work_dir, f".chat_photo_prep_{tag}.jpg")
             try:
+                photo_blocked = False
                 for src, sig in candidates:
                     try:
                         if os.path.exists(raw_path):
@@ -965,13 +967,40 @@ async def _sync_group_branding_for_batch(
                         LOGGER.info(f"[Group Branding] Updated profile photo for chat {target_cid} (batch={course_id})")
                         break
                     except ChatAdminRequired:
+                        photo_blocked = True
                         LOGGER.warning(f"[Group Branding] Missing can_change_info permission to set photo on chat {target_cid}")
                         break
                     except FloodWait as fw:
+                        photo_blocked = True
                         LOGGER.warning(f"[Group Branding] FloodWait setting photo on chat {target_cid}: {fw.value}s")
                         break
                     except Exception as pe:
                         LOGGER.warning(f"[Group Branding] set_chat_photo failed ({target_cid}): {pe}")
+
+                if not result["photo_updated"] and not photo_blocked and not thumb_disabled and safe_title:
+                    auto_sig = f"{target_cid}|auto:{safe_title}"
+                    if not any(s == auto_sig for _, s in candidates) and not (
+                        prev_cid == str(target_cid) and prev_sig == auto_sig and has_existing_photo
+                    ):
+                        from modules.auto_thumb import generate_topic_thumbnail
+
+                        auto_dir = os.path.join(work_dir, "auto_thumbs")
+                        gen_path = await asyncio.to_thread(
+                            generate_topic_thumbnail,
+                            safe_title,
+                            subject_name=safe_title,
+                            out_dir=auto_dir,
+                        )
+                        if gen_path and os.path.exists(gen_path):
+                            shutil.copyfile(gen_path, raw_path)
+                            if await asyncio.to_thread(_prepare_chat_photo_jpeg, raw_path, prep_path):
+                                try:
+                                    await bot.set_chat_photo(target_cid, photo=prep_path)
+                                    result["photo_updated"] = True
+                                    final_photo_sig = auto_sig
+                                    LOGGER.info(f"[Group Branding] Fallback auto-thumb applied for chat {target_cid} (batch={course_id})")
+                                except Exception as afe:
+                                    LOGGER.warning(f"[Group Branding] Auto-thumb fallback failed ({target_cid}): {afe}")
             finally:
                 for tmp_p in (raw_path, prep_path):
                     try:

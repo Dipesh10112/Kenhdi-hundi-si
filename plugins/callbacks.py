@@ -15,6 +15,7 @@ import re
 import string
 from urllib.parse import urlparse
 from pyrogram import Client, filters
+from pyrogram.errors import QueryIdInvalid
 from config import Config
 from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_contact_button, get_start_menu_keyboard, send_ui_message
@@ -258,6 +259,18 @@ def _get_contact_button() -> KB:
     return get_contact_button()
 
 
+async def _safe_answer(query, *args, **kwargs):
+    """Ignore expired QUERY_ID_INVALID errors when replying to slow callback taps."""
+    try:
+        return await query.answer(*args, **kwargs)
+    except QueryIdInvalid:
+        return None
+    except Exception as e:
+        if "QUERY_ID_INVALID" in str(e).upper():
+            return None
+        raise
+
+
 async def _check_cb_auth(query, client=None) -> bool:
     if not query.from_user:
         return False
@@ -267,7 +280,7 @@ async def _check_cb_auth(query, client=None) -> bool:
 
     cfg = await db_instance.get_shortener_config()
     if cfg.get("enabled"):
-        await query.answer("🔐 Verification required / expired! Please verify again.", show_alert=True)
+        await _safe_answer(query, "🔐 Verification required / expired! Please verify again.", show_alert=True)
         uname = query.from_user.first_name or "User"
         bot_cli = client or getattr(query, "_client", None)
         prompt_text, prompt_kb = await build_verification_prompt(
@@ -298,7 +311,7 @@ async def _check_cb_auth(query, client=None) -> bool:
                 pass
         return False
 
-    await query.answer("🚫 Access Denied! Contact Admin for authorization.", show_alert=True)
+    await _safe_answer(query, "🚫 Access Denied! Contact Admin for authorization.", show_alert=True)
     try:
         await edit_ui_message(
             client,
@@ -480,7 +493,7 @@ def _detect_hosting_info() -> tuple[str, str]:
 async def cb_main_menu(client, query):
     data = query.data
     if data == "close":
-        await query.answer()
+        await _safe_answer(query)
         try:
             await query.message.delete()
         except Exception:
@@ -491,10 +504,10 @@ async def cb_main_menu(client, query):
         return
 
     if data == "stats" and not db_instance.is_admin(query.from_user.id):
-        await query.answer("🚫 Bot Stats sirf Admin ke liye hai!", show_alert=True)
+        await _safe_answer(query, "🚫 Bot Stats sirf Admin ke liye hai!", show_alert=True)
         return
 
-    await query.answer()
+    await _safe_answer(query)
 
     if data == "home":
         is_adm = db_instance.is_admin(query.from_user.id)

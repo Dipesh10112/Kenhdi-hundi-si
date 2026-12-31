@@ -38,6 +38,7 @@ from listener import Client
 from config import Config
 from logger import LOGGER
 from master.database import db_instance
+from modules.appx_master import load_rate_limit_state
 from modules.scheduler import start_daily_schedulers
 from modules.ui_editor import load_and_apply_ui_config
 from upload_appxapis import sync_appxapis_to_db
@@ -258,6 +259,10 @@ async def main():
             await db_instance.ensure_indexes()
         except Exception as idx_err:
             LOGGER.warning(f"Failed to ensure MongoDB indexes on startup: {idx_err}")
+        try:
+            await load_rate_limit_state()
+        except Exception as rl_err:
+            LOGGER.warning(f"Failed to restore rate-limit cooldowns on startup: {rl_err}")
         try:
             await load_and_apply_ui_config()
         except Exception as ui_err:

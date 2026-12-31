@@ -67,6 +67,12 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
         timeout = aiohttp.ClientTimeout(total=25, connect=10)
         raw_bytes = None
         img_accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+        img_host = ""
+        try:
+            from urllib.parse import urlparse as _up
+            img_host = (_up(image_url).hostname or "").strip()
+        except Exception:
+            img_host = ""
         header_attempts = (
             {"User-Agent": "okhttp/4.9.1", "Accept": img_accept},
             {
@@ -78,6 +84,20 @@ async def _download_image_as_jpeg(image_url: str, dest_path: str) -> bool:
                 "Origin": "https://web.classx.co.in",
                 "Referer": "https://web.classx.co.in/",
             },
+            *(
+                (
+                    {
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                        ),
+                        "Accept": "*/*",
+                        "Referer": f"https://{img_host}/",
+                    },
+                )
+                if img_host
+                else ()
+            ),
             {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

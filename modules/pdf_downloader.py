@@ -13,7 +13,15 @@ import aiohttp
 
 from logger import LOGGER
 from master import helper
-from modules.appx_master import RateLimitError, resolve_single_pdf_url
+from modules.appx_master import (
+    RateLimitError,
+    _activate_rate_limit,
+    _format_retry_after,
+    _format_wait_seconds,
+    _get_shared_appx_session,
+    _raise_if_rate_limited,
+    resolve_single_pdf_url,
+)
 from modules.captions import _make_file_bar
 
 ERROR_URL_MARKERS = (
@@ -183,7 +191,8 @@ def _download_pdf_cloudscraper_sync(url: str, pdf_path: str, headers_list: list[
                 req_kwargs["verify"] = False
             with scraper.get(url, **req_kwargs) as resp:
                 if resp.status_code == 429:
-                    return False, "HTTP 429 Too Many Requests from PDF server"
+                    ra = str(resp.headers.get("Retry-After") or "").strip()
+                    return False, f"HTTP 429 Too Many Requests from PDF server" + (f" [Retry-After:{ra}]" if ra else "")
                 if resp.status_code != 200:
                     snippet = ""
                     try:
@@ -211,6 +220,7 @@ def _download_pdf_cloudscraper_sync(url: str, pdf_path: str, headers_list: list[
 
 
 async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, progress_cb=None) -> tuple[bool, str]:
+    _raise_if_rate_limited(url)
     os.makedirs(os.path.dirname(pdf_path), exist_ok=True)
     header_profiles = _build_pdf_header_profiles(url_data)
 
@@ -227,7 +237,13 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
             for headers in header_profiles:
                 async with session.get(url, headers=headers, allow_redirects=True) as resp:
                     if resp.status == 429:
-                        raise RateLimitError("HTTP 429 Too Many Requests from PDF server")
+                        retry_raw = resp.headers.get("Retry-After", "")
+                        wait_note = _format_retry_after(retry_raw)
+                        cooldown_s = _activate_rate_limit(retry_raw, source=url)
+                        raise RateLimitError(
+                            f"HTTP 429 Too Many Requests from PDF server ({wait_note}). "
+                            f"Cooldown active for {_format_wait_seconds(cooldown_s)}."
+                        )
                     if resp.status != 200:
                         last_err = f"HTTP {resp.status} from PDF server"
                         continue
@@ -278,7 +294,14 @@ async def _download_pdf_with_headers(url: str, pdf_path: str, url_data: dict, pr
             if ok_cs:
                 return True, ""
             if "429" in err_cs:
-                raise RateLimitError(err_cs)
+                m_ra = re.search(r"\[Retry-After:([^\]]+)\]", err_cs)
+                retry_raw = m_ra.group(1).strip() if m_ra else ""
+                wait_note = _format_retry_after(retry_raw)
+                cooldown_s = _activate_rate_limit(retry_raw, source=url)
+                raise RateLimitError(
+                    f"HTTP 429 Too Many Requests from PDF server ({wait_note}). "
+                    f"Cooldown active for {_format_wait_seconds(cooldown_s)}."
+                )
             last_err = err_cs or last_err
 
         return False, last_err
@@ -314,7 +337,8 @@ async def _refresh_pdf_url(url_data: dict) -> str:
         "User-Agent": "okhttp/4.9.1",
     }
     try:
-        async with aiohttp.ClientSession() as session:
+        session = await _get_shared_appx_session()
+        if True:
             refreshed, new_cookie = await resolve_single_pdf_url(
                 session, api_base, batch_id, headers, url_data
             )

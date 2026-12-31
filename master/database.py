@@ -1146,6 +1146,43 @@ class Database:
             upsert=True,
         )
 
+    async def get_rate_limit_state(self) -> dict[str, float]:
+        """Load unexpired per-host 429 cooldown timestamps from MongoDB."""
+        doc = await self.settings.find_one({"_id": "rate_limit_hosts"})
+        raw = doc.get("hosts") if isinstance(doc, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        now = time.time()
+        out: dict[str, float] = {}
+        for host, until in raw.items():
+            try:
+                u = float(until)
+            except (TypeError, ValueError):
+                continue
+            h = str(host or "").strip().lower()
+            if h and u > now:
+                out[h] = u
+        return out
+
+    async def save_rate_limit_state(self, host_until_map: dict[str, float]):
+        """Persist active per-host 429 cooldown timestamps in MongoDB."""
+        now = time.time()
+        clean = {
+            str(h).strip().lower(): float(u)
+            for h, u in (host_until_map or {}).items()
+            if str(h or "").strip() and float(u or 0.0) > now
+        }
+        await self.settings.update_one(
+            {"_id": "rate_limit_hosts"},
+            {
+                "$set": {
+                    "hosts": clean,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+
 
 db_uri = (
     getattr(Config, "MONGO_URI", None)

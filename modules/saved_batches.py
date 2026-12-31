@@ -13,6 +13,7 @@ import base64
 import hashlib
 import html
 import json
+import re
 from functools import wraps
 
 from constant import msg
@@ -70,8 +71,21 @@ def back_close_keyboard() -> KM:
     return KM([[KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)]])
 
 
-async def _show_cooldown_on_callback(client, query, title: str = "⏳ RATE LIMIT COOLDOWN ACTIVE"):
-    text = rate_limit_cooldown_text(title)
+def _extract_host_from_rl_error(err, fallback_host: str = "") -> str:
+    txt = str(err or "")
+    m_url = re.search(r"https?://([^\s/:?#]+)", txt)
+    if m_url:
+        return m_url.group(1).lower()
+    m_for = re.search(r"cooldown active for ([A-Za-z0-9.\-]+)", txt, re.IGNORECASE)
+    if m_for and "." in m_for.group(1):
+        return m_for.group(1).lower()
+    return str(fallback_host or "").strip()
+
+
+async def _show_cooldown_on_callback(
+    client, query, title: str = "⏳ RATE LIMIT COOLDOWN ACTIVE", url_or_host: str | None = None
+):
+    text = rate_limit_cooldown_text(title, url_or_host=url_or_host)
     try:
         await query.answer("⏳ Rate limit cooldown active — please wait", show_alert=True)
     except Exception:
@@ -91,7 +105,7 @@ def _rate_limit_callback_safe(func):
             return await func(client, query, *args, **kwargs)
         except RateLimitError as rle:
             LOGGER.warning(f"[SavedBatches 429] {func.__name__}: {rle}")
-            await _show_cooldown_on_callback(client, query)
+            await _show_cooldown_on_callback(client, query, url_or_host=_extract_host_from_rl_error(rle))
     return wrapper
 
 
@@ -102,7 +116,11 @@ def _rate_limit_subjects_safe(func):
             return await func(query, client=client, *args, **kwargs)
         except RateLimitError as rle:
             LOGGER.warning(f"[SavedBatches 429] {func.__name__}: {rle}")
-            await _show_cooldown_on_callback(client or getattr(query, "_client", None), query)
+            await _show_cooldown_on_callback(
+                client or getattr(query, "_client", None),
+                query,
+                url_or_host=_extract_host_from_rl_error(rle),
+            )
     return wrapper
 
 
@@ -114,13 +132,20 @@ def _rate_limit_message_safe(func):
         except RateLimitError as rle:
             LOGGER.warning(f"[SavedBatches 429] {func.__name__}: {rle}")
             try:
-                await message.reply_text(rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE"))
+                await message.reply_text(
+                    rate_limit_cooldown_text(
+                        "⏳ RATE LIMIT COOLDOWN ACTIVE",
+                        url_or_host=_extract_host_from_rl_error(rle),
+                    )
+                )
             except Exception:
                 pass
     return wrapper
 
 
-async def _run_batch_task_safe(coro, client=None, message=None, prefer_edit: bool = False):
+async def _run_batch_task_safe(
+    coro, client=None, message=None, prefer_edit: bool = False, url_or_host: str = ""
+):
     """Run a background batch/prompt task and surface 429 cooldown failures in UI."""
     try:
         result = await coro
@@ -129,7 +154,8 @@ async def _run_batch_task_safe(coro, client=None, message=None, prefer_edit: boo
         return result
     except RateLimitError as rle:
         LOGGER.warning(f"[SavedBatches 429] Background task paused: {rle}")
-        text = rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE")
+        target_host = _extract_host_from_rl_error(rle, fallback_host=url_or_host)
+        text = rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE", url_or_host=target_host)
         if message is not None:
             try:
                 if prefer_edit and client is not None:
@@ -648,7 +674,10 @@ def _track_subj_grp_prompt(chat_id: int, coro, client=None, message=None) -> asy
             await coro
         except RateLimitError as rle:
             LOGGER.warning(f"[SavedBatches 429] Subject group prompt paused: {rle}")
-            text = rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE")
+            text = rate_limit_cooldown_text(
+                "⏳ RATE LIMIT COOLDOWN ACTIVE",
+                url_or_host=_extract_host_from_rl_error(rle),
+            )
             if message is not None:
                 try:
                     await edit_ui_message(client, message, text)
@@ -1782,6 +1811,7 @@ async def handle_batch_manager(client, query):
                     client=client,
                     message=query.message,
                     prefer_edit=True,
+                    url_or_host=api_base,
                 )
             )
 
@@ -2251,6 +2281,7 @@ async def handle_reupload_command(client, message):
             ),
             client=client,
             message=message,
+            url_or_host=api_base,
         )
     )
 

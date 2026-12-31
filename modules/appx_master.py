@@ -68,11 +68,54 @@ _WORKING_FOLDER_EP_CACHE: dict[tuple[str, str], tuple[str, int]] = {}
 _WORKING_CLASS_SUFFIX_CACHE: dict[tuple[str, str], str] = {}
 _WORKING_SUBTOPIC_EP_CACHE: dict[tuple[str, str], int] = {}
 _WORKING_VID_FWC_CACHE: dict[tuple[str, str], int] = {}
-RATE_LIMIT_DEFAULT_COOLDOWN = 3600.0
+def _env_float_clamped(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        val = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return min(max(val, lo), hi)
+
+
+RATE_LIMIT_DEFAULT_COOLDOWN = _env_float_clamped("RATE_LIMIT_DEFAULT_COOLDOWN", 3600.0, 60.0, 86400.0)
 RATE_LIMIT_MAX_COOLDOWN = 86400.0
 # Per-AppX-host 429 cooldowns: blocking one API host must not freeze other apps/hosts.
 _HOST_RATE_LIMIT_UNTIL: dict[str, float] = {}
 _HOST_RATE_LIMIT_SOURCE: dict[str, str] = {}
+
+
+async def load_rate_limit_state():
+    """Restore active per-host 429 cooldowns from MongoDB after restart/deploy."""
+    try:
+        saved = await db_instance.get_rate_limit_state()
+    except Exception as e:
+        LOGGER.warning(f"[RateLimit] Could not load persisted cooldowns: {e}")
+        return 0
+    now = time.time()
+    loaded = 0
+    for host, until in saved.items():
+        if until > now and until > _HOST_RATE_LIMIT_UNTIL.get(host, 0.0):
+            _HOST_RATE_LIMIT_UNTIL[host] = until
+            loaded += 1
+    if loaded:
+        LOGGER.info(f"[RateLimit] Restored {loaded} active host cooldown(s) from MongoDB")
+    return loaded
+
+
+def _schedule_persist_rate_limits():
+    """Best-effort async write of active per-host cooldowns so restarts keep them."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    snapshot = dict(_HOST_RATE_LIMIT_UNTIL)
+
+    async def _write():
+        try:
+            await db_instance.save_rate_limit_state(snapshot)
+        except Exception as e:
+            LOGGER.warning(f"[RateLimit] Could not persist cooldowns: {e}")
+
+    loop.create_task(_write())
 
 
 def _rate_limit_host(url_or_host: str) -> str:
@@ -245,6 +288,7 @@ def _activate_rate_limit(retry_after_raw: str = "", source: str = "") -> float:
     if until > _HOST_RATE_LIMIT_UNTIL.get(host, 0.0):
         _HOST_RATE_LIMIT_UNTIL[host] = until
         _HOST_RATE_LIMIT_SOURCE[host] = str(source or "")[:180]
+        _schedule_persist_rate_limits()
     remaining = rate_limit_remaining(source) if host != "*" else rate_limit_remaining()
     LOGGER.error(
         f"[RateLimit] Host cooldown {host} active for {_format_wait_seconds(remaining)} "
@@ -417,7 +461,7 @@ async def fetch(session, url, headers):
         sem = INTERACTIVE_SEMAPHORE if is_fast else REQUEST_SEMAPHORE
         url_low = str(url or "").lower()
         if is_fast:
-            min_gap = 0.35
+            min_gap = 0.65
         elif "fetchvideodetailsbyid" in url_low:
             min_gap = 1.8
         else:
@@ -2548,12 +2592,16 @@ async def _fetch_subtopics_or_concepts(session, api_base, batch_id, subject_id, 
     ckey = (api_base.rstrip("/"), str(batch_id))
     cached_idx = _WORKING_SUBTOPIC_EP_CACHE.get(ckey)
     order = (cached_idx, 1 - cached_idx) if cached_idx in (0, 1) else (0, 1)
-    for ep_idx in order:
-        res = await fetch(session, endpoints[ep_idx], headers)
-        data = res.get("data", []) if isinstance(res, dict) else []
-        if isinstance(data, list) and len(data) > 0:
-            _WORKING_SUBTOPIC_EP_CACHE[ckey] = ep_idx
-            return _sort_bottom_to_top(data)
+    sup_tok = _SUPPRESS_404_LOG.set(True)
+    try:
+        for ep_idx in order:
+            res = await fetch(session, endpoints[ep_idx], headers)
+            data = res.get("data", []) if isinstance(res, dict) else []
+            if isinstance(data, list) and len(data) > 0:
+                _WORKING_SUBTOPIC_EP_CACHE[ckey] = ep_idx
+                return _sort_bottom_to_top(data)
+    finally:
+        _SUPPRESS_404_LOG.reset(sup_tok)
     return []
 
 
