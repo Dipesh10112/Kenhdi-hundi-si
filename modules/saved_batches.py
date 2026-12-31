@@ -13,17 +13,22 @@ import base64
 import hashlib
 import html
 import json
+from functools import wraps
 
 from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_ui_btn, send_ui_message
 from listener import ListenerCancelled
+from logger import LOGGER
 from master.database import db_instance
 from modules.appx_master import (
+    RateLimitError,
     _is_path_prefix,
     _join_folder_path,
     _norm_path_key,
     fetch_batch_folder_level,
     fetch_batch_subjects,
+    rate_limit_cooldown_text,
+    rate_limit_remaining,
 )
 from modules.captions import (
     _format_item_captions,
@@ -63,6 +68,76 @@ def back_close_keyboard() -> KM:
     h_txt, h_st = get_ui_btn("home", "🏠 Home", "primary")
     c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     return KM([[KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)]])
+
+
+async def _show_cooldown_on_callback(client, query, title: str = "⏳ RATE LIMIT COOLDOWN ACTIVE"):
+    text = rate_limit_cooldown_text(title)
+    try:
+        await query.answer("⏳ Rate limit cooldown active — please wait", show_alert=True)
+    except Exception:
+        pass
+    msg_obj = getattr(query, "message", None)
+    if msg_obj:
+        try:
+            await edit_ui_message(client or getattr(query, "_client", None), msg_obj, text)
+        except Exception:
+            pass
+
+
+def _rate_limit_callback_safe(func):
+    @wraps(func)
+    async def wrapper(client, query, *args, **kwargs):
+        try:
+            return await func(client, query, *args, **kwargs)
+        except RateLimitError as rle:
+            LOGGER.warning(f"[SavedBatches 429] {func.__name__}: {rle}")
+            await _show_cooldown_on_callback(client, query)
+    return wrapper
+
+
+def _rate_limit_subjects_safe(func):
+    @wraps(func)
+    async def wrapper(query, client=None, *args, **kwargs):
+        try:
+            return await func(query, client=client, *args, **kwargs)
+        except RateLimitError as rle:
+            LOGGER.warning(f"[SavedBatches 429] {func.__name__}: {rle}")
+            await _show_cooldown_on_callback(client or getattr(query, "_client", None), query)
+    return wrapper
+
+
+def _rate_limit_message_safe(func):
+    @wraps(func)
+    async def wrapper(client, message, *args, **kwargs):
+        try:
+            return await func(client, message, *args, **kwargs)
+        except RateLimitError as rle:
+            LOGGER.warning(f"[SavedBatches 429] {func.__name__}: {rle}")
+            try:
+                await message.reply_text(rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE"))
+            except Exception:
+                pass
+    return wrapper
+
+
+async def _run_batch_task_safe(coro, client=None, message=None):
+    """Run a background batch/prompt task and surface 429 cooldown failures in UI."""
+    try:
+        result = await coro
+        if isinstance(result, dict) and result.get("rate_limited"):
+            raise RateLimitError(str(result["rate_limited"]))
+        return result
+    except RateLimitError as rle:
+        LOGGER.warning(f"[SavedBatches 429] Background task paused: {rle}")
+        text = rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE")
+        if message is not None:
+            try:
+                if hasattr(message, "reply_text"):
+                    await message.reply_text(text)
+                else:
+                    await edit_ui_message(client, message, text)
+            except Exception:
+                pass
 
 
 def can_view_batch(user_id: int, batch_doc: dict | None) -> bool:
@@ -555,11 +630,29 @@ def _cancel_subj_grp_prompt(chat_id: int):
         task.cancel()
 
 
-def _track_subj_grp_prompt(chat_id: int, coro) -> asyncio.Task:
+def _track_subj_grp_prompt(chat_id: int, coro, client=None, message=None) -> asyncio.Task:
     """Start a tracked Subject Group prompt, cancelling any prior one in chat_id."""
     cid_key = int(chat_id)
     _cancel_subj_grp_prompt(cid_key)
-    task = asyncio.create_task(coro)
+
+    async def _runner():
+        try:
+            await coro
+        except RateLimitError as rle:
+            LOGGER.warning(f"[SavedBatches 429] Subject group prompt paused: {rle}")
+            text = rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE")
+            if message is not None:
+                try:
+                    await edit_ui_message(client, message, text)
+                except Exception:
+                    pass
+            elif client is not None:
+                try:
+                    await client.send_message(cid_key, text)
+                except Exception:
+                    pass
+
+    task = asyncio.create_task(_runner())
     _ACTIVE_SUBJ_GRP_PROMPTS[cid_key] = task
 
     def _cleanup(done_task: asyncio.Task):
@@ -925,6 +1018,7 @@ async def prompt_manual_subject_group(client, message, uid: int, cid: str, defau
     )
 
 
+@_rate_limit_callback_safe
 async def handle_subject_groups_callback(client, query):
     """Handle subj_grp:* inline callbacks (select, paginate, refresh)."""
     parts = str(query.data or "").split(":")
@@ -1095,7 +1189,7 @@ async def handle_subject_groups_callback(client, query):
             f"Default batch group par wapas karne ke liye <code>default</code> bhejein <i>(120s timeout, <code>/cancel</code> to abort)</i>:",
             reply_markup=KM(prompt_rows),
         )
-        _track_subj_grp_prompt(query.message.chat.id, prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")))
+        _track_subj_grp_prompt(query.message.chat.id, prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")), client=client, message=query.message)
         return
 
     if sub_action == "s" and len(parts) >= 5 and parts[2].isdigit():
@@ -1122,7 +1216,7 @@ async def handle_subject_groups_callback(client, query):
                 f"Default batch group par wapas karne ke liye <code>default</code> bhejein <i>(120s timeout, <code>/cancel</code> to abort)</i>:",
                 reply_markup=KM(prompt_rows),
             )
-            _track_subj_grp_prompt(query.message.chat.id, prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")))
+            _track_subj_grp_prompt(query.message.chat.id, prompt_subject_group_id(client, query.message, uid, cid, target_subject, b.get("group_id")), client=client, message=query.message)
             return
         await query.answer("⚠️ List outdated — refreshing...", show_alert=False)
         level = await get_or_fetch_batch_folder_level(uid, cid, b, folder_path=cur_path, force_refresh=True)
@@ -1249,6 +1343,7 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
 # ==========================================
 # 3. INLINE CALLBACK HANDLERS
 # ==========================================
+@_rate_limit_callback_safe
 async def handle_batch_manager(client, query):
     """Handle show_batch_list, manage_batch:<cid>, confirm_del:<cid>, and batch_action:<act>:<cid>."""
     data = query.data
@@ -1510,7 +1605,13 @@ async def handle_batch_manager(client, query):
                 f"Send numbers (e.g. <code>1,3</code>), comma-separated names, or <code>all</code> <i>(120s timeout)</i>:",
                 reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subjects:{cid}", style="danger")]]),
             )
-            asyncio.create_task(prompt_custom_subjects(client, query.message, uid, cid, subject_names))
+            asyncio.create_task(
+                _run_batch_task_safe(
+                    prompt_custom_subjects(client, query.message, uid, cid, subject_names),
+                    client=client,
+                    message=query.message,
+                )
+            )
             return
 
         if action == "subj_groups":
@@ -1545,7 +1646,7 @@ async def handle_batch_manager(client, query):
                 f"<i>Bot ko target group me pehle Admin banayein (120s timeout, <code>/cancel</code> to abort).</i>",
                 reply_markup=KM([[KB("🔙 Cancel", callback_data=f"batch_action:subj_groups:{cid}", style="danger")]]),
             )
-            _track_subj_grp_prompt(query.message.chat.id, prompt_manual_subject_group(client, query.message, uid, cid, b.get("group_id")))
+            _track_subj_grp_prompt(query.message.chat.id, prompt_manual_subject_group(client, query.message, uid, cid, b.get("group_id")), client=client, message=query.message)
             return
 
         if action == "credit":
@@ -1638,6 +1739,14 @@ async def handle_batch_manager(client, query):
                     f"<blockquote><b>⚠️ ALREADY RUNNING</b>\nBatch <code>{cid}</code> is currently active.</blockquote>",
                 )
                 return
+            if rate_limit_remaining() > 0:
+                await edit_ui_message(
+                    client,
+                    query.message,
+                    rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE"),
+                    reply_markup=back_close_keyboard(),
+                )
+                return
 
             api_base = b.get("api", "")
             token = b.get("token", "").replace("Bearer ", "").strip()
@@ -1653,13 +1762,17 @@ async def handle_batch_manager(client, query):
                 reply_markup=back_close_keyboard(),
             )
             asyncio.create_task(
-                start_live_stream_batch(
-                    bot=client,
-                    course_id=b["course_id"],
-                    api_base=api_base,
-                    token=token,
-                    userid=userid,
-                    force_reupload=force_reup,
+                _run_batch_task_safe(
+                    start_live_stream_batch(
+                        bot=client,
+                        course_id=b["course_id"],
+                        api_base=api_base,
+                        token=token,
+                        userid=userid,
+                        force_reupload=force_reup,
+                    ),
+                    client=client,
+                    message=query.message,
                 )
             )
 
@@ -1757,6 +1870,7 @@ async def handle_set_schedule(client, query):
     )
 
 
+@_rate_limit_subjects_safe
 async def handle_set_subjects(query, client=None):
     """Handle set_subj:* inline toggles, pagination, reset & live refresh."""
     if query.data == "noop_subj":
@@ -2036,6 +2150,7 @@ async def handle_cleandups_command(client, message):
     )
 
 
+@_rate_limit_message_safe
 async def handle_reupload_command(client, message):
     """Handle /reupload [batch_id] [new_group_id] for saved batches."""
     uid = message.from_user.id
@@ -2075,6 +2190,9 @@ async def handle_reupload_command(client, message):
     if not can_view_batch(uid, batch_doc):
         await message.reply_text(f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{cid}</code> is not in your saved batches.</blockquote>")
         return
+    if rate_limit_remaining() > 0:
+        await message.reply_text(rate_limit_cooldown_text("⏳ RATE LIMIT COOLDOWN ACTIVE"))
+        return
 
     query_ids = [cid, int(cid)] if cid.isdigit() else [cid]
     if new_group_id and new_group_id.lstrip("-").isdigit():
@@ -2111,13 +2229,17 @@ async def handle_reupload_command(client, message):
     )
 
     asyncio.create_task(
-        start_live_stream_batch(
-            bot=client,
-            course_id=batch_doc["course_id"],
-            api_base=api_base,
-            token=token,
-            userid=userid,
-            force_reupload=True,
+        _run_batch_task_safe(
+            start_live_stream_batch(
+                bot=client,
+                course_id=batch_doc["course_id"],
+                api_base=api_base,
+                token=token,
+                userid=userid,
+                force_reupload=True,
+            ),
+            client=client,
+            message=message,
         )
     )
 

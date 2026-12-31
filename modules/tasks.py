@@ -26,6 +26,9 @@ from modules.appx_master import (
     resolve_single_video_url,
     fetch_batch_thumbnail,
     RateLimitError,
+    rate_limit_remaining,
+    rate_limit_wait_label,
+    rate_limit_cooldown_text,
 )
 
 from modules import captions as _captions_mod
@@ -496,12 +499,8 @@ async def process_single_item(
                     await progress_cb(f"🔄 <b>Invalid URL, Auto-Retrying ({attempt}/{max_retries}) in {backoff_s}s...</b>")
                 await asyncio.sleep(backoff_s)
                 if file_type == "video" and not url_refreshed_once:
-                    try:
-                        url_data["url"] = await _refresh_video_url(url_data)
-                        url_refreshed_once = True
-                    except RateLimitError:
-                        fail_reason = "Rate Limit (429) during URL refresh"
-                        break
+                    url_data["url"] = await _refresh_video_url(url_data)
+                    url_refreshed_once = True
                 continue
             counters["failed"] += 1
             await _notify_failed_file(
@@ -754,6 +753,8 @@ async def process_single_item(
                 else:
                     detail = str(dl_err_meta.get("error") or "").strip()
                     fail_reason = detail if detail else "download_video returned empty or missing file"
+            except RateLimitError:
+                raise
             except Exception as ve:
                 fail_reason = f"{type(ve).__name__}: {ve}"
                 if "429" in fail_reason or "Too Many Requests" in fail_reason:
@@ -765,27 +766,19 @@ async def process_single_item(
                     await progress_cb(f"🔄 <b>Auto-Retrying Video ({attempt}/{max_retries}) in {backoff_s}s...</b>")
                 await asyncio.sleep(backoff_s)
                 if not url_refreshed_once:
-                    try:
-                        url_data["url"] = await _refresh_video_url(url_data)
-                        url_refreshed_once = True
-                    except RateLimitError:
-                        fail_reason = "Rate Limit (429) during URL refresh"
-                        break
+                    url_data["url"] = await _refresh_video_url(url_data)
+                    url_refreshed_once = True
                 continue
 
         # 2. PDF UPLOAD
         elif file_type == "pdf":
             pdf_path = os.path.join(save_dir, f"{name}.pdf")
             if not url_refreshed_once and _is_signed_url_expired(primary_url):
-                try:
-                    fresh_pdf = await _refresh_pdf_url(url_data)
-                    if fresh_pdf:
-                        url_data["url"] = fresh_pdf
-                        primary_url = fresh_pdf.split("||")[0].strip()
-                    url_refreshed_once = True
-                except RateLimitError:
-                    fail_reason = "Rate Limit (429) during PDF URL refresh"
-                    break
+                fresh_pdf = await _refresh_pdf_url(url_data)
+                if fresh_pdf:
+                    url_data["url"] = fresh_pdf
+                    primary_url = fresh_pdf.split("||")[0].strip()
+                url_refreshed_once = True
             if progress_cb:
                 retry_tag = f" (Retry {attempt - 1}/{max_retries})" if attempt > 1 else ""
                 await progress_cb(f"⬇️ <b>PDF{retry_tag}:</b> [{_make_file_bar(0)}] <b>0.0%</b>")
@@ -839,8 +832,7 @@ async def process_single_item(
                 else:
                     fail_reason = err_msg or "PDF link invalid or empty file"
             except RateLimitError:
-                fail_reason = "Rate Limit (429) from PDF server"
-                break
+                raise
             except Exception as e:
                 fail_reason = f"{type(e).__name__}: {e}"
                 LOGGER.error(f"PDF upload error ({name}): {e}")
@@ -857,12 +849,8 @@ async def process_single_item(
                     await progress_cb(f"🔄 <b>Auto-Retrying PDF ({attempt}/{max_retries}) in {backoff_s}s...</b>")
                 await asyncio.sleep(backoff_s)
                 if not url_refreshed_once:
-                    try:
-                        url_data["url"] = await _refresh_pdf_url(url_data)
-                        url_refreshed_once = True
-                    except RateLimitError:
-                        fail_reason = "Rate Limit (429) during PDF URL refresh"
-                        break
+                    url_data["url"] = await _refresh_pdf_url(url_data)
+                    url_refreshed_once = True
                 continue
 
         # 3. QUIZ HTML UPLOAD
@@ -919,6 +907,8 @@ async def process_single_item(
                 counters["pdf"] += 1
                 await asyncio.sleep(0.8)
                 return True
+            except RateLimitError:
+                raise
             except Exception as qe:
                 fail_reason = f"{type(qe).__name__}: {qe}"
                 LOGGER.error(f"Quiz HTML upload error ({name}): {qe}")
@@ -1001,7 +991,17 @@ async def start_live_stream_batch(
     start_time = time.time()
 
     if not batch_thumb and api_base and token:
-        batch_thumb = await fetch_batch_thumbnail(api_base, course_id, token, userid=str(userid or ""))
+        try:
+            batch_thumb = await fetch_batch_thumbnail(api_base, course_id, token, userid=str(userid or ""))
+        except RateLimitError as rle:
+            LOGGER.warning(f"[Pre-scan 429] Thumbnail fetch paused for batch {course_id}: {rle}")
+            cooldown_msg = rate_limit_cooldown_text("🛑 RATE LIMIT (429) — PAUSED SAFELY")
+            if status_msg:
+                try:
+                    await edit_progress_card(status_msg, cooldown_msg)
+                except Exception:
+                    pass
+            return {"rate_limited": str(rle), "stopped": False, "video": 0, "pdf": 0, "failed": 0}
         if batch_thumb:
             await db_instance.update_batch_thumb(course_id, batch_thumb)
 
@@ -1076,6 +1076,8 @@ async def start_live_stream_batch(
                             fid_to_title[(c_str, tfid)] = tname
                 url_map: dict[tuple[str, str], str] = {}
                 title_map: dict[tuple[str, str, str], str] = {}
+                title_any_map: dict[tuple[str, str], str] = {}
+                title_any_conflicts: set[tuple[str, str]] = set()
                 for doc in all_up:
                     c_str = str(doc.get("chat_id") or "").strip()
                     uk = str(doc.get("url_key") or "").strip()
@@ -1084,13 +1086,27 @@ async def start_live_stream_batch(
                     if not (c_str and uk):
                         continue
                     url_map[(c_str, uk)] = uk
-                    tname_low = fid_to_title.get((c_str, fid), "")
-                    if tname_low and tk.startswith("video:"):
-                        title_map[(c_str, tname_low, tk)] = uk
-                if url_map or title_map:
-                    stats["_uploaded_video_map"] = {"url": url_map, "title": title_map}
+                    if tk.startswith("video:"):
+                        title_any_key = (c_str, tk)
+                        prev_uk = title_any_map.get(title_any_key)
+                        if prev_uk and prev_uk != uk:
+                            title_any_conflicts.add(title_any_key)
+                        else:
+                            title_any_map[title_any_key] = uk
+                        tname_low = fid_to_title.get((c_str, fid), "")
+                        if tname_low:
+                            title_map[(c_str, tname_low, tk)] = uk
+                for conflict_key in title_any_conflicts:
+                    title_any_map.pop(conflict_key, None)
+                if url_map or title_map or title_any_map:
+                    stats["_uploaded_video_map"] = {
+                        "url": url_map,
+                        "title": title_map,
+                        "title_any": title_any_map,
+                    }
                     LOGGER.info(
-                        f"[Scan Cache] Preloaded {len(url_map)} URL(s), {len(title_map)} video title key(s) for batch {course_id}"
+                        f"[Scan Cache] Preloaded {len(url_map)} URL(s), {len(title_map)} topic title key(s), "
+                        f"{len(title_any_map)} fallback title key(s) for batch {course_id}"
                     )
         except Exception as cache_err:
             LOGGER.warning(f"[Scan Cache] Could not preload uploaded_files for {course_id}: {cache_err}")
@@ -1198,18 +1214,20 @@ async def start_live_stream_batch(
                 userid,
                 queue,
                 stats,
-                stop_check=lambda: is_batch_stopped(batch_key),
+                stop_check=lambda: is_batch_stopped(batch_key) or bool(stats.get("rate_limited")),
                 selected_subjects=selected_subjects,
                 resolution=resolution,
                 subject_groups=subject_groups_data,
             )
         except RateLimitError as rle:
+            stats["rate_limited"] = str(rle)
             err_card = (
                 f"<blockquote><b>🛑 RATE LIMIT (429) — PAUSED SAFELY</b></blockquote>\n\n"
                 f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
                 f"⚠️ <b>Reason:</b> {html.escape(str(rle))}\n"
+                f"⏳ <b>Retry in:</b> <code>{html.escape(rate_limit_wait_label())}</code>\n"
                 f"✅ <b>Saved:</b> <code>{counters['video']}</code> Videos • <code>{counters['pdf']}</code> PDFs/Quizzes</blockquote>\n\n"
-                f"💡 <i>Wait ~1 hour, then tap <b>▶️ Resume</b> in My Batches.</i>"
+                f"💡 <i>Cooldown ke baad tap <b>▶️ Resume</b> in My Batches.</i>"
             )
             for target_msg in (status_msg, live_state.get("topic_status_msg")):
                 if target_msg:
@@ -1415,6 +1433,23 @@ async def start_live_stream_batch(
             LOGGER.info(f"[Auto-Dedup Scan] Batch={course_id} | Removed {removed} duplicate copy(s)")
         return removed
 
+    async def _drain_queue_after_pause():
+        """Drain queued items after a pause so the producer can never block on queue.put()."""
+        drained_guard = 0
+        while drained_guard < 200:
+            drained_guard += 1
+            try:
+                drained = await asyncio.wait_for(queue.get(), timeout=0.75)
+            except asyncio.TimeoutError:
+                if stats.get("scan_done") and queue.empty():
+                    break
+                continue
+            try:
+                if drained is None:
+                    break
+            finally:
+                queue.task_done()
+
     async def consumer():
         nonlocal status_msg
         await _auto_cleanup_batch_duplicates()
@@ -1428,6 +1463,10 @@ async def start_live_stream_batch(
                 if is_batch_stopped(batch_key):
                     stats["stopped"] = True
                 queue.task_done()
+                break
+            if stats.get("rate_limited"):
+                queue.task_done()
+                await _drain_queue_after_pause()
                 break
 
             latest_doc = await db_instance.get_batch(course_id) or data
@@ -1658,6 +1697,7 @@ async def start_live_stream_batch(
                     first_msg_id=ex_gmid if (ex_gmid > 0 and ex_fid == topic_scope_id) else 0,
                 )
 
+            rate_limit_hit = None
             try:
                 if not already_done:
                     if item.get("_needs_url_resolve"):
@@ -1686,10 +1726,32 @@ async def start_live_stream_batch(
                         scheduled_posted_keys=scheduled_posted_keys,
                         batch_thumb=batch_thumb,
                     )
+            except RateLimitError as rle:
+                rate_limit_hit = rle
+                stats["rate_limited"] = str(rle)
+                LOGGER.warning(f"[Consumer 429] Batch={course_id} paused: {rle}")
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")
             finally:
                 queue.task_done()
+
+            if rate_limit_hit is not None:
+                await _drain_queue_after_pause()
+                pause_card = (
+                    f"<blockquote><b>🛑 RATE LIMIT (429) — PAUSED SAFELY</b></blockquote>\n\n"
+                    f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                    f"⚠️ <b>Reason:</b> {html.escape(str(rate_limit_hit))}\n"
+                    f"⏳ <b>Retry in:</b> <code>{html.escape(rate_limit_wait_label())}</code>\n"
+                    f"✅ <b>Saved:</b> <code>{counters['video']}</code> Videos • <code>{counters['pdf']}</code> PDFs/Quizzes</blockquote>\n\n"
+                    f"💡 <i>Cooldown khatam hone ke baad My Batches se <b>▶️ Resume</b> karein.</i>"
+                )
+                for target_msg in (status_msg, live_state.get("topic_status_msg")):
+                    if target_msg:
+                        try:
+                            await edit_progress_card(target_msg, pause_card)
+                        except Exception:
+                            pass
+                break
 
             if is_batch_stopped(batch_key):
                 stats["stopped"] = True
@@ -1771,20 +1833,27 @@ async def start_live_stream_batch(
     runner_task = asyncio.gather(producer(), consumer())
     if batch_key in ACTIVE_BATCHES:
         ACTIVE_BATCHES[batch_key]["runner_task"] = runner_task
+    user_stop_requested = False
     try:
         await runner_task
     except asyncio.CancelledError:
         stats["stopped"] = True
+        user_stop_requested = True
     finally:
+        user_stop_requested = user_stop_requested or is_batch_stopped(batch_key)
         STOP_FLAGS.pop(batch_key, None)
         ACTIVE_BATCHES.pop(batch_key, None)
 
-    if not stats["rate_limited"] or stats.get("stopped"):
+    paused_by_rate_limit = bool(stats.get("rate_limited")) and not user_stop_requested
+    if not paused_by_rate_limit:
         await _safe_delete_message(live_state.get("topic_status_msg"))
         live_state["topic_status_msg"] = None
         await _cleanup_message_list(ephemeral_msgs)
 
-    if stats.get("stopped"):
+    if paused_by_rate_limit:
+        # Keep the pause card visible; status stays resumable from My Batches.
+        pass
+    elif user_stop_requested:
         await db_instance.save_batch_status(user_id, course_id, "stopped")
     elif not stats["rate_limited"]:
         final_status = "partial_failed" if (counters["failed"] > 0 and not force_reupload) else "completed"
@@ -1943,25 +2012,54 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
             save_dir=save_dir,
         )
 
+    rate_limit_hit = None
     try:
         for item in all_data:
             if is_batch_stopped(batch_key):
                 break
             counters["processed"] += 1
             item["caption_style"] = str(data.get("caption_style") or "1")
-            await process_single_item(
-                bot,
-                course_id,
-                course_name,
-                item,
-                save_dir,
-                credit,
-                thumb,
-                chat_id,
-                counters,
-                max_retries=DEFAULT_MAX_RETRIES,
-                batch_thumb=batch_thumb,
-            )
+            try:
+                await process_single_item(
+                    bot,
+                    course_id,
+                    course_name,
+                    item,
+                    save_dir,
+                    credit,
+                    thumb,
+                    chat_id,
+                    counters,
+                    max_retries=DEFAULT_MAX_RETRIES,
+                    batch_thumb=batch_thumb,
+                )
+            except RateLimitError as rle:
+                rate_limit_hit = rle
+                LOGGER.warning(f"[Batch Upload 429] course={course_id} paused: {rle}")
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as pe:
+                LOGGER.error(f"[Batch Upload Item Error] course={course_id}: {pe}")
     finally:
         STOP_FLAGS.pop(batch_key, None)
         ACTIVE_BATCHES.pop(batch_key, None)
+
+    if rate_limit_hit is not None:
+        cooldown_msg = rate_limit_cooldown_text("🛑 RATE LIMIT (429) — PAUSED SAFELY")
+        for target_msg in (status_msg,):
+            if target_msg:
+                try:
+                    await edit_progress_card(target_msg, cooldown_msg)
+                except Exception:
+                    pass
+        try:
+            if chat_id:
+                await bot.send_message(
+                    int(chat_id),
+                    f"{cooldown_msg}\n\n"
+                    f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
+                    f"✅ <b>Saved:</b> <code>{counters['video']}</code> Videos • <code>{counters['pdf']}</code> PDFs/Quizzes</blockquote>",
+                )
+        except Exception:
+            pass

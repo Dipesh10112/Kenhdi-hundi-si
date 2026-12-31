@@ -6,8 +6,10 @@ multi-endpoint question retrieval, and course-level quiz/test scanning.
 import asyncio
 import base64
 import json
+import os
 import re
 import sys
+import time
 
 from logger import LOGGER
 from modules.quiz_html import build_quiz_html_content
@@ -47,7 +49,173 @@ QUIZ_JSON_URL_KEYS = (
 
 
 _QUIZ_ENDPOINT_CACHE: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
+_QUIZ_LIST_ENDPOINT_CACHE: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
 _DEAD_QUIZ_PATHS: dict[str, set[str]] = {}
+_QUIZ_EMPTY_EP_CACHE: dict[tuple[str, str, tuple[str, ...]], float] = {}
+_QUIZ_EMPTY_STRIKES: dict[tuple[str, str, tuple[str, ...]], set[tuple[str, ...]]] = {}
+_QUIZ_GLOBAL_EMPTY: dict[tuple[str, str, tuple[str, ...]], float] = {}
+_QUIZ_CACHE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "cache",
+    "quiz_endpoint_cache.json",
+)
+_QUIZ_CACHE_LOADED = False
+_QUIZ_EMPTY_TTL = 3600.0
+_QUIZ_GLOBAL_EMPTY_AFTER = 3
+_MAX_QUIZ_PROBES_PER_FETCH = 28
+
+
+def _load_quiz_caches():
+    """Load known working quiz/list endpoints, dead paths and empty-endpoint TTLs from disk."""
+    global _QUIZ_CACHE_LOADED
+    if _QUIZ_CACHE_LOADED:
+        return
+    _QUIZ_CACHE_LOADED = True
+    try:
+        if not os.path.exists(_QUIZ_CACHE_FILE):
+            return
+        with open(_QUIZ_CACHE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh) or {}
+        for k, v in (data.get("endpoints") or {}).items():
+            if "|" in k and isinstance(v, list) and len(v) == 2:
+                base, kind = k.split("|", 1)
+                _QUIZ_ENDPOINT_CACHE[(base, kind)] = (str(v[0]), tuple(v[1] or ()))
+        for k, v in (data.get("list_endpoints") or {}).items():
+            if "|" in k and isinstance(v, list) and len(v) == 2:
+                base, gkey = k.split("|", 1)
+                _QUIZ_LIST_ENDPOINT_CACHE[(base, gkey)] = (str(v[0]), tuple(v[1] or ()))
+        for base, paths in (data.get("dead_paths") or {}).items():
+            if isinstance(paths, list):
+                _DEAD_QUIZ_PATHS.setdefault(base, set()).update(str(p) for p in paths)
+        now = time.time()
+        for raw_key, exp in (data.get("empty_endpoints") or {}).items():
+            try:
+                if float(exp) <= now:
+                    continue
+                parts = json.loads(raw_key)
+                if isinstance(parts, list) and len(parts) == 3:
+                    _QUIZ_EMPTY_EP_CACHE[(str(parts[0]), str(parts[1]), tuple(parts[2] or ()))] = float(exp)
+            except Exception:
+                continue
+        for raw_key, exp in (data.get("global_empty_endpoints") or {}).items():
+            try:
+                if float(exp) <= now:
+                    continue
+                parts = json.loads(raw_key)
+                if isinstance(parts, list) and len(parts) == 3:
+                    _QUIZ_GLOBAL_EMPTY[(str(parts[0]), str(parts[1]), tuple(parts[2] or ()))] = float(exp)
+            except Exception:
+                continue
+    except Exception as e:
+        LOGGER.warning(f"[Quiz Cache] Load skipped: {e}")
+
+
+def _save_quiz_caches():
+    """Persist endpoint knowledge so restarts/resumes don't repeat speculative probing."""
+    try:
+        os.makedirs(os.path.dirname(_QUIZ_CACHE_FILE), exist_ok=True)
+        now = time.time()
+        data = {
+            "endpoints": {
+                f"{base}|{kind}": [sig[0], list(sig[1])]
+                for (base, kind), sig in _QUIZ_ENDPOINT_CACHE.items()
+                if isinstance(sig, (tuple, list)) and len(sig) == 2
+            },
+            "list_endpoints": {
+                f"{base}|{gkey}": [sig[0], list(sig[1])]
+                for (base, gkey), sig in _QUIZ_LIST_ENDPOINT_CACHE.items()
+                if isinstance(sig, (tuple, list)) and len(sig) == 2
+            },
+            "dead_paths": {base: sorted(paths) for base, paths in _DEAD_QUIZ_PATHS.items() if paths},
+            "empty_endpoints": {
+                json.dumps([base, path, list(keys)]): exp
+                for (base, path, keys), exp in _QUIZ_EMPTY_EP_CACHE.items()
+                if exp > now
+            },
+            "global_empty_endpoints": {
+                json.dumps([base, path, list(keys)]): exp
+                for (base, path, keys), exp in _QUIZ_GLOBAL_EMPTY.items()
+                if exp > now
+            },
+        }
+        tmp_path = _QUIZ_CACHE_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp_path, _QUIZ_CACHE_FILE)
+    except Exception as e:
+        LOGGER.warning(f"[Quiz Cache] Save skipped: {e}")
+
+
+def _endpoint_sig(url: str) -> tuple[str, tuple[str, ...]]:
+    base_u, _, q_u = url.partition("?")
+    p = "/" + base_u.split("/", 3)[-1] if "://" in base_u else base_u
+    keys = tuple(sorted(kv.split("=", 1)[0] for kv in q_u.split("&") if kv))
+    return (p, keys)
+
+
+def _endpoint_full_sig(url: str) -> tuple[str, tuple[str, ...]]:
+    """Path + exact query key=value pairs (resource-specific empty-endpoint cache key)."""
+    base_u, _, q_u = url.partition("?")
+    p = "/" + base_u.split("/", 3)[-1] if "://" in base_u else base_u
+    params = tuple(sorted(kv for kv in q_u.split("&") if kv))
+    return (p, params)
+
+
+def _endpoint_base(url: str) -> str:
+    base_u = url.partition("?")[0]
+    if "://" in base_u:
+        parts = base_u.split("/", 3)
+        return "/".join(parts[:3])
+    return ""
+
+
+def _quiz_endpoint_group_key(base_key: str, url: str) -> tuple[str, str, tuple[str, ...]]:
+    path, keys = _endpoint_sig(url)
+    return (base_key, path, keys)
+
+
+def _quiz_is_empty_skipped(base_key: str, url: str) -> bool:
+    now = time.time()
+    per_key = (base_key, *_endpoint_full_sig(url))
+    if _QUIZ_EMPTY_EP_CACHE.get(per_key, 0.0) > now:
+        return True
+    return _QUIZ_GLOBAL_EMPTY.get(_quiz_endpoint_group_key(base_key, url), 0.0) > now
+
+
+def _quiz_note_endpoint_empty(base_key: str, url: str):
+    _QUIZ_EMPTY_EP_CACHE[(base_key, *_endpoint_full_sig(url))] = time.time() + _QUIZ_EMPTY_TTL
+    gkey = _quiz_endpoint_group_key(base_key, url)
+    _, params = _endpoint_full_sig(url)
+    strikes = _QUIZ_EMPTY_STRIKES.setdefault(gkey, set())
+    strikes.add(params)
+    if len(strikes) >= _QUIZ_GLOBAL_EMPTY_AFTER:
+        _QUIZ_GLOBAL_EMPTY[gkey] = time.time() + _QUIZ_EMPTY_TTL
+        _save_quiz_caches()
+
+
+def _quiz_note_endpoint_ok(base_key: str, url: str):
+    gkey = _quiz_endpoint_group_key(base_key, url)
+    had_strikes = _QUIZ_EMPTY_STRIKES.pop(gkey, None)
+    had_global = _QUIZ_GLOBAL_EMPTY.pop(gkey, None)
+    had_per = _QUIZ_EMPTY_EP_CACHE.pop((base_key, *_endpoint_full_sig(url)), None)
+    if had_global or had_strikes or had_per:
+        _save_quiz_caches()
+
+
+def _is_empty_api_payload(res) -> bool:
+    if res is None:
+        return True
+    if isinstance(res, list):
+        return len(res) == 0
+    if isinstance(res, dict):
+        if not res:
+            return True
+        data = res.get("data")
+        if data is None:
+            return not any(res.get(k) for k in ("questions", "question_data", "question_list"))
+        if isinstance(data, (list, dict)):
+            return len(data) == 0
+    return False
 
 
 def _get_extractor_mod():
@@ -80,6 +248,14 @@ def _last_fetch_was_auth_err(ext) -> bool:
     st_var = getattr(ext, "_LAST_FETCH_STATUS", None)
     try:
         return bool(st_var is not None and int(st_var.get() or 0) in (401, 403))
+    except Exception:
+        return False
+
+
+def _last_fetch_was_ok(ext) -> bool:
+    st_var = getattr(ext, "_LAST_FETCH_STATUS", None)
+    try:
+        return bool(st_var is not None and int(st_var.get() or 0) == 200)
     except Exception:
         return False
 
@@ -531,11 +707,9 @@ async def fetch_quiz_questions(
         test_endpoints.insert(2, (f"{api_base}/get/testquestionv2?testseriesid={ts_id_ctx}&testid={quiz_id}", False))
 
     def _ep_sig(u: str) -> tuple[str, tuple[str, ...]]:
-        base_u, _, q_u = u.partition("?")
-        p = "/" + base_u.split("/", 3)[-1] if "://" in base_u else base_u
-        keys = tuple(sorted(kv.split("=", 1)[0] for kv in q_u.split("&") if kv))
-        return (p, keys)
+        return _endpoint_sig(u)
 
+    _load_quiz_caches()
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
     base_key = api_base.rstrip("/")
     dead_paths = _DEAD_QUIZ_PATHS.setdefault(base_key, set())
@@ -547,14 +721,24 @@ async def fetch_quiz_questions(
             key=lambda pair: 0 if _ep_sig(pair[0]) == cached_ep_sig else (1 if _ep_sig(pair[0])[0] == cached_ep_sig[0] else 2),
         )
     diag_samples: list[str] = []
+    probes_done = 0
 
     for ep, strict_ctx in ordered_endpoints:
         ep_sig = _ep_sig(ep)
         if ep_sig[0] in dead_paths:
             continue
+        if _quiz_is_empty_skipped(base_key, ep):
+            continue
+        if probes_done >= _MAX_QUIZ_PROBES_PER_FETCH:
+            LOGGER.warning(
+                f"[Quiz Probe Budget] id={quiz_id} kind={quiz_kind} stopped after {probes_done} probes (title={expected_title!r})"
+            )
+            break
+        probes_done += 1
         res = await _probe_fetch(ext, session, ep, headers)
         if _last_fetch_was_404(ext):
             dead_paths.add(ep_sig[0])
+            _save_quiz_caches()
             continue
         if not res and headers_noauth and _last_fetch_was_auth_err(ext):
             res = await _probe_fetch(ext, session, ep, headers_noauth)
@@ -566,7 +750,10 @@ async def fetch_quiz_questions(
 
         qlist = _extract_questions_list_from_payload(res)
         if qlist:
-            _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
+            _quiz_note_endpoint_ok(base_key, ep)
+            if cached_ep_sig != ep_sig:
+                _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
+                _save_quiz_caches()
             _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
             return qlist
 
@@ -619,10 +806,18 @@ async def fetch_quiz_questions(
                         session, raw_qu, headers, quiz_meta_out=quiz_meta_out
                     )
                     if qlist:
-                        _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
+                        _quiz_note_endpoint_ok(base_key, ep)
+                        if cached_ep_sig != ep_sig:
+                            _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig
+                            _save_quiz_caches()
                         _capture_quiz_metadata(res, quiz_meta_out, question_count=len(qlist))
                         return qlist
 
+        if _last_fetch_was_ok(ext) and _is_empty_api_payload(res):
+            _quiz_note_endpoint_empty(base_key, ep)
+
+    if probes_done:
+        _save_quiz_caches()
     if diag_samples:
         LOGGER.warning(
             f"[Quiz Questions Empty] id={quiz_id} kind={quiz_kind} title={expected_title!r} samples={diag_samples}"
@@ -701,14 +896,53 @@ def _looks_like_direct_test_item(t: dict) -> bool:
     return any(_is_valid_quiz_ref_val(t.get(k)) for k in direct_test_keys)
 
 
-async def _fetch_first_valid_list(session, endpoints: list[str], headers: dict) -> list[dict]:
-    """Try endpoint variants in order and return the first non-empty list of dicts."""
+async def _fetch_first_valid_list(
+    session, endpoints: list[str], headers: dict, cache_key: str | None = None
+) -> list[dict]:
+    """Try endpoint variants (cached working variant first) and return first non-empty list."""
     ext = _get_extractor_mod()
-    for ep in endpoints:
+    _load_quiz_caches()
+    base_key = _endpoint_base(endpoints[0]).rstrip("/") if endpoints else ""
+    dead_paths = _DEAD_QUIZ_PATHS.setdefault(base_key, set()) if base_key else set()
+    candidates = list(endpoints)
+    lkey = None
+    if cache_key and base_key:
+        lkey = (base_key, str(cache_key))
+        cached_sig = _QUIZ_LIST_ENDPOINT_CACHE.get(lkey)
+        if cached_sig:
+            candidates.sort(
+                key=lambda ep: (
+                    0
+                    if _endpoint_sig(ep) == cached_sig
+                    else (1 if _endpoint_sig(ep)[0] == cached_sig[0] else 2)
+                )
+            )
+    probes = 0
+    for ep in candidates:
+        sig = _endpoint_sig(ep)
+        if sig[0] in dead_paths:
+            continue
+        if _quiz_is_empty_skipped(base_key, ep):
+            continue
+        if probes >= 8:
+            break
+        probes += 1
         res = await _probe_fetch(ext, session, ep, headers)
+        if _last_fetch_was_404(ext):
+            dead_paths.add(sig[0])
+            _save_quiz_caches()
+            continue
         rows = _extract_list_from_api_payload(res)
         if rows:
+            _quiz_note_endpoint_ok(base_key, ep)
+            if lkey and _QUIZ_LIST_ENDPOINT_CACHE.get(lkey) != sig:
+                _QUIZ_LIST_ENDPOINT_CACHE[lkey] = sig
+                _save_quiz_caches()
             return rows
+        if _last_fetch_was_ok(ext) and _is_empty_api_payload(res):
+            _quiz_note_endpoint_empty(base_key, ep)
+    if probes:
+        _save_quiz_caches()
     return []
 
 
@@ -901,6 +1135,7 @@ async def _scan_course_level_quizzes(
     if stop_check and stop_check():
         return
     ext = _get_extractor_mod()
+    _load_quiz_caches()
     selected_norm = {str(x).strip().casefold() for x in (selected_subjects or []) if str(x).strip()}
     uid_q = str(userid or (headers or {}).get("User-ID") or (headers or {}).get("User-Id") or "").strip()
 
@@ -958,7 +1193,9 @@ async def _scan_course_level_quizzes(
     for require_cid_match, s_eps in series_endpoint_groups:
         if stop_check and stop_check():
             return
-        s_rows = await _fetch_first_valid_list(session, s_eps, headers)
+        s_rows = await _fetch_first_valid_list(
+            session, s_eps, headers, cache_key="course_series_list"
+        )
         for entry in ext._sort_bottom_to_top(s_rows):
             if stop_check and stop_check():
                 stats["stopped"] = True
@@ -1051,6 +1288,7 @@ async def _scan_course_level_quizzes(
                 f"{api_base}/get/get_test_titles?test_series_id={ts_id}&start=-1",
             ],
             headers,
+            cache_key="series_test_titles",
         )
         if not ts_test_rows:
             struct_res = await _probe_fetch(
@@ -1071,6 +1309,7 @@ async def _scan_course_level_quizzes(
                         f"{api_base}/get/test_subjects?test_series_id={ts_id}",
                     ],
                     headers,
+                    cache_key="series_subjects",
                 )
             for sub in ts_subjects:
                 if stop_check and stop_check():
@@ -1087,6 +1326,7 @@ async def _scan_course_level_quizzes(
                         f"{api_base}/get/test_title?testseriesid={ts_id}&subject_id={sub_id}&start=-1",
                     ],
                     headers,
+                    cache_key="series_subject_tests",
                 )
                 ts_test_rows.extend(sub_tests)
 
@@ -1128,14 +1368,41 @@ async def _scan_course_level_quizzes(
             ],
         ),
     ]
+    base_key = api_base.rstrip("/")
+    dead_paths = _DEAD_QUIZ_PATHS.setdefault(base_key, set())
     for default_kind, group_eps in endpoint_groups:
-        for ep in group_eps:
+        if stop_check and stop_check():
+            return
+        dkey = (base_key, f"direct_{default_kind}_{_endpoint_sig(group_eps[0])[0]}")
+        cached_sig = _QUIZ_LIST_ENDPOINT_CACHE.get(dkey)
+        candidates = list(group_eps)
+        if cached_sig:
+            candidates.sort(
+                key=lambda ep: (
+                    0
+                    if _endpoint_sig(ep) == cached_sig
+                    else (1 if _endpoint_sig(ep)[0] == cached_sig[0] else 2)
+                )
+            )
+        for ep in candidates:
             if stop_check and stop_check():
                 return
+            sig = _endpoint_sig(ep)
+            if sig[0] in dead_paths:
+                continue
+            if _quiz_is_empty_skipped(base_key, ep):
+                continue
             res = await _probe_fetch(ext, session, ep, headers)
+            if _last_fetch_was_404(ext):
+                dead_paths.add(sig[0])
+                _save_quiz_caches()
+                continue
             data = _extract_list_from_api_payload(res)
             if not data:
+                if _last_fetch_was_ok(ext) and _is_empty_api_payload(res):
+                    _quiz_note_endpoint_empty(base_key, ep)
                 continue
+            _quiz_note_endpoint_ok(base_key, ep)
             strict_ep_scope = "test_title_list" in ep
             queued_from_ep = 0
             for t in ext._sort_bottom_to_top(data):
@@ -1156,4 +1423,7 @@ async def _scan_course_level_quizzes(
                     t, default_kind=default_kind, selected_norm=selected_norm, subject_groups=subject_groups,
                 )
             if queued_from_ep > 0:
+                if _QUIZ_LIST_ENDPOINT_CACHE.get(dkey) != sig:
+                    _QUIZ_LIST_ENDPOINT_CACHE[dkey] = sig
+                    _save_quiz_caches()
                 break

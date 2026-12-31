@@ -67,9 +67,13 @@ async def get_next_run_time(time_str):
 
 async def collect_data(batch_id, api, token, userid=""):
     """Collect all content data from a batch using appx_master pipeline."""
+    from modules.appx_master import RateLimitError
     try:
         from modules.appx_master import collect_data as master_collect
         return await master_collect(batch_id, api, token, userid=userid)
+    except RateLimitError as rle:
+        LOGGER.warning(f"collect_data paused by 429/cooldown for batch {batch_id}: {rle}")
+        raise
     except Exception as e:
         LOGGER.error(f"Error collecting data: {e}")
         return []
@@ -77,9 +81,15 @@ async def collect_data(batch_id, api, token, userid=""):
 
 async def process_batch_upload(bot, course_id, all_data):
     """Process and upload batch data."""
+    from modules.appx_master import RateLimitError
     try:
         from modules.tasks import process_batch_upload as tasks_upload
         await tasks_upload(bot, course_id, all_data)
+    except RateLimitError as rle:
+        LOGGER.warning(f"process_batch_upload paused by 429/cooldown for batch {course_id}: {rle}")
+        raise
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         LOGGER.error(f"Error in batch upload: {e}")
 
@@ -99,7 +109,7 @@ def cancel_batch_scheduler(course_id) -> bool:
 
 async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="", length=0, course_name="", group_id="", price=None):
     """Schedule a batch for daily incremental auto-update at its configured IST time."""
-    from modules.appx_master import RateLimitError
+    from modules.appx_master import RateLimitError, rate_limit_remaining, rate_limit_wait_label
     from modules.tasks import ACTIVE_BATCHES, start_live_stream_batch
 
     key = str(course_id).strip()
@@ -161,6 +171,22 @@ async def schedule_batch_update(bot, course_id, api_url="", time_str="", token="
             if not fresh_api or not fresh_tok or not fresh_gid:
                 LOGGER.warning(f"Skipping scheduled run for batch {key}: missing api/token/group_id.")
                 await asyncio.sleep(60)
+                continue
+
+            if rate_limit_remaining() > 0:
+                LOGGER.warning(
+                    f"Skip scheduled batch {key}: global 429 cooldown active ({rate_limit_wait_label()} left)"
+                )
+                try:
+                    await bot.send_message(
+                        int(fresh_gid),
+                        f"<blockquote><b>⏳ AUTO-UPDATE SKIPPED — RATE LIMIT COOLDOWN</b></blockquote>\n\n"
+                        f"<blockquote>📚 <b>Batch:</b> {html.escape(fresh_name)} (<code>{key}</code>)\n"
+                        f"⏳ <b>Cooldown left:</b> <code>{html.escape(rate_limit_wait_label())}</code>\n"
+                        f"📅 <b>Next Run:</b> Tomorrow at <code>{updated_time} IST</code></blockquote>",
+                    )
+                except Exception:
+                    pass
                 continue
 
             LOGGER.info(f"Starting scheduled daily auto-upload for batch {key} ({fresh_name})")
