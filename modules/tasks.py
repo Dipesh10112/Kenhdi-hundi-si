@@ -13,6 +13,8 @@ import inspect
 import os
 import shutil
 import time
+import uuid
+from collections import deque
 from datetime import datetime
 import aiohttp
 from logger import LOGGER
@@ -105,6 +107,101 @@ except (TypeError, ValueError):
 ACTIVE_BATCHES: dict[str, dict] = {}
 STOP_FLAGS: dict[str, bool] = {}
 GLOBAL_STOP: bool = False  # retained for compatibility; per-batch flags are authoritative
+
+# Global FIFO per-item round-robin media turn queue: prevents 2 heavy video/PDF
+# downloads/uploads from overlapping on low-RAM hosts while keeping all batches moving.
+_MEDIA_TURN_QUEUE: deque[str] = deque()
+_MEDIA_TURN_OWNER: dict[str, str] = {}
+_MEDIA_TURN_CONDS: dict[int, asyncio.Condition] = {}
+
+
+def _get_media_turn_cond() -> asyncio.Condition:
+    loop_id = id(asyncio.get_running_loop())
+    cond = _MEDIA_TURN_CONDS.get(loop_id)
+    if cond is None:
+        cond = asyncio.Condition()
+        _MEDIA_TURN_CONDS[loop_id] = cond
+    return cond
+
+
+def _format_overlap_wait_notice(your_name: str, your_id, active_name: str) -> str:
+    return (
+        f"<blockquote><b>⏳ OVERLAP PROTECTION — WAITING TURN</b></blockquote>\n\n"
+        f"<blockquote>📚 <b>Aapka Batch:</b> {html.escape(str(your_name)[:65])} (<code>{your_id}</code>)\n"
+        f"▶️ <b>Abhi Chal Raha:</b> {html.escape(str(active_name)[:65])}</blockquote>\n\n"
+        f"💡 <i>Uska current video/PDF complete hote hi aapka download auto-start ho jayega.</i>"
+    )
+
+
+async def _acquire_media_turn(
+    turn_id: str,
+    course_name: str,
+    stop_check=None,
+    on_wait=None,
+) -> bool:
+    """Wait in strict FIFO order for a single-item download/upload slot. Returns False if stopped."""
+    cond = _get_media_turn_cond()
+    notified_active = None
+    async with cond:
+        if turn_id not in _MEDIA_TURN_QUEUE:
+            _MEDIA_TURN_QUEUE.append(turn_id)
+        _MEDIA_TURN_OWNER[turn_id] = str(course_name or turn_id)
+        try:
+            while _MEDIA_TURN_QUEUE and _MEDIA_TURN_QUEUE[0] != turn_id:
+                if stop_check and stop_check():
+                    try:
+                        _MEDIA_TURN_QUEUE.remove(turn_id)
+                    except ValueError:
+                        pass
+                    _MEDIA_TURN_OWNER.pop(turn_id, None)
+                    cond.notify_all()
+                    return False
+
+                active_id = _MEDIA_TURN_QUEUE[0]
+                active_name = _MEDIA_TURN_OWNER.get(active_id, "Another batch")
+                try:
+                    pos = _MEDIA_TURN_QUEUE.index(turn_id) + 1
+                except ValueError:
+                    pos = len(_MEDIA_TURN_QUEUE)
+
+                if on_wait and active_id != notified_active:
+                    notified_active = active_id
+                    cond.release()
+                    try:
+                        await on_wait(active_name, pos)
+                    finally:
+                        await cond.acquire()
+                    continue
+
+                try:
+                    await asyncio.wait_for(cond.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+            return bool(_MEDIA_TURN_QUEUE and _MEDIA_TURN_QUEUE[0] == turn_id)
+        except BaseException:
+            try:
+                _MEDIA_TURN_QUEUE.remove(turn_id)
+            except ValueError:
+                pass
+            _MEDIA_TURN_OWNER.pop(turn_id, None)
+            cond.notify_all()
+            raise
+
+
+async def _release_media_turn(turn_id: str):
+    """Release the active single-item media slot and yield cleanly to the next FIFO waiter."""
+    cond = _get_media_turn_cond()
+    has_waiters = False
+    async with cond:
+        try:
+            _MEDIA_TURN_QUEUE.remove(turn_id)
+        except ValueError:
+            pass
+        _MEDIA_TURN_OWNER.pop(turn_id, None)
+        has_waiters = bool(_MEDIA_TURN_QUEUE)
+        cond.notify_all()
+    if has_waiters:
+        await asyncio.sleep(0.05)
 
 
 def is_batch_stopped(course_id) -> bool:
@@ -1501,6 +1598,8 @@ async def start_live_stream_batch(
     async def consumer():
         nonlocal status_msg
         await _auto_cleanup_batch_duplicates()
+        last_overlap_notice_ts = [0.0]
+        overlap_notice_msg = [None]
         topic_last_kept_msg_id: dict[tuple[str, int], int] = {}
         reordered_url_keys: set[str] = set()
         reordered_title_map: dict[tuple[str, int, str], str] = {}
@@ -1761,34 +1860,80 @@ async def start_live_stream_batch(
                 )
 
             rate_limit_hit = None
+            turn_id = ""
+            turn_acquired = False
+            turn_aborted = False
             try:
                 if not already_done:
-                    if item.get("_needs_url_resolve"):
-                        live_state["action"] = "🔄 Resolving stream URL..."
-                        resolved_u = await _refresh_video_url(item)
-                        if resolved_u:
-                            item["url"] = resolved_u
-                            item.pop("_needs_url_resolve", None)
-                    await process_single_item(
-                        bot=bot,
-                        course_id=course_id,
-                        course_name=course_name,
-                        url_data=item,
-                        save_dir=save_dir,
-                        credit=item_credit,
-                        thumb=thumb,
-                        chat_id=item_chat_id,
-                        counters=counters,
-                        max_retries=DEFAULT_MAX_RETRIES,
-                        progress_cb=update_live_action,
-                        forum_id=forum_id,
-                        force_reupload=item_force_reupload,
-                        log_forum_id=log_forum_id,
-                        use_log_cache=use_log_cache,
-                        scheduled=scheduled,
-                        scheduled_posted_keys=scheduled_posted_keys,
-                        batch_thumb=batch_thumb,
+                    turn_id = f"{batch_key}:{uuid.uuid4().hex[:6]}"
+
+                    async def _on_media_wait(active_name: str, pos: int):
+                        live_state["action"] = (
+                            f"⏳ <b>Waiting turn (#{pos}):</b> "
+                            f"<i>{html.escape(str(active_name)[:40])}</i> running..."
+                        )
+                        await render_status_card(force=False)
+                        now_w = time.time()
+                        if now_w - last_overlap_notice_ts[0] >= 600.0:
+                            last_overlap_notice_ts[0] = now_w
+                            try:
+                                send_kw = {}
+                                if forum_id and int(forum_id) > 1:
+                                    send_kw["message_thread_id"] = int(forum_id)
+                                nm = await bot.send_message(
+                                    int(item_chat_id),
+                                    _format_overlap_wait_notice(course_name, course_id, active_name),
+                                    **send_kw,
+                                )
+                                overlap_notice_msg[0] = nm
+                                ephemeral_msgs.append(nm)
+                            except Exception as nw_err:
+                                LOGGER.warning(f"[Overlap Notice] Could not send wait notice: {nw_err}")
+
+                    turn_acquired = await _acquire_media_turn(
+                        turn_id,
+                        course_name,
+                        stop_check=lambda: is_batch_stopped(batch_key) or bool(stats.get("rate_limited")),
+                        on_wait=_on_media_wait,
                     )
+                    if not turn_acquired:
+                        if is_batch_stopped(batch_key):
+                            stats["stopped"] = True
+                        turn_aborted = True
+                    else:
+                        if overlap_notice_msg[0] is not None:
+                            old_nm = overlap_notice_msg[0]
+                            overlap_notice_msg[0] = None
+                            await _safe_delete_message(old_nm)
+                            if old_nm in ephemeral_msgs:
+                                ephemeral_msgs.remove(old_nm)
+
+                        if item.get("_needs_url_resolve"):
+                            live_state["action"] = "🔄 Resolving stream URL..."
+                            resolved_u = await _refresh_video_url(item)
+                            if resolved_u:
+                                item["url"] = resolved_u
+                                item.pop("_needs_url_resolve", None)
+                        await process_single_item(
+                            bot=bot,
+                            course_id=course_id,
+                            course_name=course_name,
+                            url_data=item,
+                            save_dir=save_dir,
+                            credit=item_credit,
+                            thumb=thumb,
+                            chat_id=item_chat_id,
+                            counters=counters,
+                            max_retries=DEFAULT_MAX_RETRIES,
+                            progress_cb=update_live_action,
+                            forum_id=forum_id,
+                            force_reupload=item_force_reupload,
+                            log_forum_id=log_forum_id,
+                            use_log_cache=use_log_cache,
+                            scheduled=scheduled,
+                            scheduled_posted_keys=scheduled_posted_keys,
+                            batch_thumb=batch_thumb,
+                        )
             except RateLimitError as rle:
                 rate_limit_hit = rle
                 stats["rate_limited"] = str(rle)
@@ -1796,7 +1941,13 @@ async def start_live_stream_batch(
             except Exception as e:
                 LOGGER.error(f"Consumer item error: {e}")
             finally:
+                if turn_acquired and turn_id:
+                    await _release_media_turn(turn_id)
                 queue.task_done()
+
+            if turn_aborted:
+                await _drain_queue_after_pause()
+                break
 
             if rate_limit_hit is not None:
                 await _drain_queue_after_pause()
@@ -2076,13 +2227,36 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
         )
 
     rate_limit_hit = None
+    last_overlap_notice_ts = [0.0]
     try:
         for item in all_data:
             if is_batch_stopped(batch_key):
                 break
             counters["processed"] += 1
             item["caption_style"] = str(data.get("caption_style") or "1")
+            turn_id = f"{batch_key}:{uuid.uuid4().hex[:6]}"
+            turn_acquired = False
             try:
+                async def _on_legacy_wait(active_name: str, _pos: int):
+                    now_w = time.time()
+                    if chat_id and (now_w - last_overlap_notice_ts[0] >= 600.0):
+                        last_overlap_notice_ts[0] = now_w
+                        try:
+                            await bot.send_message(
+                                int(chat_id),
+                                _format_overlap_wait_notice(course_name, course_id, active_name),
+                            )
+                        except Exception:
+                            pass
+
+                turn_acquired = await _acquire_media_turn(
+                    turn_id,
+                    course_name,
+                    stop_check=lambda: is_batch_stopped(batch_key),
+                    on_wait=_on_legacy_wait,
+                )
+                if not turn_acquired:
+                    break
                 await process_single_item(
                     bot,
                     course_id,
@@ -2104,6 +2278,9 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
                 raise
             except Exception as pe:
                 LOGGER.error(f"[Batch Upload Item Error] course={course_id}: {pe}")
+            finally:
+                if turn_acquired:
+                    await _release_media_turn(turn_id)
     finally:
         STOP_FLAGS.pop(batch_key, None)
         ACTIVE_BATCHES.pop(batch_key, None)

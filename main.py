@@ -61,20 +61,25 @@ def run_flask():
 
 
 async def keep_alive_ping():
-    """Self-ping Render external URL every 10 minutes to prevent 15-min idle sleep."""
+    """Self-ping Render external URL every 5 minutes (with 1 quick retry) to prevent 15-min idle sleep."""
     url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
     if not url:
         LOGGER.warning("RENDER_EXTERNAL_URL not found; relying on external monitor (UptimeRobot/Cron-job).")
         return
 
     while True:
-        await asyncio.sleep(600)  # 10 minutes
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=15) as resp:
-                    LOGGER.info(f"Keep-alive self-ping status: {resp.status}")
-        except Exception as e:
-            LOGGER.warning(f"Keep-alive ping failed: {e}")
+        await asyncio.sleep(300)  # 5 minutes (well under Render's 15-min idle sleep)
+        for attempt in range(2):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(url, timeout=25) as resp:
+                        LOGGER.info(f"Keep-alive self-ping status: {resp.status}")
+                        break
+            except Exception as e:
+                if attempt == 0:
+                    await asyncio.sleep(10)
+                else:
+                    LOGGER.warning(f"Keep-alive ping failed: {e}")
 
 
 async def debug_message(client, message):
@@ -142,9 +147,11 @@ def _install_pyrogram_reconnect_guard():
     PgSession._reconnect_guard_installed = True
     try:
         PgSession.START_TIMEOUT = max(int(getattr(PgSession, "START_TIMEOUT", 2)), 10)
+        PgSession.WAIT_TIMEOUT = max(int(getattr(PgSession, "WAIT_TIMEOUT", 15)), 30)
+        PgSession.PING_INTERVAL = max(int(getattr(PgSession, "PING_INTERVAL", 5)), 12)
     except Exception:
         pass
-    LOGGER.info("[Pyrogram Reconnect] Guard installed (serialized restarts, START_TIMEOUT=10s)")
+    LOGGER.info("[Pyrogram Reconnect] Guard installed (serialized restarts, START_TIMEOUT=10s, WAIT_TIMEOUT=30s, PING_INTERVAL=12s)")
 
 
 def _build_bot_client(session_string: str = "") -> Client:
@@ -153,8 +160,8 @@ def _build_bot_client(session_string: str = "") -> Client:
         api_hash=Config.API_HASH,
         sleep_threshold=30,
         plugins=dict(root="plugins"),
-        workers=8,
-        max_concurrent_transmissions=4,
+        workers=4,
+        max_concurrent_transmissions=2,
         in_memory=True,
     )
     if session_string:
