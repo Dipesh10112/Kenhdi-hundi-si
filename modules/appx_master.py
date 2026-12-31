@@ -42,6 +42,7 @@ from master import helper
 from master.database import db_instance
 from master.server import HttpxClient
 from modules.captions import (
+    _build_item_title_key,
     edit_progress_card,
     get_resolution_selector_keyboard,
     send_progress_card,
@@ -55,10 +56,44 @@ from modules.scheduler import is_schedule_off, parse_schedule_time, schedule_or_
 AES_KEY = b'638udh3829162018'
 AES_IV = b'fedcba9876543210'
 
-REQUEST_SEMAPHORE = asyncio.Semaphore(2)
-INTERACTIVE_SEMAPHORE = asyncio.Semaphore(4)
+REQUEST_SEMAPHORE = asyncio.Semaphore(1)
+INTERACTIVE_SEMAPHORE = asyncio.Semaphore(2)
 _SHARED_APPX_SESSIONS: dict[int, aiohttp.ClientSession] = {}
 _INTERACTIVE_FETCH: contextvars.ContextVar[bool] = contextvars.ContextVar("_INTERACTIVE_FETCH", default=False)
+_HOST_PACE_LOCKS: dict[str, asyncio.Lock] = {}
+_HOST_LAST_REQ: dict[str, float] = {}
+_WORKING_FOLDER_EP_CACHE: dict[tuple[str, str], tuple[str, int]] = {}
+_WORKING_CLASS_SUFFIX_CACHE: dict[tuple[str, str], str] = {}
+_WORKING_SUBTOPIC_EP_CACHE: dict[tuple[str, str], int] = {}
+_WORKING_VID_FWC_CACHE: dict[tuple[str, str], int] = {}
+
+
+def _format_retry_after(raw_val: str) -> str:
+    s = str(raw_val or "").strip()
+    if s.isdigit():
+        secs = int(s)
+        if secs >= 60:
+            mins = round(secs / 60.0, 1)
+            return f"Retry-After: {secs}s (~{mins:g}m)"
+        return f"Retry-After: {secs}s"
+    return f"Retry-After: {s}" if s else "cooldown unknown — retry later"
+
+
+async def _wait_host_slot(url: str, min_gap: float):
+    """Serialize & space outbound API calls per hostname to avoid burst 429s."""
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    if not host or min_gap <= 0:
+        return
+    lock = _HOST_PACE_LOCKS.get(host)
+    if lock is None:
+        lock = asyncio.Lock()
+        _HOST_PACE_LOCKS[host] = lock
+    async with lock:
+        last_ts = _HOST_LAST_REQ.get(host, 0.0)
+        wait_s = min_gap - (time.monotonic() - last_ts)
+        if wait_s > 0:
+            await asyncio.sleep(wait_s)
+        _HOST_LAST_REQ[host] = time.monotonic()
 
 
 async def _get_shared_appx_session() -> aiohttp.ClientSession:
@@ -257,15 +292,23 @@ async def fetch(session, url, headers):
     for attempt in range(2):
         is_fast = _INTERACTIVE_FETCH.get()
         sem = INTERACTIVE_SEMAPHORE if is_fast else REQUEST_SEMAPHORE
+        url_low = str(url or "").lower()
+        if is_fast:
+            min_gap = 0.35
+        elif "fetchvideodetailsbyid" in url_low:
+            min_gap = 1.8
+        else:
+            min_gap = 0.9
         async with sem:
-            await asyncio.sleep(0.15 if is_fast else 0.6)
+            await _wait_host_slot(url, min_gap)
             try:
                 async with session.get(url, headers=headers) as response:
                     _LAST_FETCH_STATUS.set(response.status)
                     content = await response.text()
                     if response.status == 429:
-                        LOGGER.error(f"Rate limited (429) on {url}. Stopping immediately!")
-                        raise RateLimitError("Server returned 429 Too Many Requests (1-hour cooldown active).")
+                        wait_note = _format_retry_after(response.headers.get("Retry-After", ""))
+                        LOGGER.error(f"Rate limited (429) on {url} ({wait_note}). Stopping immediately!")
+                        raise RateLimitError(f"Server returned 429 Too Many Requests ({wait_note}).")
                     if response.status >= 500 and attempt == 0:
                         LOGGER.warning(f"Server {response.status} on {url}, retrying once...")
                     elif response.status != 200:
@@ -1396,20 +1439,27 @@ _TEST_SERIES_CACHE_TTL = 300.0
 
 
 async def _quick_json_get(session, url: str, headers: dict, timeout_s: float = 6.0) -> dict:
-    """Fast parallel GET used for optional endpoint discovery (no semaphore sleep stall)."""
+    """Throttled optional endpoint GET with per-host pacing and 429 awareness."""
+    await _wait_host_slot(url, 0.55)
     try:
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+            if resp.status == 429:
+                wait_note = _format_retry_after(resp.headers.get("Retry-After", ""))
+                LOGGER.warning(f"[QuickGET 429] {url} ({wait_note})")
+                raise RateLimitError(f"Server returned 429 Too Many Requests ({wait_note}).")
             if resp.status != 200:
                 return {}
             txt = await resp.text()
             data = json.loads(txt.lstrip("\ufeff \t\r\n"))
             return data if isinstance(data, dict) else {}
+    except RateLimitError:
+        raise
     except Exception:
         return {}
 
 
 async def _fetch_batch_test_series_names(session, base: str, batch_id, headers: dict, uid: str, seen: set[str]) -> list[str]:
-    """Fetch Test Series / Tests titles associated with a batch (parallel + 5-min TTL cache)."""
+    """Fetch Test Series / Tests titles associated with a batch (gentle pairs + 5-min TTL cache)."""
     import sys as _sys
     from modules.quiz_fetcher import (
         _extract_list_from_api_payload,
@@ -1438,69 +1488,76 @@ async def _fetch_batch_test_series_names(session, base: str, batch_id, headers: 
         f"{base}/get/course_test_series?course_id={batch_id}&start=-1",
         f"{base}/get/get_test_series_by_course?course_id={batch_id}&start=-1",
     )
-    ts_results = await asyncio.gather(*(_quick_json_get(session, ep, headers) for ep in ts_endpoints))
-    for ts_res in ts_results:
-        ts_rows = _extract_list_from_api_payload(ts_res)
-        if not ts_rows:
-            continue
-        for entry in _sort_bottom_to_top(ts_rows):
-            e_cid = str(entry.get("course_id") or entry.get("courseid") or entry.get("batch_id") or "").strip()
-            if e_cid and e_cid not in ("0", "-1", "none", "null") and str(batch_id) and e_cid != str(batch_id).strip():
-                continue
-            ts_name = " ".join(
-                str(entry.get("title") or entry.get("Title") or entry.get("name") or "").split()
-            )
-            if ts_name and ts_name.casefold() not in seen:
-                seen.add(ts_name.casefold())
-                ts_names.append(ts_name)
-                ts_added += 1
-        if ts_added:
-            break
-
-    if not ts_added:
-        has_linked_tests = False
-        cid_results = await asyncio.gather(
-            _quick_json_get(session, f"{base}/get/course_by_id?id={batch_id}", headers),
-            _quick_json_get(session, f"{base}/get/coursedetails?id={batch_id}", headers),
-        )
-        for cres in cid_results:
-            if isinstance(cres, dict) and cres:
-                c_obj = cres.get("data")
-                if isinstance(c_obj, list) and c_obj:
-                    c_obj = c_obj[0]
-                if isinstance(c_obj, dict):
-                    for _ts_id, meta in _extract_series_entries_from_obj(c_obj, _sys.modules[__name__]).items():
-                        has_linked_tests = True
-                        ts_t = " ".join(str(meta.get("title") or "").split())
-                        if not ts_t and _ts_id:
-                            ts_info = await _quick_json_get(
-                                session,
-                                f"{base}/Test_Series/test_series_by_id?id={_ts_id}&client_api_url={base}/",
-                                headers,
-                            )
-                            ts_obj = ts_info.get("data") if isinstance(ts_info, dict) else None
-                            if isinstance(ts_obj, list) and ts_obj:
-                                ts_obj = ts_obj[0]
-                            if isinstance(ts_obj, dict):
-                                ts_t = " ".join(
-                                    str(ts_obj.get("title") or ts_obj.get("Title") or ts_obj.get("name") or "").split()
-                                )
-                        if ts_t and ts_t.casefold() not in seen:
-                            seen.add(ts_t.casefold())
-                            ts_names.append(ts_t)
-                            ts_added += 1
+    try:
+        for i in range(0, len(ts_endpoints), 2):
+            ts_results = await asyncio.gather(*(_quick_json_get(session, ep, headers) for ep in ts_endpoints[i:i + 2]))
+            for ts_res in ts_results:
+                ts_rows = _extract_list_from_api_payload(ts_res)
+                if not ts_rows:
+                    continue
+                for entry in _sort_bottom_to_top(ts_rows):
+                    e_cid = str(entry.get("course_id") or entry.get("courseid") or entry.get("batch_id") or "").strip()
+                    if e_cid and e_cid not in ("0", "-1", "none", "null") and str(batch_id) and e_cid != str(batch_id).strip():
+                        continue
+                    ts_name = " ".join(
+                        str(entry.get("title") or entry.get("Title") or entry.get("name") or "").split()
+                    )
+                    if ts_name and ts_name.casefold() not in seen:
+                        seen.add(ts_name.casefold())
+                        ts_names.append(ts_name)
+                        ts_added += 1
+                if ts_added:
                     break
+            if ts_added:
+                break
+
         if not ts_added:
-            direct_results = await asyncio.gather(
-                _quick_json_get(session, f"{base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1", headers),
-                _quick_json_get(session, f"{base}/get/get_live_test?course_id={batch_id}&start=-1", headers),
-                _quick_json_get(session, f"{base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1", headers),
+            has_linked_tests = False
+            cid_results = (
+                await _quick_json_get(session, f"{base}/get/course_by_id?id={batch_id}", headers),
+                await _quick_json_get(session, f"{base}/get/coursedetails?id={batch_id}", headers),
             )
-            if any(_extract_list_from_api_payload(dres) for dres in direct_results):
-                has_linked_tests = True
-        if has_linked_tests and not ts_added and "tests & quizzes" not in seen:
-            seen.add("tests & quizzes")
-            ts_names.append("Tests & Quizzes")
+            for cres in cid_results:
+                if isinstance(cres, dict) and cres:
+                    c_obj = cres.get("data")
+                    if isinstance(c_obj, list) and c_obj:
+                        c_obj = c_obj[0]
+                    if isinstance(c_obj, dict):
+                        for _ts_id, meta in _extract_series_entries_from_obj(c_obj, _sys.modules[__name__]).items():
+                            has_linked_tests = True
+                            ts_t = " ".join(str(meta.get("title") or "").split())
+                            if not ts_t and _ts_id:
+                                ts_info = await _quick_json_get(
+                                    session,
+                                    f"{base}/Test_Series/test_series_by_id?id={_ts_id}&client_api_url={base}/",
+                                    headers,
+                                )
+                                ts_obj = ts_info.get("data") if isinstance(ts_info, dict) else None
+                                if isinstance(ts_obj, list) and ts_obj:
+                                    ts_obj = ts_obj[0]
+                                if isinstance(ts_obj, dict):
+                                    ts_t = " ".join(
+                                        str(ts_obj.get("title") or ts_obj.get("Title") or ts_obj.get("name") or "").split()
+                                    )
+                            if ts_t and ts_t.casefold() not in seen:
+                                seen.add(ts_t.casefold())
+                                ts_names.append(ts_t)
+                                ts_added += 1
+                        break
+            if not ts_added:
+                for dep in (
+                    f"{base}/get/quiztitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
+                    f"{base}/get/get_live_test?course_id={batch_id}&start=-1",
+                    f"{base}/get/testtitlesbycourse?courseid={batch_id}&userid={uid}&folder_wise_course=1",
+                ):
+                    if _extract_list_from_api_payload(await _quick_json_get(session, dep, headers)):
+                        has_linked_tests = True
+                        break
+            if has_linked_tests and not ts_added and "tests & quizzes" not in seen:
+                seen.add("tests & quizzes")
+                ts_names.append("Tests & Quizzes")
+    except RateLimitError:
+        LOGGER.warning(f"[TestSeries Discovery] Stopped early due to 429 on {base} batch={batch_id}")
 
     _TEST_SERIES_CACHE[ckey] = (time.monotonic(), list(ts_names))
     return ts_names
@@ -1809,11 +1866,14 @@ async def resolve_single_video_url(
     if video_id:
         item_ytflag = 1 if (isinstance(item_data, dict) and str(item_data.get("ytFlag", "0")).strip() == "1") else 0
         alt_ytflag = 0 if item_ytflag == 1 else 1
+        vid_cache_key = (api_base.rstrip("/"), str(batch_id))
+        cached_fwc = _WORKING_VID_FWC_CACHE.get(vid_cache_key)
+        fwc_order = (cached_fwc, 1 - cached_fwc) if cached_fwc in (0, 1) else (1, 0)
         endpoints = [
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course=1",
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course=0",
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course=1",
-            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course=0",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course={fwc_order[0]}",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={item_ytflag}&folder_wise_course={fwc_order[1]}",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course={fwc_order[0]}",
+            f"{api_base}/get/fetchVideoDetailsById?course_id={batch_id}&video_id={video_id}&ytflag={alt_ytflag}&folder_wise_course={fwc_order[1]}",
         ]
         headers_android = {**headers, "source": "android"}
         working_ep = ""
@@ -1828,6 +1888,7 @@ async def resolve_single_video_url(
                     vid_data = vid_data[0]
                 if isinstance(vid_data, dict) and vid_data:
                     working_ep = vid_api
+                    _WORKING_VID_FWC_CACHE[vid_cache_key] = 1 if "folder_wise_course=1" in vid_api else 0
                     _capture_player_token(vid_data)
                     diag_fields = {
                         k: str(vid_data.get(k))[:80]
@@ -2335,10 +2396,14 @@ async def _fetch_subtopics_or_concepts(session, api_base, batch_id, subject_id, 
         f"{api_base}/get/allconceptfrmlivecourseclass?courseid={batch_id}&subjectid={subject_id}&topicid={topic_id}&start=-1",
         f"{api_base}/get/allsubtopicfrmlivecourseclass?courseid={batch_id}&subjectid={subject_id}&topicid={topic_id}&start=-1",
     ]
-    for ep in endpoints:
-        res = await fetch(session, ep, headers)
+    ckey = (api_base.rstrip("/"), str(batch_id))
+    cached_idx = _WORKING_SUBTOPIC_EP_CACHE.get(ckey)
+    order = (cached_idx, 1 - cached_idx) if cached_idx in (0, 1) else (0, 1)
+    for ep_idx in order:
+        res = await fetch(session, endpoints[ep_idx], headers)
         data = res.get("data", []) if isinstance(res, dict) else []
         if isinstance(data, list) and len(data) > 0:
+            _WORKING_SUBTOPIC_EP_CACHE[ckey] = ep_idx
             return _sort_bottom_to_top(data)
     return []
 
@@ -2571,28 +2636,37 @@ async def _enqueue_content_items(
                 stats["stopped"] = True
                 return
 
-            final_vid_url = await resolve_single_video_url(
-                session,
-                api_base,
-                batch_id,
-                video_id,
-                headers,
-                item_data=item,
-                preferred_resolution=resolution,
-                extra_meta=vid_meta,
-            )
-            if final_vid_url:
+            uploaded_vmap = stats.get("_uploaded_video_map")
+            matched_url_key = ""
+            if uploaded_vmap:
+                raw_target_chat = db_instance.resolve_subject_group(
+                    stats.get("_subject_groups"),
+                    clean_subject,
+                    stats.get("_default_chat_id", ""),
+                    fallback_names=(forum_chapter, clean_chapter_trail),
+                    priority_names=(item_trail, clean_chapter_trail),
+                )
+                t_chat_str = str(raw_target_chat or stats.get("_default_chat_id", "")).strip()
+                if has_inline_video:
+                    inline_first = str(extract_best_video_url(item) or "").split("||")[0].split("?")[0].strip()
+                    if inline_first:
+                        matched_url_key = uploaded_vmap.get("url", {}).get((t_chat_str, inline_first), "")
+                if not matched_url_key:
+                    tk = _build_item_title_key(title, "video")
+                    if tk:
+                        matched_url_key = uploaded_vmap.get("title", {}).get((t_chat_str, forum_chapter.casefold(), tk), "")
+
+            if matched_url_key:
+                LOGGER.info(f"[Scan Skip API] Already uploaded — skipping fetchVideoDetailsById for id={video_id} '{title[:40]}'")
                 stats["scanned"] += 1
                 await queue.put({
-                    "url": final_vid_url,
+                    "url": matched_url_key,
                     "name": title,
                     "type": "video",
                     "video_id": video_id,
                     "resolution": resolution,
-                    "cookie": vid_meta.get("cookie", ""),
-                    "thumbnail": vid_meta.get("thumbnail", ""),
-                    "video_player_token": vid_meta.get("video_player_token", ""),
-                    "hls_key": vid_meta.get("hls_key", ""),
+                    "cookie": _extract_cookie_header(item),
+                    "thumbnail": "",
                     "topicThumbnail": chapter_thumb,
                     "subtopicThumbnail": item.get("_subtopic_thumb", ""),
                     "chapterName": forum_chapter,
@@ -2603,7 +2677,43 @@ async def _enqueue_content_items(
                     "batch_id": batch_id,
                     "token": token,
                     "userid": userid,
+                    "_needs_url_resolve": True,
+                    "_raw_item_data": item,
                 })
+            else:
+                final_vid_url = await resolve_single_video_url(
+                    session,
+                    api_base,
+                    batch_id,
+                    video_id,
+                    headers,
+                    item_data=item,
+                    preferred_resolution=resolution,
+                    extra_meta=vid_meta,
+                )
+                if final_vid_url:
+                    stats["scanned"] += 1
+                    await queue.put({
+                        "url": final_vid_url,
+                        "name": title,
+                        "type": "video",
+                        "video_id": video_id,
+                        "resolution": resolution,
+                        "cookie": vid_meta.get("cookie", ""),
+                        "thumbnail": vid_meta.get("thumbnail", ""),
+                        "video_player_token": vid_meta.get("video_player_token", ""),
+                        "hls_key": vid_meta.get("hls_key", ""),
+                        "topicThumbnail": chapter_thumb,
+                        "subtopicThumbnail": item.get("_subtopic_thumb", ""),
+                        "chapterName": forum_chapter,
+                        "topicName": item_trail,
+                        "subjectName": clean_subject,
+                        "timestamp": timestamp,
+                        "api_base": api_base,
+                        "batch_id": batch_id,
+                        "token": token,
+                        "userid": userid,
+                    })
 
         # --- 2. MULTI-PDF HANDLING (Queued AFTER Video) ---
         total_item_pdfs = len(valid_pdfs)
@@ -2739,10 +2849,15 @@ async def _enqueue_content_items(
 
 
 async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict, parent_id: str) -> list[dict]:
-    """Fetch folder items trying ClassX v3, v2, and v1 endpoints (with parent_id=0 fallback)."""
+    """Fetch folder items trying cached ClassX v3/v2/v1 endpoint first (with parent_id=0 fallback)."""
     pid_candidates = [str(parent_id)]
     if str(parent_id) == "-1":
         pid_candidates.append("0")
+
+    ckey = (api_base.rstrip("/"), str(batch_id))
+    cached = _WORKING_FOLDER_EP_CACHE.get(ckey)
+    cached_ep_idx = cached[1] if cached else None
+    ep_order = [cached_ep_idx] + [i for i in range(4) if i != cached_ep_idx] if cached_ep_idx in range(4) else list(range(4))
 
     for pid in pid_candidates:
         endpoints = [
@@ -2751,10 +2866,11 @@ async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict,
             f"{api_base}/get/folder_contentsv2?course_id={batch_id}&start={pid}",
             f"{api_base}/get/folder_contents?course_id={batch_id}&parent_id={pid}&start=-1",
         ]
-        for ep in endpoints:
-            res = await fetch(session, ep, headers)
+        for ep_idx in ep_order:
+            res = await fetch(session, endpoints[ep_idx], headers)
             entries = res.get("data", []) if isinstance(res, dict) else []
             if isinstance(entries, list) and entries:
+                _WORKING_FOLDER_EP_CACHE[ckey] = (pid, ep_idx)
                 return entries
     return []
 
@@ -2768,13 +2884,18 @@ async def _fetch_topic_concept_classes(
     concept_id,
     headers: dict,
 ) -> list[dict]:
-    """Fetch topic/concept classes trying ClassX v3 -> v2 -> v1 endpoints."""
+    """Fetch topic/concept classes trying cached ClassX v3/v2/v1 suffix first."""
     qs = f"courseid={batch_id}&subjectid={subject_id}&topicid={topic_id}&conceptid={concept_id}&start=-1"
-    for suffix in ("apiv3", "apiv2", "api"):
+    ckey = (api_base.rstrip("/"), str(batch_id))
+    cached_sfx = _WORKING_CLASS_SUFFIX_CACHE.get(ckey)
+    all_sfx = ("apiv3", "apiv2", "api")
+    order = (cached_sfx,) + tuple(s for s in all_sfx if s != cached_sfx) if cached_sfx in all_sfx else all_sfx
+    for suffix in order:
         url = f"{api_base}/get/livecourseclassbycoursesubtopconcept{suffix}?{qs}"
         res = await fetch(session, url, headers)
         items = res.get("data", []) if isinstance(res, dict) else []
         if isinstance(items, list) and items:
+            _WORKING_CLASS_SUFFIX_CACHE[ckey] = suffix
             return items
     return []
 
@@ -3176,7 +3297,8 @@ async def stream_batch_apnaex_logic(
         api_base = f"https://{api_base}"
 
     try:
-        async with aiohttp.ClientSession() as session:
+        session = await _get_shared_appx_session()
+        if True:
             subjects_url = f"{api_base}/get/allsubjectfrmlivecourseclass?courseid={batch_id}&start=-1"
             r1 = await fetch(session, subjects_url, headers)
 

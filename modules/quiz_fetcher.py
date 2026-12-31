@@ -46,7 +46,8 @@ QUIZ_JSON_URL_KEYS = (
 )
 
 
-_QUIZ_ENDPOINT_CACHE: dict[tuple[str, str], str] = {}
+_QUIZ_ENDPOINT_CACHE: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {}
+_DEAD_QUIZ_PATHS: dict[str, set[str]] = {}
 
 
 def _get_extractor_mod():
@@ -71,6 +72,14 @@ def _last_fetch_was_404(ext) -> bool:
     st_var = getattr(ext, "_LAST_FETCH_STATUS", None)
     try:
         return bool(st_var is not None and int(st_var.get() or 0) in (400, 404))
+    except Exception:
+        return False
+
+
+def _last_fetch_was_auth_err(ext) -> bool:
+    st_var = getattr(ext, "_LAST_FETCH_STATUS", None)
+    try:
+        return bool(st_var is not None and int(st_var.get() or 0) in (401, 403))
     except Exception:
         return False
 
@@ -528,7 +537,9 @@ async def fetch_quiz_questions(
         return (p, keys)
 
     ordered_endpoints = (quiz_endpoints + test_endpoints) if quiz_kind == "quiz" else (test_endpoints + quiz_endpoints)
-    ep_cache_key = (api_base.rstrip("/"), quiz_kind)
+    base_key = api_base.rstrip("/")
+    dead_paths = _DEAD_QUIZ_PATHS.setdefault(base_key, set())
+    ep_cache_key = (base_key, quiz_kind)
     cached_ep_sig = _QUIZ_ENDPOINT_CACHE.get(ep_cache_key)
     if cached_ep_sig:
         ordered_endpoints = sorted(
@@ -538,8 +549,14 @@ async def fetch_quiz_questions(
     diag_samples: list[str] = []
 
     for ep, strict_ctx in ordered_endpoints:
+        ep_sig = _ep_sig(ep)
+        if ep_sig[0] in dead_paths:
+            continue
         res = await _probe_fetch(ext, session, ep, headers)
-        if not res and headers_noauth and not _last_fetch_was_404(ext):
+        if _last_fetch_was_404(ext):
+            dead_paths.add(ep_sig[0])
+            continue
+        if not res and headers_noauth and _last_fetch_was_auth_err(ext):
             res = await _probe_fetch(ext, session, ep, headers_noauth)
         if strict_ctx and not _quiz_response_matches_context(
             res, batch_id, expected_title=expected_title, strict_title_check=True
@@ -547,7 +564,6 @@ async def fetch_quiz_questions(
             LOGGER.warning(f"[Quiz Context Mismatch Skipped] id={quiz_id} ep={ep} expected={expected_title!r}")
             continue
 
-        ep_sig = _ep_sig(ep)
         qlist = _extract_questions_list_from_payload(res)
         if qlist:
             _QUIZ_ENDPOINT_CACHE[ep_cache_key] = ep_sig

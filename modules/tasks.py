@@ -21,6 +21,7 @@ from constant import msg
 from master.database import db_instance
 from master import helper, logdb
 from modules.appx_master import (
+    _get_shared_appx_session,
     stream_batch_apnaex_logic,
     resolve_single_video_url,
     fetch_batch_thumbnail,
@@ -317,14 +318,15 @@ async def _refresh_video_url(url_data: dict) -> str:
     }
     try:
         vid_meta: dict = {}
-        async with aiohttp.ClientSession() as session:
+        session = await _get_shared_appx_session()
+        if True:
             refreshed = await resolve_single_video_url(
                 session,
                 api_base,
                 batch_id,
                 video_id,
                 headers,
-                item_data=None,
+                item_data=url_data.get("_raw_item_data"),
                 preferred_resolution=str(url_data.get("resolution") or "best"),
                 extra_meta=vid_meta,
             )
@@ -1052,7 +1054,46 @@ async def start_live_stream_batch(
             LOGGER.error(f"Could not send group status message: {e}")
 
     queue = asyncio.Queue(maxsize=2)
-    stats = {"scanned": 0, "scan_done": False, "rate_limited": None, "stopped": False}
+    stats = {
+        "scanned": 0,
+        "scan_done": False,
+        "rate_limited": None,
+        "stopped": False,
+        "_subject_groups": subject_groups_data,
+        "_default_chat_id": str(chat_id or "").strip(),
+    }
+    if not force_reupload:
+        try:
+            all_up = await db_instance.get_batch_uploaded_files(course_id)
+            if all_up:
+                fid_to_title: dict[tuple[str, int], str] = {}
+                seen_chats = {str(d.get("chat_id") or "").strip() for d in all_up if d.get("chat_id")}
+                for c_str in seen_chats:
+                    for tent in await db_instance.get_batch_topic_entries(course_id, c_str):
+                        tfid = int(tent.get("forum_id") or 0)
+                        tname = " ".join(str(tent.get("topic_name") or "").split()).strip().casefold()
+                        if tfid > 0 and tname:
+                            fid_to_title[(c_str, tfid)] = tname
+                url_map: dict[tuple[str, str], str] = {}
+                title_map: dict[tuple[str, str, str], str] = {}
+                for doc in all_up:
+                    c_str = str(doc.get("chat_id") or "").strip()
+                    uk = str(doc.get("url_key") or "").strip()
+                    tk = str(doc.get("title_key") or "").strip()
+                    fid = int(doc.get("forum_id") or 0)
+                    if not (c_str and uk):
+                        continue
+                    url_map[(c_str, uk)] = uk
+                    tname_low = fid_to_title.get((c_str, fid), "")
+                    if tname_low and tk.startswith("video:"):
+                        title_map[(c_str, tname_low, tk)] = uk
+                if url_map or title_map:
+                    stats["_uploaded_video_map"] = {"url": url_map, "title": title_map}
+                    LOGGER.info(
+                        f"[Scan Cache] Preloaded {len(url_map)} URL(s), {len(title_map)} video title key(s) for batch {course_id}"
+                    )
+        except Exception as cache_err:
+            LOGGER.warning(f"[Scan Cache] Could not preload uploaded_files for {course_id}: {cache_err}")
     counters = {"video": 0, "pdf": 0, "failed": 0, "processed": 0}
     live_state = {
         "subject": "🔍 Scanning...",
@@ -1118,6 +1159,15 @@ async def start_live_stream_batch(
             return
         last_render_ts[0] = now
         card_text = _build_progress_text()
+        t_msg = live_state.get("topic_status_msg")
+
+        # Edit only 1 active card per tick during streaming to halve Telegram EditMessage calls.
+        if t_msg and not force:
+            try:
+                await edit_progress_card(t_msg, card_text)
+            except Exception:
+                pass
+            return
 
         if status_msg:
             try:
@@ -1125,7 +1175,6 @@ async def start_live_stream_batch(
             except Exception:
                 pass
 
-        t_msg = live_state.get("topic_status_msg")
         if t_msg:
             try:
                 await edit_progress_card(t_msg, card_text)
@@ -1591,7 +1640,7 @@ async def start_live_stream_batch(
                 if already_done
                 else "🔍 Checking cache / preparing..."
             )
-            await render_status_card(force=not already_done)
+            await render_status_card(force=False)
 
             prev_uploaded_total = counters["video"] + counters["pdf"]
             if existing_up:
@@ -1611,6 +1660,12 @@ async def start_live_stream_batch(
 
             try:
                 if not already_done:
+                    if item.get("_needs_url_resolve"):
+                        live_state["action"] = "🔄 Resolving stream URL..."
+                        resolved_u = await _refresh_video_url(item)
+                        if resolved_u:
+                            item["url"] = resolved_u
+                            item.pop("_needs_url_resolve", None)
                     await process_single_item(
                         bot=bot,
                         course_id=course_id,
