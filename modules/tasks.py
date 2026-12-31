@@ -93,6 +93,15 @@ from modules.pdf_downloader import (  # noqa: F401
 )
 
 DEFAULT_MAX_RETRIES = 2
+# Same media URL repeatedly fail hone par itna wait karke fresh URL fetch + retry.
+try:
+    SAME_URL_RETRY_COOLDOWN = max(5.0, float(os.getenv("SAME_URL_RETRY_COOLDOWN_SEC", "30")))
+except (TypeError, ValueError):
+    SAME_URL_RETRY_COOLDOWN = 30.0
+try:
+    MAX_VIDEO_URL_REFRESHES = max(1, int(os.getenv("MAX_VIDEO_URL_REFRESHES", "2")))
+except (TypeError, ValueError):
+    MAX_VIDEO_URL_REFRESHES = 2
 ACTIVE_BATCHES: dict[str, dict] = {}
 STOP_FLAGS: dict[str, bool] = {}
 GLOBAL_STOP: bool = False  # retained for compatibility; per-batch flags are authoritative
@@ -302,6 +311,11 @@ async def _maybe_await(val):
     return val
 
 
+def _video_url_sig(url: str) -> str:
+    """Normalize a media URL for same-URL failure counting (query tokens ignored)."""
+    return str(url or "").split("?", 1)[0].strip().lower()
+
+
 async def _refresh_video_url(url_data: dict) -> str:
     api_base = url_data.get("api_base", "")
     batch_id = url_data.get("batch_id", "")
@@ -482,6 +496,9 @@ async def process_single_item(
 
     fail_reason = "Unknown error"
     url_refreshed_once = False
+    video_url_refresh_count = 0
+    failed_url_counts: dict[str, int] = {}
+    same_url_cooldowns_done: dict[str, int] = {}
 
     for attempt in range(1, max_retries + 2):
         if is_batch_stopped(course_id):
@@ -501,6 +518,7 @@ async def process_single_item(
                 if file_type == "video" and not url_refreshed_once:
                     url_data["url"] = await _refresh_video_url(url_data)
                     url_refreshed_once = True
+                    video_url_refresh_count += 1
                 continue
             counters["failed"] += 1
             await _notify_failed_file(
@@ -761,13 +779,57 @@ async def process_single_item(
                     break
 
             if attempt <= max_retries and not is_batch_stopped(course_id):
-                backoff_s = 3 * attempt
-                if progress_cb:
-                    await progress_cb(f"🔄 <b>Auto-Retrying Video ({attempt}/{max_retries}) in {backoff_s}s...</b>")
-                await asyncio.sleep(backoff_s)
-                if not url_refreshed_once:
-                    url_data["url"] = await _refresh_video_url(url_data)
-                    url_refreshed_once = True
+                failed_sig = _video_url_sig(primary_url)
+                same_url_fails = failed_url_counts.get(failed_sig, 0) + 1
+                failed_url_counts[failed_sig] = same_url_fails
+                need_fresh_after_cooldown = (
+                    same_url_fails >= 2
+                    and same_url_cooldowns_done.get(failed_sig, 0) < 1
+                    and video_url_refresh_count < MAX_VIDEO_URL_REFRESHES
+                )
+                if need_fresh_after_cooldown:
+                    same_url_cooldowns_done[failed_sig] = same_url_cooldowns_done.get(failed_sig, 0) + 1
+                    wait_s = SAME_URL_RETRY_COOLDOWN
+                    LOGGER.warning(
+                        f"[Same URL Retry Cooldown] {name} | same URL failed {same_url_fails}x -> "
+                        f"waiting {wait_s:.0f}s before refreshing URL"
+                    )
+                    if progress_cb:
+                        await progress_cb(
+                            f"⏳ <b>Same URL failed {same_url_fails}x — waiting {int(wait_s)}s, "
+                            f"phir fresh URL try karega...</b>"
+                        )
+                    await asyncio.sleep(wait_s)
+                else:
+                    backoff_s = 3 * attempt
+                    if progress_cb:
+                        await progress_cb(f"🔄 <b>Auto-Retrying Video ({attempt}/{max_retries}) in {backoff_s}s...</b>")
+                    await asyncio.sleep(backoff_s)
+
+                if video_url_refresh_count < MAX_VIDEO_URL_REFRESHES and not is_batch_stopped(course_id):
+                    old_url_val = str(url_data.get("url", ""))
+                    refreshed = (await _refresh_video_url(url_data)) or ""
+                    if refreshed and refreshed != old_url_val:
+                        url_data["url"] = refreshed
+                        url_refreshed_once = True
+                        video_url_refresh_count += 1
+                        new_sig = _video_url_sig(refreshed.split("||")[0].strip())
+                        if new_sig and new_sig != failed_sig:
+                            failed_url_counts[new_sig] = 0
+                        LOGGER.info(
+                            f"[URL Refreshed For Retry] {name} | refresh#{video_url_refresh_count} -> new URL ready"
+                        )
+                    elif refreshed:
+                        # API ne wahi URL lautaya; cooldown ke baad phir refresh try hoga.
+                        url_refreshed_once = True
+                        video_url_refresh_count += 1
+                        LOGGER.warning(
+                            f"[URL Refresh Same] {name} | API returned same URL after refresh#{video_url_refresh_count}"
+                        )
+                    else:
+                        LOGGER.warning(
+                            f"[URL Refresh Empty] {name} | could not fetch a fresh URL; retrying current URL"
+                        )
                 continue
 
         # 2. PDF UPLOAD
