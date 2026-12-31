@@ -38,6 +38,10 @@ class Config(object):
     SHORTENER_API = os.environ.get("SHORTENER_API", "534f3188e7f69e101b774c41f7021d24d56d39d9").strip()
     VERIFY_EXPIRE_HOURS = _float("VERIFY_EXPIRE_HOURS", 4.0)
 
+    # --- Optional Hosting Metadata (shown in Admin-only Bot Stats) ---
+    HOST_PLATFORM = os.environ.get("HOST_PLATFORM", "").strip()
+    HOST_EMAIL = os.environ.get("HOST_EMAIL", "").strip()
+
 
 # Clear error for missing values, so that the cause of a crash is visible in the logs
 _missing = [k for k in ("BOT_TOKEN", "API_ID", "API_HASH", "DB_URL") if not getattr(Config, k)]

@@ -421,6 +421,61 @@ def _build_alphabet_keyboard(apps: list[dict]) -> KM:
 # ==========================================
 # 1. HOME, HELP, STATS, LEGAL, CLOSE
 # ==========================================
+def _detect_hosting_info() -> tuple[str, str]:
+    """Return (platform_label, host_email) for the Admin-only Bot Stats panel."""
+    override_platform = str(getattr(Config, "HOST_PLATFORM", "") or os.environ.get("HOST_PLATFORM", "")).strip()
+    email = str(getattr(Config, "HOST_EMAIL", "") or os.environ.get("HOST_EMAIL", "")).strip() or "Not Set"
+    if override_platform:
+        return override_platform, email
+
+    def _env(key: str) -> str:
+        return os.environ.get(key, "").strip()
+
+    def _host_label(raw_url: str) -> str:
+        if not raw_url:
+            return ""
+        parsed = urlparse(raw_url if "://" in raw_url else f"https://{raw_url}")
+        return (parsed.hostname or "").split(".", 1)[0]
+
+    if _env("RENDER").lower() in {"1", "true", "yes"} or _env("RENDER_SERVICE_ID") or _env("RENDER_EXTERNAL_URL") or _env("RENDER_EXTERNAL_HOSTNAME"):
+        detail = (
+            _env("RENDER_SERVICE_NAME")
+            or _host_label(_env("RENDER_EXTERNAL_URL"))
+            or _host_label(_env("RENDER_EXTERNAL_HOSTNAME"))
+        )
+        return (f"Render ({detail})" if detail else "Render"), email
+
+    if _env("RAILWAY_ENVIRONMENT") or _env("RAILWAY_PROJECT_ID") or _env("RAILWAY_SERVICE_NAME") or _env("RAILWAY_PUBLIC_DOMAIN"):
+        detail = (
+            _env("RAILWAY_SERVICE_NAME")
+            or _host_label(_env("RAILWAY_PUBLIC_DOMAIN"))
+            or _env("RAILWAY_ENVIRONMENT")
+        )
+        return (f"Railway ({detail})" if detail else "Railway"), email
+
+    if _env("KOYEB_APP_NAME") or _env("KOYEB_PUBLIC_DOMAIN") or _env("KOYEB_SERVICE_NAME"):
+        detail = _env("KOYEB_APP_NAME") or _env("KOYEB_SERVICE_NAME") or _host_label(_env("KOYEB_PUBLIC_DOMAIN"))
+        return (f"Koyeb ({detail})" if detail else "Koyeb"), email
+
+    if _env("FLY_APP_NAME") or _env("FLY_REGION"):
+        detail = _env("FLY_APP_NAME") or _env("FLY_REGION")
+        return (f"Fly.io ({detail})" if detail else "Fly.io"), email
+
+    if _env("DYNO") or _env("HEROKU_APP_NAME"):
+        detail = _env("HEROKU_APP_NAME") or _env("DYNO")
+        return (f"Heroku ({detail})" if detail else "Heroku"), email
+
+    if _env("REPL_ID") or _env("REPL_SLUG"):
+        detail = _env("REPL_SLUG")
+        return (f"Replit ({detail})" if detail else "Replit"), email
+
+    if _env("CODESPACES").lower() in {"1", "true"} or _env("CODESPACE_NAME"):
+        detail = _env("CODESPACE_NAME")
+        return (f"Codespaces ({detail})" if detail else "Codespaces"), email
+
+    return "VPS / Local", email
+
+
 @Client.on_callback_query(filters.regex(r"^(home|help|stats|legal|close)$"), group=-1)
 async def cb_main_menu(client, query):
     data = query.data
@@ -457,6 +512,7 @@ async def cb_main_menu(client, query):
         total_uploaded = await db_instance.uploaded_files.count_documents({})
         total_users = await db_instance.authorized_users.count_documents({})
         running_count = len(ACTIVE_BATCHES)
+        hosted_on, host_email = _detect_hosting_info()
 
         stats_text = (
             f"<blockquote><b>📊 BOT STATISTICS</b>\n"
@@ -464,7 +520,9 @@ async def cb_main_menu(client, query):
             f"<blockquote>📚 <b>Saved Batches:</b> <code>{total_batches}</code>\n"
             f"⚡ <b>Active Streams:</b> <code>{running_count}</code>\n"
             f"📦 <b>Files Uploaded:</b> <code>{total_uploaded}</code>\n"
-            f"👥 <b>Authorized Users:</b> <code>{total_users}</code></blockquote>"
+            f"👥 <b>Authorized Users:</b> <code>{total_users}</code></blockquote>\n\n"
+            f"<blockquote>☁️ <b>Hosted On:</b> <code>{html.escape(hosted_on)}</code>\n"
+            f"📧 <b>Host Email:</b> <code>{html.escape(host_email)}</code></blockquote>"
         )
         await edit_ui_message(client, query.message, stats_text, reply_markup=_back_close_keyboard())
 
