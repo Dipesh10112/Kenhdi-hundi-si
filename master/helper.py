@@ -241,7 +241,7 @@ async def _probe_clock_params(input_path: str, local_input: bool = True) -> tupl
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,r_frame_rate,sample_rate",
+            "stream=codec_type,codec_name,r_frame_rate,avg_frame_rate,sample_rate",
             "-of",
             "default=noprint_wrappers=1",
         ] + input_args + ["-i", path]
@@ -266,7 +266,12 @@ async def _probe_clock_params(input_path: str, local_input: bool = True) -> tupl
             for st in streams:
                 ctype = st.get("codec_type", "")
                 if ctype == "video" and not fps:
-                    rate = st.get("r_frame_rate", "")
+                    # r_frame_rate can be field rate (e.g. 48/1) for H.264 TS
+                    # with B-frames while real playback rate is avg_frame_rate
+                    # (24/1). Using 48 here makes video run 2x fast.
+                    rate = st.get("avg_frame_rate", "")
+                    if not rate or rate in ("0/0", "0"):
+                        rate = st.get("r_frame_rate", "")
                     if rate and rate not in ("0/0", "0"):
                         fps = rate
                 elif ctype == "audio" and not sr:
