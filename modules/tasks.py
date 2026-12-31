@@ -76,6 +76,7 @@ from modules.forum_topics import (  # noqa: F401
     _get_or_create_log_batch_topic,
     _notify_failed_file,
     _resolve_forum_topic_title,
+    _sync_group_branding_for_batch,
 )
 from modules.pdf_downloader import (  # noqa: F401
     ERROR_URL_MARKERS,
@@ -1002,6 +1003,18 @@ async def start_live_stream_batch(
         if batch_thumb:
             await db_instance.update_batch_thumb(course_id, batch_thumb)
 
+    if chat_id:
+        await _sync_group_branding_for_batch(
+            bot,
+            course_id,
+            chat_id,
+            course_name,
+            batch_thumb=batch_thumb,
+            custom_thumb=thumb,
+            batch_doc=data,
+            save_dir=save_dir,
+        )
+
     _thumb_lower = str(thumb or "").strip().lower()
     _has_custom_thumb = _thumb_lower not in {"", "no", "none", "null", "off", "__off__", "without", "auto", "__auto__", "autogen"}
     report_thumb = batch_thumb or (thumb if _has_custom_thumb else None)
@@ -1862,6 +1875,18 @@ async def process_batch_upload(bot, course_id, all_data, status_msg=None):
         "chat_id": chat_id,
         "user_id": data.get("user_id", ""),
     }
+
+    if chat_id:
+        await _sync_group_branding_for_batch(
+            bot,
+            course_id,
+            chat_id,
+            course_name,
+            batch_thumb=batch_thumb,
+            custom_thumb=thumb,
+            batch_doc=data,
+            save_dir=save_dir,
+        )
 
     try:
         for item in all_data:

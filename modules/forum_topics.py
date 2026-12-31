@@ -6,9 +6,12 @@ topic header & thumbnail pinning, Log Group batch topic mirroring, and failed al
 import asyncio
 import html
 import os
+import shutil
 import time
+import uuid
 
-from pyrogram.errors import FloodWait
+from PIL import Image, ImageEnhance, ImageFilter
+from pyrogram.errors import ChatAdminRequired, ChatNotModified, FloodWait
 
 from config import Config
 from logger import LOGGER
@@ -757,3 +760,232 @@ async def _notify_failed_file(
                 await bot.send_message(log_chat_id, alert_text)
     except Exception as outer_err:
         LOGGER.warning(f"[Error Log Send Failed] {outer_err}")
+
+
+_EMPTY_THUMB_TOKENS = {"", "no", "none", "null", "0", "off", "__off__", "without", "auto", "__auto__", "autogen"}
+
+
+def _prepare_chat_photo_jpeg(src_path: str, dest_path: str) -> bool:
+    """Normalize a batch thumbnail into a square-safe high-res RGB JPEG for Telegram group/channel photos."""
+    try:
+        if not src_path or not os.path.exists(src_path) or os.path.getsize(src_path) <= 0:
+            return False
+        with Image.open(src_path) as raw_im:
+            rgb = raw_im.convert("RGB")
+        w, h = rgb.size
+        if w <= 0 or h <= 0:
+            return False
+
+        ratio = w / float(h)
+        if 0.8 <= ratio <= 1.25:
+            out_img = rgb
+            if max(w, h) > 1024:
+                out_img = out_img.copy()
+                out_img.thumbnail((1024, 1024), Image.LANCZOS)
+            elif min(w, h) < 256:
+                scale = 256.0 / float(min(w, h))
+                out_img = out_img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.LANCZOS)
+        else:
+            canvas_size = 1024
+            bg_scale = max(canvas_size / float(w), canvas_size / float(h))
+            bg_w = max(canvas_size, int(round(w * bg_scale)))
+            bg_h = max(canvas_size, int(round(h * bg_scale)))
+            bg = rgb.resize((bg_w, bg_h), Image.LANCZOS)
+            left = max(0, (bg_w - canvas_size) // 2)
+            top = max(0, (bg_h - canvas_size) // 2)
+            bg = bg.crop((left, top, left + canvas_size, top + canvas_size))
+            bg = bg.filter(ImageFilter.GaussianBlur(radius=28))
+            bg = ImageEnhance.Brightness(bg).enhance(0.55)
+
+            fg = rgb.copy()
+            fg.thumbnail((canvas_size, canvas_size), Image.LANCZOS)
+            fw, fh = fg.size
+            bg.paste(fg, ((canvas_size - fw) // 2, (canvas_size - fh) // 2))
+            out_img = bg
+
+        out_img.save(dest_path, format="JPEG", quality=92, optimize=True)
+        return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
+    except Exception as e:
+        LOGGER.warning(f"[Group Branding] Photo prepare failed: {e}")
+        return False
+
+
+def _is_log_group_chat(target_cid: int) -> bool:
+    for attr in ("LOG_GROUP_ID", "LOG_CHANNEL"):
+        raw = str(getattr(Config, attr, "") or "").strip()
+        if raw.lstrip("-").isdigit() and int(raw) == target_cid:
+            return True
+    return False
+
+
+async def _sync_group_branding_for_batch(
+    bot,
+    course_id,
+    chat_id,
+    course_name: str,
+    batch_thumb: str | None = None,
+    custom_thumb: str | None = None,
+    batch_doc: dict | None = None,
+    save_dir: str | None = None,
+) -> dict:
+    """Rename target group/channel to batch name and apply batch thumbnail as its profile photo (idempotent)."""
+    result = {"title_updated": False, "photo_updated": False, "skipped": False}
+    raw_chat = str(chat_id or "").strip()
+    if not raw_chat.lstrip("-").isdigit():
+        result["skipped"] = True
+        return result
+    target_cid = int(raw_chat)
+    if target_cid >= 0 or _is_log_group_chat(target_cid):
+        result["skipped"] = True
+        return result
+
+    safe_title = " ".join(str(course_name or "").split()).strip()[:128]
+    if not safe_title or safe_title.lower() == "unknown":
+        safe_title = ""
+
+    chat_obj = None
+    try:
+        chat_obj = await bot.get_chat(target_cid)
+    except FloodWait as fw:
+        if getattr(fw, "value", 999) <= 10:
+            await asyncio.sleep(fw.value)
+            try:
+                chat_obj = await bot.get_chat(target_cid)
+            except Exception as ge2:
+                LOGGER.warning(f"[Group Branding] get_chat retry failed ({target_cid}): {ge2}")
+        else:
+            LOGGER.warning(f"[Group Branding] FloodWait on get_chat ({target_cid}): {fw.value}s")
+    except Exception as ge:
+        LOGGER.warning(f"[Group Branding] get_chat failed ({target_cid}): {ge}")
+
+    # 1) Rename group/channel to batch name if different
+    current_title = " ".join(str(getattr(chat_obj, "title", "") or "").split()).strip()
+    applied_title = current_title
+    if safe_title and current_title != safe_title:
+        try:
+            await bot.set_chat_title(target_cid, safe_title)
+            result["title_updated"] = True
+            applied_title = safe_title
+            LOGGER.info(f"[Group Branding] Renamed chat {target_cid} -> '{safe_title}'")
+        except ChatNotModified:
+            applied_title = safe_title
+        except ChatAdminRequired:
+            LOGGER.warning(f"[Group Branding] Missing can_change_info permission to rename chat {target_cid}")
+        except FloodWait as fw:
+            LOGGER.warning(f"[Group Branding] FloodWait renaming chat {target_cid}: {fw.value}s")
+        except Exception as te:
+            LOGGER.warning(f"[Group Branding] Could not rename chat {target_cid}: {te}")
+
+    # 2) Build thumbnail candidate list (batch_thumb -> custom_thumb -> auto_thumb fallback)
+    candidates: list[tuple[str, str]] = []
+    seen_vals: set[str] = set()
+    for src in (batch_thumb, custom_thumb):
+        s = str(src or "").strip()
+        if not s or s.lower() in _EMPTY_THUMB_TOKENS:
+            continue
+        if s.startswith("//"):
+            s = f"https:{s}"
+        if s not in seen_vals:
+            seen_vals.add(s)
+            candidates.append((s, f"{target_cid}|{s}"))
+
+    if not candidates and safe_title:
+        from modules.auto_thumb import generate_topic_thumbnail, is_auto_thumb_mode
+
+        if is_auto_thumb_mode(custom_thumb):
+            auto_dir = os.path.join(save_dir or os.path.join("downloads", str(course_id)), "auto_thumbs")
+            gen_path = await asyncio.to_thread(
+                generate_topic_thumbnail,
+                safe_title,
+                subject_name=safe_title,
+                out_dir=auto_dir,
+            )
+            if gen_path and os.path.exists(gen_path):
+                candidates.append((gen_path, f"{target_cid}|auto:{safe_title}"))
+
+    prev_branding = (batch_doc or {}).get("chat_branding") or {}
+    if not isinstance(prev_branding, dict):
+        prev_branding = {}
+    prev_sig = str(prev_branding.get("photo_sig") or "").strip()
+    prev_cid = str(prev_branding.get("chat_id") or "").strip()
+    has_existing_photo = getattr(chat_obj, "photo", None) is not None if chat_obj is not None else False
+
+    final_photo_sig = prev_sig if prev_cid == str(target_cid) else ""
+    if candidates:
+        first_sig = candidates[0][1]
+        if prev_cid == str(target_cid) and prev_sig == first_sig and has_existing_photo:
+            LOGGER.info(f"[Group Branding] Photo already up to date for chat {target_cid}")
+        else:
+            work_dir = save_dir or os.path.join("downloads", str(course_id))
+            os.makedirs(work_dir, exist_ok=True)
+            tag = uuid.uuid4().hex[:8]
+            raw_path = os.path.join(work_dir, f".chat_photo_raw_{tag}.jpg")
+            prep_path = os.path.join(work_dir, f".chat_photo_prep_{tag}.jpg")
+            try:
+                for src, sig in candidates:
+                    try:
+                        if os.path.exists(raw_path):
+                            os.remove(raw_path)
+                        if os.path.exists(prep_path):
+                            os.remove(prep_path)
+                    except Exception:
+                        pass
+
+                    got_file = False
+                    if src.lower().startswith("autothumb:"):
+                        lp = src[10:].strip()
+                        if lp and os.path.exists(lp) and os.path.getsize(lp) > 0:
+                            shutil.copyfile(lp, raw_path)
+                            got_file = True
+                    elif src.startswith("tgfile:"):
+                        fid = src[7:].strip()
+                        if fid:
+                            dl = await bot.download_media(fid, file_name=os.path.abspath(raw_path))
+                            if dl and os.path.exists(dl) and os.path.getsize(dl) > 0:
+                                if os.path.abspath(dl) != os.path.abspath(raw_path):
+                                    shutil.move(dl, raw_path)
+                                got_file = True
+                    elif src.lower().startswith(("http://", "https://")):
+                        got_file = await _download_image_as_jpeg(src, raw_path)
+                    elif os.path.exists(src) and os.path.getsize(src) > 0:
+                        shutil.copyfile(src, raw_path)
+                        got_file = True
+
+                    if not got_file:
+                        continue
+
+                    ok_prep = await asyncio.to_thread(_prepare_chat_photo_jpeg, raw_path, prep_path)
+                    if not ok_prep:
+                        continue
+
+                    try:
+                        await bot.set_chat_photo(target_cid, photo=prep_path)
+                        result["photo_updated"] = True
+                        final_photo_sig = sig
+                        LOGGER.info(f"[Group Branding] Updated profile photo for chat {target_cid} (batch={course_id})")
+                        break
+                    except ChatAdminRequired:
+                        LOGGER.warning(f"[Group Branding] Missing can_change_info permission to set photo on chat {target_cid}")
+                        break
+                    except FloodWait as fw:
+                        LOGGER.warning(f"[Group Branding] FloodWait setting photo on chat {target_cid}: {fw.value}s")
+                        break
+                    except Exception as pe:
+                        LOGGER.warning(f"[Group Branding] set_chat_photo failed ({target_cid}): {pe}")
+            finally:
+                for tmp_p in (raw_path, prep_path):
+                    try:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
+                    except Exception:
+                        pass
+
+    if result["title_updated"] or result["photo_updated"]:
+        try:
+            await db_instance.update_batch_chat_branding(
+                course_id, str(target_cid), applied_title, final_photo_sig
+            )
+        except Exception as dbe:
+            LOGGER.warning(f"[Group Branding] Could not persist branding state ({course_id}): {dbe}")
+
+    return result

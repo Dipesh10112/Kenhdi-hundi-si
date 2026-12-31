@@ -691,6 +691,27 @@ class Database:
             },
         )
 
+    async def update_batch_chat_branding(
+        self, course_id, chat_id: str, title: str, photo_sig: str
+    ):
+        """Persist last applied group/channel title & photo signature for a batch."""
+        query_ids = (
+            [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
+        )
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
+            {
+                "$set": {
+                    "chat_branding": {
+                        "chat_id": str(chat_id).strip(),
+                        "title": str(title or "").strip(),
+                        "photo_sig": str(photo_sig or "").strip(),
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                }
+            },
+        )
+
     async def update_batch_subjects(self, course_id, selected_subjects: list[str] | None):
         """Persist selected subject/topic names ([] means All Topics) for a saved batch."""
         query_ids = (
