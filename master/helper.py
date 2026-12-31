@@ -88,8 +88,8 @@ def _xor_decrypt_video_file(file_path: str, key: str) -> bool:
 
 
 def _find_downloaded_file(save_dir: str, video_name: str) -> str | None:
-    """Find the downloaded video file regardless of extension (.mp4, .mkv, .webm, .ts)."""
-    for ext in (".mp4", ".mkv", ".webm", ".ts"):
+    """Find the downloaded video file regardless of extension (.mkv, .mp4, .webm, .ts)."""
+    for ext in (".mkv", ".mp4", ".webm", ".ts"):
         candidate = os.path.join(save_dir, f"{video_name}{ext}")
         if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
             return candidate
@@ -382,6 +382,9 @@ def _output_duration_ok(out_dur: float | None, expected_dur: float) -> tuple[boo
         min_dur = max(3.0, expected_dur * 0.8)
         if out_dur < min_dur:
             return False, f"too short ({out_dur:.1f}s vs expected ~{expected_dur:.1f}s)"
+        max_dur = expected_dur * 1.5 + 30.0
+        if out_dur > max_dur:
+            return False, f"too long ({out_dur:.1f}s vs expected ~{expected_dur:.1f}s)"
     elif out_dur is not None and out_dur < 1.0:
         return False, f"too short ({out_dur:.1f}s)"
     return True, ""
@@ -820,7 +823,7 @@ async def _run_fast_ytdlp(
         f'{referer_flag}'
         f'{ua_flag}'
         f'{origin_flag}{extra_hdrs}'
-        f'--merge-output-format mp4/mkv '
+        f'--merge-output-format mkv '
         f'-o {safe_out} {safe_url}'
     )
     proc = await asyncio.create_subprocess_shell(
@@ -864,12 +867,14 @@ async def _run_fast_ytdlp(
 async def _run_ffmpeg_hls(
     stream_url: str, save_dir: str, video_name: str, output_path: str, headers_arg: str, progress_cb=None
 ) -> tuple[bool, str]:
-    """Direct ffmpeg HLS / AES-128 downloader -> MP4 (with robust fallbacks)."""
+    """Direct ffmpeg HLS / AES-128 downloader -> MKV/MP4 (with robust fallbacks)."""
     stream_url_str = str(stream_url)
     is_local_input = not stream_url_str.lower().startswith(("http://", "https://"))
     is_mpd = stream_url_str.split("?", 1)[0].lower().endswith(".mpd")
     hls_opts = "" if is_mpd else "-allowed_extensions ALL "
-    want_mp4 = str(output_path).lower().endswith(".mp4")
+    out_lower = str(output_path).lower()
+    want_mp4 = out_lower.endswith(".mp4")
+    want_mkv = out_lower.endswith((".mkv", ".matroska"))
     # Local rewritten/decrypted manifests use the `file` protocol. HTTP-only
     # input options (`-headers`, `-rw_timeout`) are rejected by ffmpeg for
     # local inputs with "Option headers not found", and
@@ -897,10 +902,13 @@ async def _run_ffmpeg_hls(
         f'{input_part}'
         f'-map "0:v:0?" -map "0:a:0?" -sn -dn '
     )
-    out_tail = (
-        f'-avoid_negative_ts make_zero -max_muxing_queue_size 4096 '
-        + (f'-movflags +faststart -f mp4 {shlex.quote(output_path)}' if want_mp4 else f'{shlex.quote(output_path)}')
-    )
+    if want_mp4:
+        container_tail = f'-movflags +faststart -f mp4 {shlex.quote(output_path)}'
+    elif want_mkv:
+        container_tail = f'-f matroska {shlex.quote(output_path)}'
+    else:
+        container_tail = shlex.quote(output_path)
+    out_tail = f'-avoid_negative_ts make_zero -max_muxing_queue_size 4096 {container_tail}'
     # 1) Fast stream copy (mp4 muxer auto-inserts aac_adtstoasc when needed, but
     #    malformed ADTS frames can make that bsf fail with -22).
     # 2) Copy video + transcode only audio (fixes broken AAC headers/extradata).
@@ -962,7 +970,7 @@ async def _run_ffmpeg_hls(
                 if label.startswith("video-only"):
                     LOGGER.warning(
                         f"[ffmpeg-hls:{label}] Audio could not be decoded; saved video-only "
-                        f"MP4: {os.path.basename(output_path)}"
+                        f"output: {os.path.basename(output_path)}"
                     )
                 return True, ""
             tail = _ffmpeg_err_tail(err)
@@ -2002,17 +2010,20 @@ async def _download_from_hits(
     def _flat(raw: str, limit: int = 1800) -> str:
         return " | ".join(str(raw or "").split())[-limit:]
 
-    async def _finalize_mp4(src_path: str, label: str) -> tuple[str | None, str]:
-        mp4_path, remux_err = await _ensure_mp4_output(src_path, output_path)
-        if not mp4_path or not os.path.exists(mp4_path) or os.path.getsize(mp4_path) <= 0:
-            return None, remux_err or "MP4 finalize failed"
-        if remux_err:
-            LOGGER.warning(f"[{label}] MP4 finalize warning -> {_flat(remux_err, 500)}")
+    async def _finalize_output(src_path: str, label: str) -> tuple[str | None, str]:
+        final_path = src_path
+        remux_err = ""
+        if str(output_path).lower().endswith(".mp4"):
+            final_path, remux_err = await _ensure_mp4_output(src_path, output_path)
+            if remux_err:
+                LOGGER.warning(f"[{label}] MP4 finalize warning -> {_flat(remux_err, 500)}")
+        if not final_path or not os.path.exists(final_path) or os.path.getsize(final_path) <= 0:
+            return None, remux_err or "Output finalize failed"
         LOGGER.info(
             f"[{label}] Downloaded: {video_name} "
-            f"({os.path.getsize(mp4_path)} bytes, {os.path.splitext(mp4_path)[1] or '.mp4'})"
+            f"({os.path.getsize(final_path)} bytes, {os.path.splitext(final_path)[1] or '.mkv'})"
         )
-        return mp4_path, ""
+        return final_path, ""
 
     last_err = ""
     hls_checked: list[tuple[str, dict, str, str]] = []
@@ -2032,7 +2043,7 @@ async def _download_from_hits(
                     local_m3u8, save_dir, video_name, output_path, h_str, progress_cb=progress_cb
                 )
                 if ok:
-                    done_path, fin_err = await _finalize_mp4(output_path, "ffmpeg-hls-resolved")
+                    done_path, fin_err = await _finalize_output(output_path, "ffmpeg-hls-resolved")
                     if done_path:
                         return done_path, ""
                     last_err = fin_err
@@ -2063,7 +2074,7 @@ async def _download_from_hits(
         if found:
             if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
                 _xor_decrypt_video_file(found, dec_key)
-            done_path, fin_err = await _finalize_mp4(found, "yt-dlp-16x")
+            done_path, fin_err = await _finalize_output(found, "yt-dlp-16x")
             if done_path:
                 return done_path, ""
             last_err = fin_err
@@ -2079,7 +2090,7 @@ async def _download_from_hits(
             if ok:
                 if dec_key and cand.split("?")[0].lower().endswith((".mp4", ".mkv", ".webm")):
                     _xor_decrypt_video_file(output_path, dec_key)
-                done_path, fin_err = await _finalize_mp4(output_path, "ffmpeg-hls")
+                done_path, fin_err = await _finalize_output(output_path, "ffmpeg-hls")
                 if done_path:
                     return done_path, ""
                 last_err = fin_err
@@ -2160,7 +2171,7 @@ async def download_video(
     try:
         video_name = await sanitize_name(name)
         os.makedirs(save_dir, exist_ok=True)
-        output_path = os.path.join(save_dir, f"{video_name}.mp4")
+        output_path = os.path.join(save_dir, f"{video_name}.mkv")
 
         def _set_err(msg_txt: str):
             if error_out is not None and msg_txt:
@@ -2361,15 +2372,6 @@ async def _video_dimensions(video) -> tuple[int, int]:
 async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, thumbs=None, progress_cb=None, log_forum_id=None, course_id=None, fallback_thumbs=()):
     thumb = None
     try:
-        # Final safety net: uploads are always MP4 when the source is convertible.
-        try:
-            mp4_path, remux_err = await _ensure_mp4_output(filename, filename)
-            if mp4_path:
-                filename = mp4_path
-            if remux_err:
-                LOGGER.warning(f"[MP4 Finalize] send_vid fallback error -> {remux_err[:300]}")
-        except Exception as remux_ex:
-            LOGGER.warning(f"[MP4 Finalize] send_vid check failed -> {remux_ex}")
         frame_only = str(thumbs or "").strip().lower() in {"off", "__off__", "without"}
         if frame_only:
             # Skip custom/app thumbnail images, but extract a video frame so Telegram shows a proper preview.
@@ -2387,7 +2389,7 @@ async def send_vid(bot, url, caption, filename, name, chat_id, forum_id=None, th
 
         dur = await duration(filename)
         vid_w, vid_h = await _video_dimensions(filename)
-        ext = os.path.splitext(filename)[1] or ".mp4"
+        ext = os.path.splitext(filename)[1] or ".mkv"
 
         last_edit = [0.0]
         start_up = time.time()
