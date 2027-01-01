@@ -3869,7 +3869,7 @@ async def _log_login_event(
     return True
 
 
-async def add_batch(bot, m, api, app_name):
+async def add_batch(bot, m, api, app_name, owner_user_id: int | None = None):
     """Multi-step batch add flow with Saved Login Prompt & Smart Group Resume/Re-upload Confirmation."""
     group_status_msg = None
     active_editable = None
@@ -3877,6 +3877,14 @@ async def add_batch(bot, m, api, app_name):
     try:
         api = _normalize_api(api)
         chat_id = m.chat.id
+        if owner_user_id is not None:
+            owner_uid = int(owner_user_id)
+        else:
+            fu = getattr(m, "from_user", None)
+            if fu and not getattr(fu, "is_bot", False) and getattr(fu, "id", None):
+                owner_uid = int(fu.id)
+            else:
+                owner_uid = int(chat_id)
         clean_token = ""
         userid = ""
         password = ""
@@ -4318,9 +4326,56 @@ async def add_batch(bot, m, api, app_name):
         force_reupload = False
         route_only_subjects = False
         existing_raw = await db_instance.get_batch(course_id)
+        save_owner_uid = owner_uid
+        existing_owner_uid = db_instance._norm_uid((existing_raw or {}).get("user_id"))
+        existing_is_deleted = bool((existing_raw or {}).get("user_deleted"))
+        if (
+            existing_raw
+            and not existing_is_deleted
+            and existing_owner_uid is not None
+            and existing_owner_uid > 0
+            and existing_owner_uid != owner_uid
+        ):
+            if not db_instance.is_admin(owner_uid):
+                await edit_ui_message(
+                    bot,
+                    editable1,
+                    f"<blockquote><b>⚠️ BATCH ID ALREADY SAVED</b></blockquote>\n\n"
+                    f"<blockquote>🆔 <b>Batch ID:</b> <code>{html.escape(str(course_id))}</code>\n"
+                    f"📚 <b>Batch:</b> {html.escape(str(existing_raw.get('select') or batch_name))}</blockquote>\n\n"
+                    f"<i>Yeh Batch ID kisi aur user ke Saved Batches me active hai. "
+                    f"Overwrite rok diya gaya hai taaki unka saved batch hide na ho.</i>\n"
+                    f"<i>Batch reassign karwane ke liye Admin se contact karein.</i>",
+                )
+                return
+            own_text = (
+                f"<blockquote><b>👤 DIFFERENT BATCH OWNER DETECTED</b></blockquote>\n\n"
+                f"<blockquote>🆔 <b>Batch ID:</b> <code>{html.escape(str(course_id))}</code>\n"
+                f"📚 <b>Batch:</b> {html.escape(str(existing_raw.get('select') or batch_name))}\n"
+                f"👤 <b>Current Owner:</b> <code>{existing_owner_uid}</code>\n"
+                f"👑 <b>Your ID:</b> <code>{owner_uid}</code></blockquote>\n\n"
+                f"<i>Save karte waqt owner kaun rahe?</i>"
+            )
+            kb_own = KM(
+                [
+                    [KB(f"👤 Keep Owner ({existing_owner_uid})", callback_data="bown:keep", style="success")],
+                    [KB(f"👑 Assign to Me ({owner_uid})", callback_data="bown:mine", style="primary")],
+                    [KB("❌ Cancel", callback_data="bown:cancel", style="danger")],
+                ]
+            )
+            await edit_ui_message(bot, editable1, own_text, reply_markup=kb_own)
+            own_choice = await _wait_for_button_click(
+                bot, chat_id, editable1.id, ("bown:",), timeout=180
+            )
+            if not own_choice or own_choice == "bown:cancel":
+                await editable1.edit_text("<blockquote><b>❌ BATCH OPERATION CANCELLED</b></blockquote>")
+                return
+            if own_choice == "bown:keep":
+                save_owner_uid = existing_owner_uid
+
         existing = (
             existing_raw
-            if (existing_raw and db_instance.is_batch_visible(chat_id, existing_raw))
+            if (existing_raw and db_instance.is_batch_visible(owner_uid, existing_raw))
             else None
         )
         if existing_raw and not existing:
@@ -4427,7 +4482,7 @@ async def add_batch(bot, m, api, app_name):
                 await db_instance.update_batch_subject_group(course_id, sel_subj, group_id)
         else:
             await db_instance.add_batch(
-                user_id=chat_id,
+                user_id=save_owner_uid,
                 course_id=course_id,
                 api=api,
                 token=clean_token,

@@ -652,7 +652,9 @@ async def cb_appx_router(client, query):
             f"🔗 <b>API:</b> <code>{html.escape(api_url)}</code></blockquote>\n\n"
             f"⏳ <i>Checking saved session...</i>",
         )
-        asyncio.create_task(add_batch(client, status_msg or query.message, api_url, app_name))
+        asyncio.create_task(
+            add_batch(client, status_msg or query.message, api_url, app_name, owner_user_id=query.from_user.id)
+        )
 
 
 @Client.on_callback_query(filters.regex(r"^appx_custom"), group=-1)
@@ -701,7 +703,9 @@ async def cb_custom_appx_api(client, query):
             f"🔗 <b>API:</b> <code>{html.escape(chosen['api'])}</code></blockquote>\n\n"
             f"⏳ <i>Checking saved session...</i>",
         )
-        asyncio.create_task(add_batch(client, status_msg or query.message, chosen["api"], chosen["name"]))
+        asyncio.create_task(
+            add_batch(client, status_msg or query.message, chosen["api"], chosen["name"], owner_user_id=query.from_user.id)
+        )
         return
 
     # Entry point: appx_custom
@@ -842,7 +846,9 @@ async def cb_custom_appx_api(client, query):
             f"🔗 <b>API:</b> <code>{html.escape(chosen['api'])}</code></blockquote>\n\n"
             f"⏳ <i>Checking saved session...</i>",
         )
-        asyncio.create_task(add_batch(client, status_msg or prompt_msg, chosen["api"], chosen["name"]))
+        asyncio.create_task(
+            add_batch(client, status_msg or prompt_msg, chosen["api"], chosen["name"], owner_user_id=query.from_user.id)
+        )
         return
 
     _CUSTOM_API_CHOICES[chat_id] = entries
@@ -864,7 +870,10 @@ async def cb_custom_appx_api(client, query):
 # ==========================================
 # 3. SAVED BATCHES ROUTERS -> modules/saved_batches.py
 # ==========================================
-@Client.on_callback_query(filters.regex(r"^(show_batch_list|manage_batch:|batch_action:|confirm_del:)"), group=-1)
+@Client.on_callback_query(
+    filters.regex(r"^(show_batch_list(:[0-9]+)?|manage_batch:|batch_action:|confirm_del:|deleted_batches:|restore_batch:)"),
+    group=-1,
+)
 async def cb_batch_manager(client, query):
     if not await _check_cb_auth(query, client):
         return

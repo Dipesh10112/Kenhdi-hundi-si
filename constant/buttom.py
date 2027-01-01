@@ -541,7 +541,7 @@ def help_keyboard():
     c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     keyboard = KM([
         [KB(a_txt, callback_data="appxlist", style=a_st)],
-        [KB(b_txt, callback_data="show_batch", style=b_st)],
+        [KB(b_txt, callback_data="show_batch_list", style=b_st)],
         [KB("⚙️ Manage Batch", callback_data="manage_batch")],
         [KB("🗑️ Delete Batch", callback_data="delete_batch", style="danger")],
         [get_contact_button("📞 Contact", style="primary")],
@@ -555,7 +555,7 @@ def home():
     c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     keyboard = KM([
         [KB("📱 Add Batch", callback_data="appxlist", style="primary")],
-        [KB("📊 My Batches", callback_data="show_batch", style="success"), KB("⚙️ Manage", callback_data="manage_batch")],
+        [KB("📊 My Batches", callback_data="show_batch_list", style="success"), KB("⚙️ Manage", callback_data="manage_batch")],
         [KB("🗑️ Delete Batch", callback_data="delete_batch", style="danger")],
         [KB("📚 Help", callback_data="help"), KB("⚖️ Legal", callback_data="legal")],
         [KB(c_txt, callback_data="close", style=c_st)]

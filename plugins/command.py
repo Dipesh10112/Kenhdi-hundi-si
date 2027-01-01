@@ -17,6 +17,7 @@ from modules.saved_batches import (
     handle_autoupload_command,
     handle_cleandups_command,
     handle_delbatch_command,
+    handle_deleted_batches_command,
     handle_reupload_command,
 )
 from modules.shortener import (
@@ -233,6 +234,14 @@ async def clean_dups_cmd(client, message):
     if not await _require_verified_or_prompt(client, message):
         return
     await handle_cleandups_command(client, message)
+
+
+@Client.on_message(filters.command(["deleted", "delete_logs", "deletedbatches"]), group=-1)
+async def deleted_batches_cmd(client, message):
+    if not message.from_user or not _is_admin(message.from_user.id):
+        await message.reply_text("<blockquote><b>🚫 ADMIN ONLY</b></blockquote>\n<i>Yeh command sirf Admin ke liye hai.</i>")
+        return
+    await handle_deleted_batches_command(client, message)
 
 
 # ==========================================

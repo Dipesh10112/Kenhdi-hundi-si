@@ -39,8 +39,29 @@ class Database:
         self.verify_tokens = self.db.verify_tokens
         self.settings = self.db.settings
         self.app_logins = self.db.app_logins
+        self.delete_logs = self.db.delete_logs
         self._auth_cache: dict[int, tuple[float, bool]] = {}
         self._shortener_cache: tuple[float, dict] | None = None
+
+    @staticmethod
+    def _norm_uid(raw_val) -> int | None:
+        """Normalize Telegram user ID from int, numeric str, or integer float."""
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        if isinstance(raw_val, int):
+            return raw_val
+        if isinstance(raw_val, float):
+            return int(raw_val) if raw_val.is_integer() else None
+        s = str(raw_val).strip()
+        if not s:
+            return None
+        if s.lstrip("-").isdigit():
+            return int(s)
+        try:
+            f = float(s)
+            return int(f) if f.is_integer() else None
+        except (TypeError, ValueError):
+            return None
 
     async def ensure_indexes(self):
         """Create non-unique MongoDB indexes once at startup to eliminate full collection scans."""
@@ -56,6 +77,8 @@ class Database:
             (self.uploaded_files, [("course_id", 1), ("group_msg_id", 1)]),
             (self.uploaded_files, [("course_id", 1), ("chat_id", 1), ("forum_id", 1), ("group_msg_id", 1)]),
             (self.msg_logs, [("url_key", 1)]),
+            (self.delete_logs, [("deleted_at", -1)]),
+            (self.delete_logs, [("course_id", 1)]),
         )
         created = 0
         for col, keys in specs:
@@ -734,9 +757,39 @@ class Database:
             },
         )
 
+    async def log_batch_deletion(
+        self,
+        course_id,
+        batch_doc: dict | None,
+        deleted_by=None,
+        delete_type: str = "soft_user",
+    ):
+        """Persist an audit trail entry in delete_logs for user soft-deletes & admin permanent deletes."""
+        try:
+            doc = batch_doc or {}
+            entry = {
+                "course_id": str(course_id).strip(),
+                "batch_name": str(doc.get("select") or "Unknown").strip(),
+                "owner_user_id": self._norm_uid(doc.get("user_id"))
+                if self._norm_uid(doc.get("user_id")) is not None
+                else doc.get("user_id"),
+                "deleted_by": self._norm_uid(deleted_by)
+                if self._norm_uid(deleted_by) is not None
+                else deleted_by,
+                "delete_type": str(delete_type or "soft_user").strip(),
+                "group_id": str(doc.get("group_id") or "").strip(),
+                "api": str(doc.get("api") or "").strip(),
+                "deleted_at": datetime.now(timezone.utc).isoformat(),
+            }
+            await self.delete_logs.insert_one(entry)
+        except Exception as e:
+            LOGGER.warning(f"[DeleteLog] Could not record deletion for batch {course_id}: {e}")
+
     async def soft_delete_batch_for_user(self, user_id: int, course_id) -> bool:
         """Hide/remove a saved batch for a non-admin user while keeping it for admins."""
-        uid = int(user_id)
+        uid = self._norm_uid(user_id)
+        if uid is None:
+            return False
         cid_str = str(course_id).strip()
         query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [cid_str]
 
@@ -744,8 +797,8 @@ class Database:
         if not doc:
             return False
 
-        owner_id = doc.get("user_id")
-        if str(owner_id) != str(uid):
+        owner_uid = self._norm_uid(doc.get("user_id"))
+        if owner_uid != uid:
             return False
 
         res = await self.batches.update_many(
@@ -759,7 +812,13 @@ class Database:
                 "$addToSet": {"deleted_by_users": uid},
             },
         )
-        return res.modified_count > 0 or res.matched_count > 0
+        ok = res.modified_count > 0 or res.matched_count > 0
+        if ok:
+            await self.log_batch_deletion(cid_str, doc, deleted_by=uid, delete_type="soft_user")
+            LOGGER.info(
+                f"[Batch Soft-Deleted] course_id={cid_str} | owner={owner_uid} | deleted_by={uid}"
+            )
+        return ok
 
     def is_batch_visible(self, viewer_user_id: int, batch_doc: dict | None, respect_admin: bool = True) -> bool:
         """Check whether a batch is visible to the viewer (admins see all unless respect_admin=False)."""
@@ -767,25 +826,92 @@ class Database:
             return False
         if respect_admin and self.is_admin(viewer_user_id):
             return True
-        uid = int(viewer_user_id)
-        if str(batch_doc.get("user_id")) != str(uid) or batch_doc.get("user_deleted"):
+        uid = self._norm_uid(viewer_user_id)
+        owner_uid = self._norm_uid(batch_doc.get("user_id"))
+        if uid is None or owner_uid != uid or batch_doc.get("user_deleted"):
             return False
-        deleted_list = [int(x) for x in batch_doc.get("deleted_by_users", []) if str(x).isdigit()]
-        return uid not in deleted_list
+        deleted_set = {
+            norm for x in (batch_doc.get("deleted_by_users") or [])
+            if (norm := self._norm_uid(x)) is not None
+        }
+        return uid not in deleted_set
 
-    async def get_visible_batches(self, viewer_user_id: int, limit: int = 50) -> list[dict]:
+    async def get_visible_batches(self, viewer_user_id: int, limit: int = 200) -> list[dict]:
         """Admins see all batches (including user-deleted ones); users see only their active batches."""
         if self.is_admin(viewer_user_id):
-            return await self.batches.find({}).to_list(length=limit)
+            return (
+                await self.batches.find({})
+                .sort("updated_at", -1)
+                .to_list(length=limit)
+            )
 
-        uid = int(viewer_user_id)
-        return await self.batches.find(
+        uid = self._norm_uid(viewer_user_id)
+        if uid is None:
+            return []
+        return (
+            await self.batches.find(
+                {
+                    "user_id": {"$in": [uid, str(uid)]},
+                    "user_deleted": {"$ne": True},
+                    "deleted_by_users": {"$nin": [uid, str(uid)]},
+                }
+            )
+            .sort("updated_at", -1)
+            .to_list(length=limit)
+        )
+
+    async def get_deleted_batches(self, limit: int = 50) -> list[dict]:
+        """Return all soft-deleted batches (still restorable by Admin), newest first."""
+        return (
+            await self.batches.find(
+                {
+                    "$or": [
+                        {"user_deleted": True},
+                        {"status": "deleted_by_user"},
+                        {"deleted_by_users": {"$exists": True, "$ne": []}},
+                    ]
+                }
+            )
+            .sort("updated_at", -1)
+            .to_list(length=limit)
+        )
+
+    async def get_delete_logs(self, limit: int = 30) -> list[dict]:
+        """Return recent batch deletion audit logs (both user soft-deletes & admin permanent deletes)."""
+        return (
+            await self.delete_logs.find({})
+            .sort("deleted_at", -1)
+            .to_list(length=limit)
+        )
+
+    async def restore_deleted_batch(self, course_id) -> dict | None:
+        """Restore a soft-deleted batch back to the owner's active Saved Batches list."""
+        cid_str = str(course_id).strip()
+        query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [cid_str]
+        doc = await self.batches.find_one({"course_id": {"$in": query_ids}})
+        if not doc:
+            return None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await self.batches.update_many(
+            {"course_id": {"$in": query_ids}},
             {
-                "user_id": {"$in": [uid, str(uid)]},
-                "user_deleted": {"$ne": True},
-                "deleted_by_users": {"$ne": uid},
-            }
-        ).to_list(length=limit)
+                "$set": {
+                    "user_deleted": False,
+                    "deleted_by_users": [],
+                    "status": "stopped",
+                    "updated_at": now_iso,
+                }
+            },
+        )
+        restored = dict(doc)
+        restored["user_deleted"] = False
+        restored["deleted_by_users"] = []
+        restored["status"] = "stopped"
+        restored["updated_at"] = now_iso
+        LOGGER.info(
+            f"[Batch Restored] course_id={cid_str} | owner={self._norm_uid(doc.get('user_id'))}"
+        )
+        return restored
 
     async def save_batch_status(self, user_id, course_id, status: str):
         query_ids = (
@@ -822,12 +948,20 @@ class Database:
             }
         ).to_list(length=200)
 
-    async def delete_batch_completely(self, course_id, chat_id=None) -> dict:
+    async def delete_batch_completely(self, course_id, chat_id=None, deleted_by=None) -> dict:
         """Completely delete batch config, uploaded history, log cache (msg_logs), and topic cache."""
         cid_str = str(course_id).strip()
         query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [cid_str]
 
         batch_doc = await self.batches.find_one({"course_id": {"$in": query_ids}})
+        if batch_doc:
+            await self.log_batch_deletion(
+                cid_str, batch_doc, deleted_by=deleted_by, delete_type="permanent_admin"
+            )
+            LOGGER.info(
+                f"[Batch Permanently Deleted] course_id={cid_str} | "
+                f"owner={self._norm_uid(batch_doc.get('user_id'))} | deleted_by={deleted_by}"
+            )
         target_chat = str(
             chat_id or (batch_doc.get("group_id") if batch_doc else "")
         ).strip()

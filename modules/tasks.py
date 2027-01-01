@@ -360,13 +360,13 @@ async def stop_and_cleanup_batch(course_id=None, user_id=None, enforce_owner: bo
     return stopped
 
 
-async def delete_batch_data(course_id, chat_id=None, bot=None) -> dict:
+async def delete_batch_data(course_id, chat_id=None, bot=None, deleted_by=None) -> dict:
     """Stop batch, wipe DB records, log cache (msg_logs), target topic cache, & temp folder (preserves Telegram Log Group)."""
     cid = str(course_id).strip()
     request_stop_batch(cid)
     from modules.scheduler import cancel_batch_scheduler
     cancel_batch_scheduler(cid)
-    res = await db_instance.delete_batch_completely(cid, chat_id=chat_id)
+    res = await db_instance.delete_batch_completely(cid, chat_id=chat_id, deleted_by=deleted_by)
 
     target_chat = res.get("chat_id")
     if target_chat:

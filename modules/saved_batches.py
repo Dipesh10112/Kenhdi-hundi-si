@@ -15,6 +15,7 @@ import html
 import json
 import re
 from functools import wraps
+from pyrogram.errors import QueryIdInvalid
 
 from constant import msg
 from constant.buttom import KB, KM, edit_ui_message, get_ui_btn, send_ui_message
@@ -69,6 +70,89 @@ def back_close_keyboard() -> KM:
     h_txt, h_st = get_ui_btn("home", "🏠 Home", "primary")
     c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
     return KM([[KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)]])
+
+
+async def _safe_cb_answer(query, *args, **kwargs):
+    """Ignore expired QUERY_ID_INVALID errors when answering slow callback taps."""
+    try:
+        return await query.answer(*args, **kwargs)
+    except QueryIdInvalid:
+        return None
+    except Exception as e:
+        if "QUERY_ID_INVALID" in str(e).upper():
+            return None
+        return None
+
+
+def _fmt_utc_short(raw_iso: str | None) -> str:
+    s = str(raw_iso or "").strip()
+    return s[:19].replace("T", " ") + "Z" if len(s) >= 19 else (s or "N/A")
+
+
+async def render_deleted_batches_view(page: int = 0) -> tuple[str, KM]:
+    """Build Admin-only Deleted Batches & Audit Logs view with Restore buttons."""
+    page = max(0, int(page or 0))
+    soft_batches = await db_instance.get_deleted_batches(limit=50)
+    logs = await db_instance.get_delete_logs(limit=20)
+
+    page_size = 8
+    total_soft = len(soft_batches)
+    total_pages = max(1, (total_soft + page_size - 1) // page_size)
+    page = min(page, total_pages - 1)
+    chunk = soft_batches[page * page_size : (page + 1) * page_size]
+
+    lines = [
+        f"<blockquote><b>🗑️ DELETED BATCHES &amp; AUDIT LOGS</b></blockquote>\n",
+        f"<i>Soft-deleted batches restore kiye ja sakte hain; permanent/historical deletes neeche audit log me hain.</i>\n",
+    ]
+    rows = []
+    if chunk:
+        lines.append(f"<b>♻️ Soft-Deleted Batches ({total_soft})</b>")
+        for b in chunk:
+            cid = str(b.get("course_id") or "N/A")
+            cname = html.escape(str(b.get("select") or "Unknown")[:28])
+            owner = b.get("user_id", "N/A")
+            del_by = ", ".join(str(x) for x in (b.get("deleted_by_users") or [])) or str(owner)
+            ts = _fmt_utc_short(b.get("updated_at"))
+            lines.append(
+                f"• <code>{html.escape(cid)}</code> — <b>{cname}</b>\n"
+                f"  <i>Owner:</i> <code>{html.escape(str(owner))}</code> | "
+                f"<i>Del By:</i> <code>{html.escape(del_by)}</code> | <code>{ts}</code>"
+            )
+            rows.append([KB(f"♻️ Restore [{cid}] {str(b.get('select') or 'Batch')[:20]}", callback_data=f"restore_batch:{cid}", style="success")])
+    else:
+        lines.append("<b>♻️ Soft-Deleted Batches:</b> <i>None</i>")
+
+    if logs:
+        lines.append(f"\n<b>🪵 Recent Delete Logs ({len(logs)})</b>")
+        for lg in logs[:10]:
+            cid = html.escape(str(lg.get("course_id") or "N/A"))
+            bname = html.escape(str(lg.get("batch_name") or "Unknown")[:24])
+            d_by = html.escape(str(lg.get("deleted_by") if lg.get("deleted_by") is not None else "N/A"))
+            d_own = html.escape(str(lg.get("owner_user_id") if lg.get("owner_user_id") is not None else "N/A"))
+            d_type = "Perm" if lg.get("delete_type") == "permanent_admin" else "Soft"
+            ts = _fmt_utc_short(lg.get("deleted_at"))
+            lines.append(
+                f"• <code>[{d_type}] {cid}</code> {bname} — by <code>{d_by}</code> (own <code>{d_own}</code>) • <code>{ts}</code>"
+            )
+    else:
+        lines.append("\n<b>🪵 Recent Delete Logs:</b> <i>Abhi tak koi delete log nahi hai.</i>")
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(KB("⬅️ Prev", callback_data=f"deleted_batches:{page - 1}"))
+        nav.append(KB(f"{page + 1}/{total_pages}", callback_data=f"deleted_batches:{page}"))
+        if page + 1 < total_pages:
+            nav.append(KB("Next ➡️", callback_data=f"deleted_batches:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([KB("🔄 Refresh", callback_data=f"deleted_batches:{page}", style="primary"), KB("📋 My Batches", callback_data="show_batch_list", style="success")])
+    rows.append([KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")])
+    text = "\n".join(lines)
+    if len(text) > 3950:
+        text = text[:3940] + "\n…"
+    return text, KM(rows)
 
 
 def _extract_host_from_rl_error(err, fallback_host: str = "") -> str:
@@ -1382,31 +1466,57 @@ async def prompt_custom_subjects(client, message, uid: int, cid: str, subject_na
 # ==========================================
 @_rate_limit_callback_safe
 async def handle_batch_manager(client, query):
-    """Handle show_batch_list, manage_batch:<cid>, confirm_del:<cid>, and batch_action:<act>:<cid>."""
+    """Handle show_batch_list[:page], manage_batch:<cid>, confirm_del:<cid>, batch_action:<act>:<cid>, deleted_batches:<page>, restore_batch:<cid>."""
     data = query.data
     uid = query.from_user.id
-    await query.answer()
 
-    if data == "show_batch_list":
-        batches = await db_instance.get_visible_batches(uid, limit=50)
+    if data == "show_batch_list" or data.startswith("show_batch_list:"):
+        await _safe_cb_answer(query)
+        page = 0
+        if ":" in data:
+            raw_p = data.split(":", 1)[1].strip()
+            page = int(raw_p) if raw_p.isdigit() else 0
+
+        batches = await db_instance.get_visible_batches(uid, limit=200)
+        is_adm = db_instance.is_admin(uid)
         if not batches:
+            kb_rows = []
+            if is_adm:
+                kb_rows.append([KB("🗑️ Deleted Batches & Logs", callback_data="deleted_batches:0", style="danger")])
+            h_txt, h_st = get_ui_btn("home", "🏠 Home", "primary")
+            c_txt, c_st = get_ui_btn("close", "❌ Close", "danger")
+            kb_rows.append([KB(h_txt, callback_data="home", style=h_st), KB(c_txt, callback_data="close", style=c_st)])
             await edit_ui_message(
                 client,
                 query.message,
                 "<blockquote><b>📭 NO SAVED BATCHES</b></blockquote>\n\n"
                 "<i>Tap <b>Select AppX / ClassX App</b> on the home menu to add your first batch.</i>",
-                reply_markup=back_close_keyboard(),
+                reply_markup=KM(kb_rows),
             )
             return
 
-        is_adm = db_instance.is_admin(uid)
+        page_size = 20
+        total_pages = max(1, (len(batches) + page_size - 1) // page_size)
+        page = max(0, min(page, total_pages - 1))
+        chunk = batches[page * page_size : (page + 1) * page_size]
+
         rows = []
-        for b in batches:
+        for b in chunk:
             cid = b.get("course_id")
             cname = str(b.get("select", "Batch"))[:24]
             sched_tag = " ⏰" if b.get("time") else ""
             tag = " [Del]" if (is_adm and b.get("user_deleted")) else ""
             rows.append([KB(f"📚 [{cid}] {cname}{sched_tag}{tag}", callback_data=f"manage_batch:{cid}")])
+        if total_pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(KB("⬅️ Prev", callback_data=f"show_batch_list:{page - 1}"))
+            nav.append(KB(f"📄 {page + 1}/{total_pages}", callback_data=f"show_batch_list:{page}"))
+            if page + 1 < total_pages:
+                nav.append(KB("Next ➡️", callback_data=f"show_batch_list:{page + 1}"))
+            rows.append(nav)
+        if is_adm:
+            rows.append([KB("🗑️ Deleted Batches & Logs", callback_data="deleted_batches:0", style="danger")])
         rows.append([KB("🏠 Home", callback_data="home", style="primary"), KB("❌ Close", callback_data="close", style="danger")])
 
         await edit_ui_message(
@@ -1417,6 +1527,44 @@ async def handle_batch_manager(client, query):
             reply_markup=KM(rows),
         )
         return
+
+    if data.startswith("deleted_batches:"):
+        if not db_instance.is_admin(uid):
+            await _safe_cb_answer(query, "🚫 Admin only!", show_alert=True)
+            return
+        await _safe_cb_answer(query)
+        raw_p = data.split(":", 1)[1].strip()
+        page = int(raw_p) if raw_p.isdigit() else 0
+        text, markup = await render_deleted_batches_view(page=page)
+        await edit_ui_message(client, query.message, text, reply_markup=markup)
+        return
+
+    if data.startswith("restore_batch:"):
+        if not db_instance.is_admin(uid):
+            await _safe_cb_answer(query, "🚫 Admin only!", show_alert=True)
+            return
+        cid = data.split(":", 1)[1].strip()
+        restored = await db_instance.restore_deleted_batch(cid)
+        if not restored:
+            await _safe_cb_answer(query, "❌ Batch DB me nahi mila (shayad permanently delete ho chuka hai).", show_alert=True)
+            return
+        try:
+            from modules.scheduler import schedule_or_reschedule_batch
+            if str(restored.get("time") or "").strip():
+                await schedule_or_reschedule_batch(client, cid)
+        except Exception as e:
+            LOGGER.warning(f"Restore reschedule warning for batch {cid}: {e}")
+        await _safe_cb_answer(query, f"✅ Batch {cid} restored!", show_alert=False)
+        text, markup = await render_deleted_batches_view(page=0)
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>✅ BATCH {html.escape(str(cid))} RESTORED</b></blockquote>\n\n{text}",
+            reply_markup=markup,
+        )
+        return
+
+    await _safe_cb_answer(query)
 
     if data.startswith("manage_batch:"):
         cid = data.split(":", 1)[1]
@@ -1500,7 +1648,7 @@ async def handle_batch_manager(client, query):
             return
 
         if db_instance.is_admin(uid):
-            res = await delete_batch_data(cid, bot=client)
+            res = await delete_batch_data(cid, bot=client, deleted_by=uid)
             await edit_ui_message(
                 client,
                 query.message,
@@ -2311,7 +2459,7 @@ async def handle_delbatch_command(client, message):
         return await message.reply_text(f"<blockquote><b>❌ BATCH NOT FOUND</b>\nID <code>{batch_id}</code> is not in your saved batches.</blockquote>")
 
     if db_instance.is_admin(uid):
-        res = await delete_batch_data(batch_id, bot=client)
+        res = await delete_batch_data(batch_id, bot=client, deleted_by=uid)
         await message.reply_text(
             f"<blockquote><b>🗑️ BATCH PERMANENTLY DELETED</b></blockquote>\n\n"
             f"<blockquote>🆔 <b>Batch ID:</b> <code>{batch_id}</code>\n"
@@ -2398,3 +2546,12 @@ async def handle_autoupload_command(client, message):
         reply_text,
         reply_markup=get_schedule_selector_keyboard(cid, current_time=new_time, include_back=True),
     )
+
+
+async def handle_deleted_batches_command(client, message):
+    """Admin-only /deleted command showing soft-deleted batches (with Restore) & delete_logs audit trail."""
+    if not message.from_user or not db_instance.is_admin(message.from_user.id):
+        await message.reply_text("<blockquote><b>🚫 ADMIN ONLY</b></blockquote>\n<i>Yeh command sirf Admin ke liye hai.</i>")
+        return
+    text, markup = await render_deleted_batches_view(page=0)
+    await send_ui_message(client, message, text, reply_markup=markup)
