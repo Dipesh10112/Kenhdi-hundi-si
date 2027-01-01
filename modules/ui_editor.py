@@ -131,6 +131,7 @@ UI_BUTTON_SPECS: dict[str, tuple[str, str, str | None]] = {
     "reupload": ("Full Re-Upload", "♻️ Full Re-Upload", "primary"),
     "stop": ("Stop Batch", "🛑 Stop", "danger"),
     "delete": ("Delete Batch", "🗑️ Delete", "danger"),
+    "progress_btn": ("Progress Card Button", "📢 Join Channel", "primary"),
 }
 
 UI_BRAND_SPECS: dict[str, str] = {
@@ -138,6 +139,7 @@ UI_BRAND_SPECS: dict[str, str] = {
     "thumb_watermark": "Video Thumbnail Watermark",
     "contact_url": "Contact Admin Link (USERLINK)",
     "tutorial_url": "Tutorial / How-to-Verify Link",
+    "progress_btn_url": "Progress Card Button Link (URL)",
 }
 
 # Capture factory defaults once at module load
@@ -147,6 +149,7 @@ _DEFAULT_BRAND: dict[str, str] = {
     "thumb_watermark": str(_thumbnails_mod.THUMB_WATERMARK),
     "contact_url": str(getattr(Config, "USERLINK", "") or ""),
     "tutorial_url": str(getattr(Config, "TUTORIAL_VIDEO", "") or ""),
+    "progress_btn_url": str(getattr(_captions_mod, "PROGRESS_BTN_URL", "") or ""),
 }
 
 DEFAULT_START_MEDIA = os.path.join(
@@ -400,6 +403,11 @@ def apply_ui_config(cfg: dict | None) -> dict:
     # 3. Apply branding & links
     _captions_mod.DEV_BRAND = clean_brand.get("uploader_brand", _DEFAULT_BRAND["uploader_brand"])
     _captions_mod.USER_HANDLE_CACHE.clear()
+    pb_def_txt, pb_def_st = UI_BUTTON_SPECS["progress_btn"][1], UI_BUTTON_SPECS["progress_btn"][2]
+    pb_ov = clean_btns.get("progress_btn") or {}
+    _captions_mod.PROGRESS_BTN_TEXT = str(pb_ov.get("text") or "").strip() or pb_def_txt
+    _captions_mod.PROGRESS_BTN_STYLE = pb_ov.get("style", pb_def_st) if "style" in pb_ov else pb_def_st
+    _captions_mod.PROGRESS_BTN_URL = clean_brand.get("progress_btn_url", _DEFAULT_BRAND["progress_btn_url"])
     _thumbnails_mod.THUMB_WATERMARK = clean_brand.get("thumb_watermark", _DEFAULT_BRAND["thumb_watermark"])
     Config.USERLINK = clean_brand.get("contact_url", _DEFAULT_BRAND["contact_url"])
     Config.TUTORIAL_VIDEO = clean_brand.get("tutorial_url", _DEFAULT_BRAND["tutorial_url"])
@@ -630,16 +638,27 @@ def _render_button_detail(bkey: str, notice: str = "") -> tuple[str, KM]:
     ov = cur["buttons"].get(bkey) or {}
     eff_txt = str(ov.get("text") or "").strip() or def_txt
     eff_st = ov.get("style", def_st) if "style" in ov else def_st
-    is_custom = bkey in cur["buttons"]
+    is_custom = bkey in cur["buttons"] or (bkey == "progress_btn" and bool(cur["brand"].get("progress_btn_url")))
     prefix = f"<blockquote>{notice}</blockquote>\n\n" if notice else ""
+    link_line = ""
+    if bkey == "progress_btn":
+        eff_url = str(cur["brand"].get("progress_btn_url") or "").strip()
+        link_line = (
+            f"\n🔗 <b>Link:</b> <code>{html.escape(eff_url)}</code>"
+            if eff_url
+            else "\n🔗 <b>Link:</b> <i>Not set (button hidden on progress card)</i>"
+        )
 
     text = (
         f"{prefix}"
         f"<blockquote><b>🔘 EDIT BUTTON: {html.escape(title)}</b></blockquote>\n\n"
         f"<blockquote>🏷 <b>Label:</b> <code>{html.escape(eff_txt)}</code>\n"
-        f"🎨 <b>Color:</b> {_style_badge(eff_st)}\n"
+        f"🎨 <b>Color:</b> {_style_badge(eff_st)}"
+        f"{link_line}\n"
         f"📌 <b>Status:</b> {'🟢 Custom' if is_custom else '⚪ Default'}</blockquote>\n\n"
-        f"<i>Pick a color below or edit the button label:</i>"
+        f"<i>Pick a color below or edit the button label"
+        + (" &amp; link:" if bkey == "progress_btn" else ":")
+        + f"</i>"
     )
     rows = [
         [
@@ -652,6 +671,12 @@ def _render_button_detail(bkey: str, notice: str = "") -> tuple[str, KM]:
         ],
         [KB("✏️ Change Button Text", callback_data=f"ui_cb:btxt:{bkey}", style="primary")],
     ]
+    if bkey == "progress_btn":
+        eff_url = str(cur["brand"].get("progress_btn_url") or "").strip()
+        link_row = [KB("🔗 Change Button Link", callback_data="ui_cb:burl:progress_btn", style="success")]
+        if eff_url:
+            link_row.append(KB("🚫 Hide Button", callback_data="ui_cb:boff:progress_btn", style="danger"))
+        rows.append(link_row)
     if is_custom:
         rows.append([KB("🔄 Reset Button", callback_data=f"ui_cb:brst:{bkey}", style="danger")])
     rows.append([KB("🔙 Back to Buttons", callback_data="ui_cb:cat:btn:0", style="primary")])
@@ -801,9 +826,74 @@ async def handle_ui_callback(client, query):
         bkey = parts[2]
         new_cfg = _clone_active_cfg()
         new_cfg["buttons"].pop(bkey, None)
+        if bkey == "progress_btn":
+            new_cfg["brand"].pop("progress_btn_url", None)
         await _persist_and_apply(new_cfg)
         await query.answer("🔄 Button reset!")
         text, kb = _render_button_detail(bkey, notice="🔄 <b>Button restored to default!</b>")
+        await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if action == "boff" and len(parts) >= 3 and parts[2] == "progress_btn":
+        new_cfg = _clone_active_cfg()
+        new_cfg["brand"].pop("progress_btn_url", None)
+        await _persist_and_apply(new_cfg)
+        await query.answer("🚫 Progress Card button hidden!")
+        text, kb = _render_button_detail("progress_btn", notice="🚫 <b>Progress Card button hidden (link cleared).</b>")
+        await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if action == "burl" and len(parts) >= 3 and parts[2] == "progress_btn":
+        await query.answer()
+        back_kb = KM([[KB("🔙 Cancel", callback_data="ui_cb:btn:progress_btn", style="danger")]])
+        cur_url = str(_ACTIVE_UI_CONFIG["brand"].get("progress_btn_url") or "").strip()
+        await edit_ui_message(
+            client,
+            query.message,
+            f"<blockquote><b>🔗 PROGRESS CARD BUTTON LINK</b></blockquote>\n\n"
+            f"📌 <b>Current:</b> <code>{html.escape(cur_url or 'Not Set (Hidden)')}</code>\n\n"
+            f"Send a valid URL (<code>https://t.me/Channel</code>, <code>https://...</code>, or <code>@username</code>).\n"
+            f"Send <code>off</code> to hide the button, or <code>/cancel</code>:",
+            reply_markup=back_kb,
+        )
+        try:
+            inp = await client.listen(chat_id=query.message.chat.id, timeout=120)
+        except (ListenerCancelled, asyncio.TimeoutError):
+            text, kb = _render_button_detail("progress_btn", notice="❌ <b>Cancelled or timed out.</b>")
+            await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+
+        raw_url = str(inp.text or "").strip() if inp else ""
+        try:
+            await inp.delete()
+        except Exception:
+            pass
+        if raw_url.lower() in {"/cancel", "cancel"}:
+            text, kb = _render_button_detail("progress_btn")
+            await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+
+        new_cfg = _clone_active_cfg()
+        if raw_url.lower() in {"off", "none", "no", "null", "remove", "clear", "reset"}:
+            new_cfg["brand"].pop("progress_btn_url", None)
+            await _persist_and_apply(new_cfg)
+            text, kb = _render_button_detail("progress_btn", notice="🚫 <b>Progress Card button hidden!</b>")
+            await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
+            return
+
+        norm_u = _normalize_link(raw_url)
+        if not norm_u:
+            await edit_ui_message(
+                client,
+                query.message,
+                "<blockquote><b>❌ INVALID URL</b></blockquote>\n<i>Send a valid link (<code>https://...</code>, <code>t.me/...</code>, or <code>@username</code>).</i>",
+                reply_markup=back_kb,
+            )
+            return
+
+        new_cfg["brand"]["progress_btn_url"] = norm_u
+        await _persist_and_apply(new_cfg)
+        text, kb = _render_button_detail("progress_btn", notice=f"✅ <b>Button link updated!</b>\n<code>{html.escape(norm_u)}</code>")
         await edit_ui_message(client, query.message, text, reply_markup=kb, disable_web_page_preview=True)
         return
 
@@ -885,10 +975,10 @@ async def handle_ui_callback(client, query):
             return
 
         new_cfg = _clone_active_cfg()
-        if raw_val.lower() == "reset":
+        if raw_val.lower() == "reset" or (bkey == "progress_btn_url" and raw_val.lower() in {"off", "none", "no", "null", "remove", "clear"}):
             new_cfg["brand"].pop(bkey, None)
         else:
-            if bkey in ("contact_url", "tutorial_url"):
+            if bkey in ("contact_url", "tutorial_url", "progress_btn_url"):
                 norm_u = _normalize_link(raw_val)
                 if not norm_u:
                     await edit_ui_message(

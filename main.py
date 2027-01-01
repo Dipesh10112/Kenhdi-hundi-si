@@ -1,4 +1,6 @@
 import os
+import sys
+import time
 import socket
 import asyncio
 import hashlib
@@ -43,16 +45,27 @@ from modules.scheduler import start_daily_schedulers
 from modules.ui_editor import load_and_apply_ui_config
 from upload_appxapis import sync_appxapis_to_db
 
-from flask import Flask
+from flask import Flask, jsonify
 
 
 # Flask web server (Render health check / keep-alive ping)
 app = Flask(__name__)
+_BOOT_TS = time.time()
+_LAST_TG_OK_TS = _BOOT_TS
+_TG_HEALTH_MAX_AGE_S = 660.0
+_IS_WATCHDOG_RESTART = os.environ.pop("WATCHDOG_RESTART", "").strip() == "1"
 
 
 @app.route("/")
 def home():
     return "Bot is Running 24/7!"
+
+
+@app.route("/health")
+def health():
+    age_s = max(0.0, time.time() - _LAST_TG_OK_TS)
+    ok = age_s <= _TG_HEALTH_MAX_AGE_S
+    return jsonify({"ok": ok, "last_tg_ok_age_s": round(age_s, 1)}), (200 if ok else 503)
 
 
 def run_flask():
@@ -82,7 +95,40 @@ async def keep_alive_ping():
                     LOGGER.warning(f"Keep-alive ping failed: {e}")
 
 
+async def pyrogram_watchdog(client):
+    """Lightweight Telegram health probe (skips calls when active; FloodWait-safe)."""
+    global _LAST_TG_OK_TS
+    fail_count = 0
+    while True:
+        await asyncio.sleep(180)
+        if time.time() - _LAST_TG_OK_TS < 180.0:
+            fail_count = 0
+            continue
+        try:
+            await asyncio.wait_for(client.get_me(), timeout=20)
+            _LAST_TG_OK_TS = time.time()
+            fail_count = 0
+        except asyncio.CancelledError:
+            raise
+        except FloodWait as fw:
+            # Server responded — connection is healthy; back off without restarting.
+            _LAST_TG_OK_TS = time.time()
+            fail_count = 0
+            wait_s = min(int(getattr(fw, "value", 30)) + 5, 300)
+            LOGGER.warning(f"[Watchdog] FloodWait {fw.value}s on get_me; backing off {wait_s}s")
+            await asyncio.sleep(wait_s)
+        except Exception as e:
+            fail_count += 1
+            LOGGER.warning(f"[Watchdog] Telegram probe failed ({fail_count}/3): {type(e).__name__}: {e}")
+            if fail_count >= 3 and (time.time() - _BOOT_TS) >= 300.0:
+                LOGGER.error("[Watchdog] Pyrogram unresponsive after 3 probes — restarting process safely")
+                os.environ["WATCHDOG_RESTART"] = "1"
+                os.execl(sys.executable, sys.executable, *sys.argv)
+
+
 async def debug_message(client, message):
+    global _LAST_TG_OK_TS
+    _LAST_TG_OK_TS = time.time()
     print(
         f"INCOMING MESSAGE: {message.text or message.caption or 'Non-text message'}",
         flush=True
@@ -127,7 +173,7 @@ def _install_pyrogram_reconnect_guard():
         try:
             # Small delay lets burst triggers (ping + recv + bad packet) coalesce.
             await asyncio.sleep(0.25)
-            await orig_restart(self)
+            await asyncio.wait_for(orig_restart(self), timeout=45)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -135,7 +181,7 @@ def _install_pyrogram_reconnect_guard():
             try:
                 await asyncio.sleep(1.0)
                 if not getattr(self, "is_started", None) or not self.is_started.is_set():
-                    await orig_restart(self)
+                    await asyncio.wait_for(orig_restart(self), timeout=45)
             except asyncio.CancelledError:
                 raise
             except Exception as e2:
@@ -184,7 +230,9 @@ async def _start_bot_with_rotation():
     except Exception as db_err:
         LOGGER.warning(f"Could not read saved bot session state: {db_err}")
 
-    use_saved = bool(saved_session) and 0 < prev_count < AUTH_KEY_ROTATE_EVERY
+    use_saved = bool(saved_session) and (
+        _IS_WATCHDOG_RESTART or (0 < prev_count < AUTH_KEY_ROTATE_EVERY)
+    )
     if use_saved:
         LOGGER.info(
             f"[BotSession] Reusing saved auth key (deploy {prev_count + 1}/{AUTH_KEY_ROTATE_EVERY})"
@@ -219,9 +267,12 @@ async def _start_bot_with_rotation():
 
     try:
         if used_saved:
-            new_count = prev_count + 1
-            await db_instance.save_bot_session_state(bot_key, saved_session, new_count)
-            LOGGER.info(f"[BotSession] Saved session reused (deploy {new_count}/{AUTH_KEY_ROTATE_EVERY})")
+            if _IS_WATCHDOG_RESTART:
+                LOGGER.info(f"[BotSession] Saved session reused after watchdog recovery (count kept at {prev_count}/{AUTH_KEY_ROTATE_EVERY})")
+            else:
+                new_count = prev_count + 1
+                await db_instance.save_bot_session_state(bot_key, saved_session, new_count)
+                LOGGER.info(f"[BotSession] Saved session reused (deploy {new_count}/{AUTH_KEY_ROTATE_EVERY})")
         else:
             exported = await client.export_session_string()
             if exported:
@@ -246,9 +297,11 @@ async def main():
         bot.add_handler(MessageHandler(debug_message, filters.private), group=99)
 
         bot_info = await bot.get_me()
+        global _LAST_TG_OK_TS
+        _LAST_TG_OK_TS = time.time()
         print(f"BOT STARTED: @{bot_info.username}", flush=True)
 
-        if getattr(Config, "ADMIN_ID", None):
+        if getattr(Config, "ADMIN_ID", None) and not _IS_WATCHDOG_RESTART:
             try:
                 await bot.send_message(
                     int(Config.ADMIN_ID),
@@ -275,6 +328,7 @@ async def main():
         except Exception as ui_err:
             LOGGER.warning(f"Failed to load saved UI config on startup: {ui_err}")
         tasks.append(asyncio.create_task(keep_alive_ping()))
+        tasks.append(asyncio.create_task(pyrogram_watchdog(bot)))
         tasks.append(asyncio.create_task(start_daily_schedulers(bot)))
         tasks.append(asyncio.create_task(sync_appxapis_to_db(db_instance.client)))
         print("KEEP-ALIVE & DAILY SCHEDULERS STARTED", flush=True)

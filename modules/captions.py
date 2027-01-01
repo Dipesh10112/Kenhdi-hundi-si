@@ -18,6 +18,9 @@ from logger import LOGGER
 from modules.thumbnails import _download_image_as_jpeg
 
 DEV_BRAND = "LEO UPLOADER"
+PROGRESS_BTN_TEXT = "📢 Join Channel"
+PROGRESS_BTN_URL = ""
+PROGRESS_BTN_STYLE: str | None = "primary"
 IST = pytz.timezone("Asia/Kolkata")
 USER_HANDLE_CACHE: dict[str, tuple[str, str]] = {}
 
@@ -543,6 +546,16 @@ def _format_scheduled_classes_summary_banner(
     )
 
 
+def get_progress_card_markup() -> KM | None:
+    """Return optional admin-configured URL button markup for live progress cards."""
+    url = _normalize_credit_url(PROGRESS_BTN_URL)
+    label = " ".join(str(PROGRESS_BTN_TEXT or "").split()).strip()[:48]
+    if not (url and label):
+        return None
+    style = PROGRESS_BTN_STYLE if PROGRESS_BTN_STYLE in {"primary", "success", "danger"} else None
+    return KM([[KB(label, url=url, style=style)]])
+
+
 async def send_progress_card(
     bot,
     chat_id,
@@ -551,12 +564,16 @@ async def send_progress_card(
     thread_id: int | None = None,
     media_state: dict | None = None,
     cache_dir: str | None = None,
+    reply_markup=None,
 ):
     """Send a progress/summary card with batch thumbnail photo when available, else plain text."""
     cid = int(chat_id)
     send_kwargs = {}
     if thread_id and int(thread_id) > 1:
         send_kwargs["message_thread_id"] = int(thread_id)
+    markup = reply_markup if reply_markup is not None else get_progress_card_markup()
+    if markup is not None:
+        send_kwargs["reply_markup"] = markup
 
     clean_photo = str(photo or "").strip()
     if clean_photo.lower() in {"", "no", "none", "null", "off", "__off__", "without", "auto", "__auto__", "autogen"}:
@@ -607,14 +624,16 @@ async def send_progress_card(
     return await bot.send_message(chat_id=cid, text=text, **send_kwargs)
 
 
-async def edit_progress_card(msg_obj, text: str, timeout: float = 10.0):
+async def edit_progress_card(msg_obj, text: str, timeout: float = 10.0, reply_markup=None):
     """Update either a photo-based progress card (edit_caption) or a text message (edit_text).
 
     Capped at 10s by default so a stalled Telegram edit never blocks the running upload.
     """
     if not msg_obj:
         return
+    markup = reply_markup if reply_markup is not None else get_progress_card_markup()
+    edit_kwargs = {"reply_markup": markup} if markup is not None else {}
     if getattr(msg_obj, "photo", None):
-        await asyncio.wait_for(msg_obj.edit_caption(text), timeout=timeout)
+        await asyncio.wait_for(msg_obj.edit_caption(text, **edit_kwargs), timeout=timeout)
     else:
-        await asyncio.wait_for(msg_obj.edit_text(text), timeout=timeout)
+        await asyncio.wait_for(msg_obj.edit_text(text, **edit_kwargs), timeout=timeout)
