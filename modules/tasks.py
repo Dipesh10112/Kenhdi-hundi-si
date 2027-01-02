@@ -20,7 +20,7 @@ import aiohttp
 from logger import LOGGER
 from config import Config
 from constant import msg
-from master.database import db_instance
+from master.database import db_instance, canonical_url_key
 from master import helper, logdb
 from modules.appx_master import (
     _get_shared_appx_session,
@@ -413,6 +413,24 @@ def _video_url_sig(url: str) -> str:
     return str(url or "").split("?", 1)[0].strip().lower()
 
 
+def _is_permanent_video_fail_reason(reason: str) -> bool:
+    """True when retrying the same dead/unauthorized/DRM URL will only repeat the same failure."""
+    low = str(reason or "").lower()
+    if not low:
+        return False
+    if "429" in low or "too many requests" in low or "rate limit" in low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "http 401", "http 403", "http 404", "http 410", "http 451",
+            "unauthorized", "forbidden", "not found", "gone",
+            "drm protected", "hls key missing", "hls manifest unavailable",
+            "only web-player wrapper", "empty video url",
+        )
+    )
+
+
 async def _refresh_video_url(url_data: dict) -> str:
     api_base = url_data.get("api_base", "")
     batch_id = url_data.get("batch_id", "")
@@ -605,6 +623,17 @@ async def process_single_item(
         primary_url = url.split("||")[0].strip() if url else ""
 
         is_bad, bad_reason = _is_broken_or_error_url(url)
+        log_cache_rescued = False
+        if is_bad and (use_log_cache or url_data.get("_force_log_forward")):
+            cached_log_id = await db_instance.get_msg_id(
+                url_data.get("_log_cache_url") or primary_url
+            )
+            if cached_log_id:
+                LOGGER.info(
+                    f"[Bad URL Log-Cache Rescue] {name} | forwarding log-group copy instead of failing broken URL"
+                )
+                is_bad = False
+                log_cache_rescued = True
         if is_bad:
             fail_reason = bad_reason
             if attempt <= max_retries:
@@ -632,7 +661,12 @@ async def process_single_item(
             )
             return False
 
-        if not force_reupload and await db_instance.is_file_uploaded(course_id, primary_url):
+        if (
+            not force_reupload
+            and not log_cache_rescued
+            and not url_data.get("_force_log_forward")
+            and await db_instance.is_file_uploaded(course_id, primary_url)
+        ):
             return True
 
         thumb_ids: list[int] = []
@@ -879,6 +913,29 @@ async def process_single_item(
                 failed_sig = _video_url_sig(primary_url)
                 same_url_fails = failed_url_counts.get(failed_sig, 0) + 1
                 failed_url_counts[failed_sig] = same_url_fails
+                if _is_permanent_video_fail_reason(fail_reason):
+                    if video_url_refresh_count < MAX_VIDEO_URL_REFRESHES:
+                        old_url_val = str(url_data.get("url", ""))
+                        refreshed = (await _refresh_video_url(url_data)) or ""
+                        video_url_refresh_count += 1
+                        if refreshed and refreshed != old_url_val:
+                            url_data["url"] = refreshed
+                            url_refreshed_once = True
+                            new_sig = _video_url_sig(refreshed.split("||")[0].strip())
+                            if new_sig and new_sig != failed_sig:
+                                failed_url_counts[new_sig] = 0
+                            LOGGER.info(
+                                f"[Permanent Fail -> Fresh URL] {name} | {fail_reason[:110]} | "
+                                f"refresh#{video_url_refresh_count} got different URL, retrying"
+                            )
+                            if progress_cb:
+                                await progress_cb("🔄 <b>Fresh URL mila — retrying download...</b>")
+                            continue
+                    LOGGER.warning(
+                        f"[Permanent Fail Fast-Skip] {name} | {fail_reason[:130]} | "
+                        f"no different URL available (refresh#{video_url_refresh_count}) -> skipping retries"
+                    )
+                    break
                 need_fresh_after_cooldown = (
                     same_url_fails >= 2
                     and same_url_cooldowns_done.get(failed_sig, 0) < 1
@@ -1215,9 +1272,11 @@ async def start_live_stream_batch(
     queue = asyncio.Queue(maxsize=2)
     stats = {
         "scanned": 0,
+        "failed": 0,
         "scan_done": False,
         "rate_limited": None,
         "stopped": False,
+        "_course_name": str(course_name or ""),
         "_subject_groups": subject_groups_data,
         "_default_chat_id": str(chat_id or "").strip(),
     }
@@ -1237,7 +1296,7 @@ async def start_live_stream_batch(
                 title_map: dict[tuple[str, str, str], str] = {}
                 for doc in all_up:
                     c_str = str(doc.get("chat_id") or "").strip()
-                    uk = str(doc.get("url_key") or "").strip()
+                    uk = canonical_url_key(str(doc.get("url_key") or "").strip())
                     tk = str(doc.get("title_key") or "").strip()
                     fid = int(doc.get("forum_id") or 0)
                     if not (c_str and uk):
@@ -1309,7 +1368,7 @@ async def start_live_stream_batch(
             f"📌 <b>File:</b> <code>{html.escape(str(live_state['title']))}</code>\n"
             f"{live_state['action']}"
             f"</blockquote>\n\n"
-            f"🎥 <code>{counters['video']}</code>  •  📄 <code>{counters['pdf']}</code>  •  ❌ <code>{counters['failed']}</code>"
+            f"🎥 <code>{counters['video']}</code>  •  📄 <code>{counters['pdf']}</code>  •  ❌ <code>{counters['failed'] + int(stats.get('failed') or 0)}</code>"
         )
 
     async def render_status_card(force: bool = False):
@@ -1363,6 +1422,7 @@ async def start_live_stream_batch(
                 selected_subjects=selected_subjects,
                 resolution=resolution,
                 subject_groups=subject_groups_data,
+                bot=bot,
             )
         except RateLimitError as rle:
             stats["rate_limited"] = str(rle)
@@ -1381,7 +1441,20 @@ async def start_live_stream_batch(
                     except Exception:
                         pass
         except Exception as e:
-            LOGGER.error(f"Producer stream error: {e}")
+            LOGGER.error(f"Producer stream error: {type(e).__name__}: {e}")
+            stats["failed"] = int(stats.get("failed", 0) or 0) + 1
+            try:
+                await _notify_failed_file(
+                    bot,
+                    course_id,
+                    "Batch scan/producer",
+                    reason=f"{type(e).__name__}: {e}",
+                    url_preview="",
+                    log_forum_id=log_forum_id,
+                    course_name=course_name,
+                )
+            except Exception as alert_err:
+                LOGGER.warning(f"Producer fail alert error: {alert_err}")
             await queue.put(None)
 
     async def _repost_bottom_card(old_msg, text: str, thread_id: int | None = None, target_chat_id=None):
@@ -1669,7 +1742,7 @@ async def start_live_stream_batch(
 
             topic_scope_id = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
             topic_scope_key = (item_chat_str, topic_scope_id)
-            clean_url_key = str(item.get("url", "")).split("||")[0].split("?")[0].strip()
+            clean_url_key = canonical_url_key(item.get("url", ""))
             item_title_key = _build_item_title_key(item.get("name", ""), item.get("type", "video"))
             next_seq_num = counters["processed"] + 1
             title_pair = (item_chat_str, topic_scope_id, item_title_key)
@@ -1714,11 +1787,25 @@ async def start_live_stream_batch(
                     and item.get("_needs_url_resolve")
                     and int(existing_up.get("forum_id") or 0) != topic_scope_id
                 ):
-                    LOGGER.info(
-                        f"[Scan Cache Topic Mismatch] Batch={course_id} | Chat={item_chat_id} | "
-                        f"cached_topic={int(existing_up.get('forum_id') or 0)} current_topic={topic_scope_id} "
-                        f"— resolving fresh URL instead of skipping"
+                    cached_log_url = str(existing_up.get("url_key") or clean_url_key or "")
+                    cached_log_msg = (
+                        await db_instance.get_msg_id(cached_log_url) if cached_log_url else None
                     )
+                    if cached_log_msg:
+                        item["_force_log_forward"] = True
+                        item["_log_cache_url"] = cached_log_url
+                        item.pop("_needs_url_resolve", None)
+                        LOGGER.info(
+                            f"[Scan Cache Topic Mismatch] Batch={course_id} | Chat={item_chat_id} | "
+                            f"cached_topic={int(existing_up.get('forum_id') or 0)} current_topic={topic_scope_id} "
+                            f"— log copy found, forwarding into current topic instead of re-downloading"
+                        )
+                    else:
+                        LOGGER.info(
+                            f"[Scan Cache Topic Mismatch] Batch={course_id} | Chat={item_chat_id} | "
+                            f"cached_topic={int(existing_up.get('forum_id') or 0)} current_topic={topic_scope_id} "
+                            f"— resolving fresh URL instead of skipping"
+                        )
                     existing_up = None
 
                 # Look for duplicates / same file in the same topic (by title_key or URL)
@@ -1939,7 +2026,22 @@ async def start_live_stream_batch(
                 stats["rate_limited"] = str(rle)
                 LOGGER.warning(f"[Consumer 429] Batch={course_id} paused: {rle}")
             except Exception as e:
-                LOGGER.error(f"Consumer item error: {e}")
+                LOGGER.error(f"Consumer item error: {type(e).__name__}: {e}")
+                counters["failed"] += 1
+                try:
+                    await _notify_failed_file(
+                        bot,
+                        course_id,
+                        item.get("name", "Untitled"),
+                        reason=f"Consumer error: {type(e).__name__}: {e}",
+                        url_preview=item.get("url", ""),
+                        log_forum_id=log_forum_id,
+                        course_name=course_name,
+                        subject_name=item.get("subjectName", ""),
+                        topic_name=item.get("topicName", ""),
+                    )
+                except Exception as alert_err:
+                    LOGGER.warning(f"Consumer fail alert error: {alert_err}")
             finally:
                 if turn_acquired and turn_id:
                     await _release_media_turn(turn_id)
@@ -2070,7 +2172,8 @@ async def start_live_stream_batch(
     elif user_stop_requested:
         await db_instance.save_batch_status(user_id, course_id, "stopped")
     elif not stats["rate_limited"]:
-        final_status = "partial_failed" if (counters["failed"] > 0 and not force_reupload) else "completed"
+        total_failed = counters["failed"] + int(stats.get("failed") or 0)
+        final_status = "partial_failed" if (total_failed > 0 and not force_reupload) else "completed"
         await db_instance.save_batch_status(user_id, course_id, final_status)
         topic_links = await _build_topic_links_for_batch(bot, course_id, chat_id) if chat_id else []
         if not scheduled:
@@ -2089,8 +2192,8 @@ async def start_live_stream_batch(
                     counters["pdf"],
                     counters["video"],
                 )
-                if counters["failed"] > 0 and not force_reupload:
-                    summary_msg += f"\n\n⚠️ <b>Skipped (after auto-retry):</b> <code>{counters['failed']}</code>"
+                if total_failed > 0 and not force_reupload:
+                    summary_msg += f"\n\n⚠️ <b>Skipped (after auto-retry):</b> <code>{total_failed}</code>"
                 await send_progress_card(
                     bot,
                     int(chat_id),

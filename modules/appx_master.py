@@ -41,7 +41,7 @@ from constant.buttom import KB, KM, edit_ui_message, send_ui_message
 from listener import ListenerCancelled, register_waiter, unregister_waiter
 from logger import LOGGER
 from master import helper
-from master.database import db_instance
+from master.database import db_instance, canonical_url_key
 from master.server import HttpxClient
 from modules.captions import (
     _build_item_title_key,
@@ -1255,7 +1255,7 @@ def extract_best_video_url(video_data: dict, preferred_resolution: str = "best")
                 out_u = dec
                 if top_dec_key and lower_dec.endswith((".m3u8", ".mpd")) and "*" not in dec:
                     out_u = f"{dec}*{top_dec_key}"
-                if "/uploadvideo" in lower_dec:
+                if _is_dead_legacy_url(dec):
                     legacy_links.append(out_u)
                 elif _is_drm_stream_url(dec):
                     (matched_drm if is_res_match else active_drm).append(out_u)
@@ -1311,11 +1311,28 @@ def _is_drm_stream_url(u: str) -> bool:
     )
 
 
+_DEAD_LEGACY_HOSTS = (
+    "migrationvideos.",
+    "vod.teachx.",
+    "vod.kaxa.",
+    "appxcontent.",
+    "temporarily-parked.",
+)
+
+
+def _is_dead_legacy_url(u: str) -> bool:
+    """True for old/dead upload paths or parked hosts that must never be preferred over live streams."""
+    lu = str(u or "").lower()
+    return "/uploadvideo" in lu or any(h in lu for h in _DEAD_LEGACY_HOSTS)
+
+
 def _cdn_host_rank(u: str) -> int:
     """Rank live Akamai/CloudFront/v2/v3/static-mgv mirrors ahead of dead/legacy hosts."""
     lu = u.lower()
     if _is_web_player_url(u):
         return 9
+    if _is_dead_legacy_url(u):
+        return 4
     if (
         "akamai.net.in" in lu
         or "cloudfront.net" in lu
@@ -1328,8 +1345,6 @@ def _cdn_host_rank(u: str) -> int:
         return 1
     if "transcoded-videos-legacy" in lu:
         return 3
-    if "migrationvideos." in lu or "vod.teachx." in lu or "vod.kaxa." in lu:
-        return 4
     if "transcoded-recordings.classx.co.in" in lu or "transcoded-videos.classx.co.in" in lu:
         return 2
     return 1
@@ -1337,8 +1352,7 @@ def _cdn_host_rank(u: str) -> int:
 
 def _has_active_non_drm(urls: list[str]) -> bool:
     return any(
-        "/uploadvideo" not in u.lower()
-        and "temporarily-parked." not in u.lower()
+        not _is_dead_legacy_url(u)
         and not _is_drm_stream_url(u)
         and not _is_web_player_url(u)
         for u in urls
@@ -1998,7 +2012,7 @@ async def resolve_single_video_url(
         collected_urls
         and not has_list_enc
         and (
-            any(h in first_low for h in ("migrationvideos.", "vod.teachx.", "vod.kaxa."))
+            any(h in first_low for h in ("migrationvideos.", "vod.teachx.", "vod.kaxa.", "appxcontent."))
             or (
                 "static-mgv." in first_low
                 and str(preferred_resolution or "best").lower().rstrip("p").strip().isdigit()
@@ -2210,18 +2224,18 @@ async def resolve_single_video_url(
         non_drm = sorted(
             [
                 u for u in collected_urls
-                if "/uploadvideo" not in u.lower() and not _is_drm_stream_url(u) and not _is_web_player_url(u)
+                if not _is_dead_legacy_url(u) and not _is_drm_stream_url(u) and not _is_web_player_url(u)
             ],
             key=_cdn_host_rank,
         )
         drm = sorted(
             [
                 u for u in collected_urls
-                if _is_drm_stream_url(u)
+                if _is_drm_stream_url(u) and not _is_dead_legacy_url(u)
             ],
             key=_cdn_host_rank,
         )
-        legacy = [u for u in collected_urls if "/uploadvideo" in u.lower()]
+        legacy = [u for u in collected_urls if _is_dead_legacy_url(u)]
         web_players = [u for u in collected_urls if _is_web_player_url(u)]
         final_list = (non_drm[:12] + drm[:12] + legacy[:4]) or web_players[:4]
         if (
@@ -2715,6 +2729,41 @@ def _group_items_by_subfolder(items: list) -> list[list]:
     return list(groups.values())
 
 
+async def _send_scan_fail_alert(
+    bot,
+    stats: dict,
+    batch_id,
+    name: str,
+    reason: str,
+    url_preview: str = "",
+    subject_name: str = "",
+    topic_name: str = "",
+):
+    """Count a scan/enqueue failure and report it to the ERROR LINKS topic (no silent skips)."""
+    if isinstance(stats, dict):
+        stats["failed"] = int(stats.get("failed", 0) or 0) + 1
+    clean_url = str(url_preview or "").split("|")[0].split("?")[0][:140]
+    LOGGER.error(
+        f"[Scan Item Failed] Batch={batch_id} | {name} | {reason} | URL={clean_url or 'N/A'}"
+    )
+    if bot is None:
+        return
+    try:
+        from modules.forum_topics import _notify_failed_file
+        await _notify_failed_file(
+            bot,
+            batch_id,
+            name,
+            reason=reason,
+            url_preview=url_preview,
+            course_name=str((stats or {}).get("_course_name") or ""),
+            subject_name=subject_name,
+            topic_name=topic_name,
+        )
+    except Exception as alert_err:
+        LOGGER.warning(f"[Scan Fail Alert] Could not send ERROR LINKS alert: {alert_err}")
+
+
 async def _enqueue_content_items(
     session,
     api_base,
@@ -2731,6 +2780,7 @@ async def _enqueue_content_items(
     primary_chapter_name: str = "",
     resolution: str = "best",
     chapter_thumb: str = "",
+    bot=None,
 ):
     clean_subject = " ".join(str(subject_name or "General").split())
     clean_chapter_trail = " ".join(str(chapter_trail or clean_subject).split())
@@ -2845,7 +2895,7 @@ async def _enqueue_content_items(
                 )
                 t_chat_str = str(raw_target_chat or stats.get("_default_chat_id", "")).strip()
                 if has_inline_video:
-                    inline_first = str(extract_best_video_url(item) or "").split("||")[0].split("?")[0].strip()
+                    inline_first = canonical_url_key(extract_best_video_url(item) or "")
                     if inline_first:
                         matched_url_key = uploaded_vmap.get("url", {}).get((t_chat_str, inline_first), "")
                 if not matched_url_key:
@@ -2913,6 +2963,28 @@ async def _enqueue_content_items(
                         "token": token,
                         "userid": userid,
                     })
+                else:
+                    await _send_scan_fail_alert(
+                        bot,
+                        stats,
+                        batch_id,
+                        title,
+                        "Video URL resolve failed (no playable URL returned)",
+                        url_preview=str(item.get("file_link") or item.get("download_link") or extract_best_video_url(item) or ""),
+                        subject_name=clean_subject,
+                        topic_name=item_trail,
+                    )
+        elif is_video:
+            await _send_scan_fail_alert(
+                bot,
+                stats,
+                batch_id,
+                title,
+                "Video item missing id/URL in app response",
+                url_preview="",
+                subject_name=clean_subject,
+                topic_name=item_trail,
+            )
 
         # --- 2. MULTI-PDF HANDLING (Queued AFTER Video) ---
         total_item_pdfs = len(valid_pdfs)
@@ -3047,7 +3119,14 @@ async def _enqueue_content_items(
                     })
 
 
-async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict, parent_id: str) -> list[dict]:
+async def _fetch_folder_entries(
+    session,
+    api_base: str,
+    batch_id,
+    headers: dict,
+    parent_id: str,
+    diagnostics: dict | None = None,
+) -> list[dict]:
     """Fetch folder items trying cached ClassX v3/v2/v1 endpoint first (with parent_id=0 fallback)."""
     pid_candidates = [str(parent_id)]
     if str(parent_id) == "-1":
@@ -3057,6 +3136,10 @@ async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict,
     cached = _WORKING_FOLDER_EP_CACHE.get(ckey)
     cached_ep_idx = cached[1] if cached else None
     ep_order = [cached_ep_idx] + [i for i in range(4) if i != cached_ep_idx] if cached_ep_idx in range(4) else list(range(4))
+    statuses: list[tuple[int, int]] = []
+    if diagnostics is not None:
+        diagnostics["statuses"] = statuses
+        diagnostics["found"] = False
 
     for pid in pid_candidates:
         endpoints = [
@@ -3066,10 +3149,25 @@ async def _fetch_folder_entries(session, api_base: str, batch_id, headers: dict,
             f"{api_base}/get/folder_contents?course_id={batch_id}&parent_id={pid}&start=-1",
         ]
         for ep_idx in ep_order:
-            res = await fetch(session, endpoints[ep_idx], headers)
+            try:
+                res = await fetch(session, endpoints[ep_idx], headers)
+            except RateLimitError:
+                raise
+            except Exception as fetch_err:
+                statuses.append((ep_idx, -1))
+                LOGGER.warning(
+                    f"[Folder Fetch Error] Batch={batch_id} parent={parent_id} ep{ep_idx}: {fetch_err}"
+                )
+                continue
+            st = int(_LAST_FETCH_STATUS.get() or 0)
+            statuses.append((ep_idx, st))
             entries = res.get("data", []) if isinstance(res, dict) else []
             if isinstance(entries, list) and entries:
                 _WORKING_FOLDER_EP_CACHE[ckey] = (pid, ep_idx)
+                if diagnostics is not None:
+                    diagnostics["found"] = True
+                    diagnostics["pid"] = pid
+                    diagnostics["ep_idx"] = ep_idx
                 return entries
     return []
 
@@ -3108,13 +3206,33 @@ async def _collect_folder_items_recursive(
     trail_prefix: str,
     stop_check=None,
     folder_thumb: str = "",
+    bot=None,
+    stats: dict | None = None,
+    _root_name: str = "",
 ) -> list[dict]:
     """Collect all items inside a chapter folder (merging LECTURES & CLASS PDF subfolders for pairing)."""
     if stop_check and stop_check():
         return []
 
-    entries = await _fetch_folder_entries(session, api_base, batch_id, headers, parent_id)
+    diag: dict = {}
+    entries = await _fetch_folder_entries(session, api_base, batch_id, headers, parent_id, diagnostics=diag)
     if not entries:
+        failed_statuses = [st for _, st in diag.get("statuses", []) if st not in (0, 200)]
+        label = trail_prefix or _root_name or str(parent_id)
+        LOGGER.warning(
+            f"[Folder Empty/Failed] Batch={batch_id} parent={parent_id} trail='{label}' "
+            f"statuses={diag.get('statuses', [])}"
+        )
+        if failed_statuses and stats is not None:
+            await _send_scan_fail_alert(
+                bot,
+                stats,
+                batch_id,
+                f"Folder: {label}",
+                f"Folder fetch failed (HTTP statuses: {failed_statuses[-4:]})",
+                subject_name=_root_name,
+                topic_name=trail_prefix,
+            )
         return []
 
     ordered_entries = _sort_bottom_to_top(entries)
@@ -3130,10 +3248,25 @@ async def _collect_folder_items_recursive(
             if fid:
                 next_trail = f"{trail_prefix} ▸ {fname}" if (trail_prefix and fname) else (fname or trail_prefix)
                 sub_thumb = extract_topic_thumbnail(entry) or folder_thumb
-                sub_items = await _collect_folder_items_recursive(
-                    session, api_base, batch_id, headers, fid, next_trail, stop_check, folder_thumb=sub_thumb
-                )
-                collected.extend(sub_items)
+                try:
+                    sub_items = await _collect_folder_items_recursive(
+                        session, api_base, batch_id, headers, fid, next_trail, stop_check,
+                        folder_thumb=sub_thumb, bot=bot, stats=stats, _root_name=_root_name,
+                    )
+                    collected.extend(sub_items)
+                except (RateLimitError, asyncio.CancelledError):
+                    raise
+                except Exception as sub_err:
+                    LOGGER.error(
+                        f"[Folder Crawl Error] Batch={batch_id} parent={fid} trail='{next_trail}': "
+                        f"{type(sub_err).__name__}: {sub_err}"
+                    )
+                    if stats is not None:
+                        await _send_scan_fail_alert(
+                            bot, stats, batch_id, f"Folder: {next_trail}",
+                            f"Subfolder crawl error: {type(sub_err).__name__}: {sub_err}",
+                            subject_name=_root_name, topic_name=trail_prefix,
+                        )
         else:
             if trail_prefix:
                 entry["_custom_trail"] = trail_prefix
@@ -3241,14 +3374,32 @@ async def _crawl_folder_tree(
     _active_path: list[str] | None = None,
     _parent_selected: bool = False,
     _root_sibling_keys: set[str] | None = None,
+    bot=None,
 ):
     """Crawls folder-based courses chapter-by-chapter and pairs LECTURES + CLASS PDF in exact app order."""
     if stop_check and stop_check():
         stats["stopped"] = True
         return
 
-    entries = await _fetch_folder_entries(session, api_base, batch_id, headers, parent_id)
+    diag: dict = {}
+    entries = await _fetch_folder_entries(session, api_base, batch_id, headers, parent_id, diagnostics=diag)
     if not entries:
+        failed_statuses = [st for _, st in diag.get("statuses", []) if st not in (0, 200)]
+        trail_label = FOLDER_PATH_SEP.join(p for p in folder_trail if p)
+        LOGGER.warning(
+            f"[Folder Empty/Failed] Batch={batch_id} parent={parent_id} root='{root_folder_name}' "
+            f"trail='{trail_label}' statuses={diag.get('statuses', [])}"
+        )
+        if failed_statuses:
+            await _send_scan_fail_alert(
+                bot,
+                stats,
+                batch_id,
+                f"Folder: {trail_label or root_folder_name or parent_id}",
+                f"Folder fetch failed (HTTP statuses: {failed_statuses[-4:]})",
+                subject_name=root_folder_name,
+                topic_name=trail_label,
+            )
         return
 
     ordered_entries = _sort_bottom_to_top(entries)
@@ -3318,23 +3469,37 @@ async def _crawl_folder_tree(
             sub_trail[0] if sub_trail else effective_file_root,
             root_sibling_keys=level_sibling_keys,
         )
-        await _enqueue_content_items(
-            session,
-            api_base,
-            batch_id,
-            headers,
-            matched_files,
-            effective_file_root,
-            caption_chapter,
-            token,
-            userid,
-            queue,
-            stats,
-            stop_check,
-            primary_chapter_name=primary_chap,
-            resolution=resolution,
-            chapter_thumb=folder_thumb,
-        )
+        try:
+            await _enqueue_content_items(
+                session,
+                api_base,
+                batch_id,
+                headers,
+                matched_files,
+                effective_file_root,
+                caption_chapter,
+                token,
+                userid,
+                queue,
+                stats,
+                stop_check,
+                primary_chapter_name=primary_chap,
+                resolution=resolution,
+                chapter_thumb=folder_thumb,
+                bot=bot,
+            )
+        except (RateLimitError, asyncio.CancelledError):
+            raise
+        except Exception as enq_err:
+            LOGGER.error(
+                f"[Enqueue Crash] Batch={batch_id} root='{effective_file_root}' "
+                f"chapter='{caption_chapter}': {type(enq_err).__name__}: {enq_err}"
+            )
+            await _send_scan_fail_alert(
+                bot, stats, batch_id, f"Folder: {caption_chapter}",
+                f"Enqueue error: {type(enq_err).__name__}: {enq_err}",
+                subject_name=effective_file_root, topic_name=caption_chapter,
+            )
 
     for folder in folders:
         if stop_check and stop_check():
@@ -3358,28 +3523,42 @@ async def _crawl_folder_tree(
                     legacy_home = bool(selected_norm and _norm_path_key(fname) in selected_norm)
                     next_selected = None if legacy_home else selected_subjects
                     LOGGER.info(f"[Folder Unwrap] Batch={batch_id} | Crawling inside '{fname}' ({len(child_folders)} subject folder(s))")
-                    await _crawl_folder_tree(
-                        session,
-                        api_base,
-                        batch_id,
-                        headers,
-                        fid,
-                        "",
-                        [],
-                        token,
-                        userid,
-                        queue,
-                        stats,
-                        stop_check,
-                        resolution=resolution,
-                        folder_thumb=cur_folder_thumb,
-                        selected_subjects=next_selected,
-                        subject_groups=subject_groups,
-                        _unwrap_depth=_unwrap_depth + 1,
-                        _wrapper_label=fname,
-                        _active_path=[],
-                        _parent_selected=(not next_selected),
-                    )
+                    try:
+                        await _crawl_folder_tree(
+                            session,
+                            api_base,
+                            batch_id,
+                            headers,
+                            fid,
+                            "",
+                            [],
+                            token,
+                            userid,
+                            queue,
+                            stats,
+                            stop_check,
+                            resolution=resolution,
+                            folder_thumb=cur_folder_thumb,
+                            selected_subjects=next_selected,
+                            subject_groups=subject_groups,
+                            _unwrap_depth=_unwrap_depth + 1,
+                            _wrapper_label=fname,
+                            _active_path=[],
+                            _parent_selected=(not next_selected),
+                            bot=bot,
+                        )
+                    except (RateLimitError, asyncio.CancelledError):
+                        raise
+                    except Exception as folder_err:
+                        LOGGER.error(
+                            f"[Folder Crawl Error] Batch={batch_id} wrapper='{fname}' ({fid}): "
+                            f"{type(folder_err).__name__}: {folder_err}"
+                        )
+                        await _send_scan_fail_alert(
+                            bot, stats, batch_id, f"Folder: {fname}",
+                            f"Folder crawl error: {type(folder_err).__name__}: {folder_err}",
+                            subject_name=fname,
+                        )
                     continue
 
             child_parts = [fname]
@@ -3388,28 +3567,42 @@ async def _crawl_folder_tree(
             desc_match = (not exact_or_anc) and _has_descendant_selection(child_key, selected_norm, sg_keys)
             if selected_norm and not exact_or_anc and not desc_match:
                 continue
-            await _crawl_folder_tree(
-                session,
-                api_base,
-                batch_id,
-                headers,
-                fid,
-                fname,
-                [],
-                token,
-                userid,
-                queue,
-                stats,
-                stop_check,
-                resolution=resolution,
-                folder_thumb=cur_folder_thumb,
-                selected_subjects=None if exact_or_anc else selected_subjects,
-                subject_groups=subject_groups,
-                _unwrap_depth=_unwrap_depth,
-                _active_path=child_parts,
-                _parent_selected=exact_or_anc,
-                _root_sibling_keys=level_sibling_keys,
-            )
+            try:
+                await _crawl_folder_tree(
+                    session,
+                    api_base,
+                    batch_id,
+                    headers,
+                    fid,
+                    fname,
+                    [],
+                    token,
+                    userid,
+                    queue,
+                    stats,
+                    stop_check,
+                    resolution=resolution,
+                    folder_thumb=cur_folder_thumb,
+                    selected_subjects=None if exact_or_anc else selected_subjects,
+                    subject_groups=subject_groups,
+                    _unwrap_depth=_unwrap_depth,
+                    _active_path=child_parts,
+                    _parent_selected=exact_or_anc,
+                    _root_sibling_keys=level_sibling_keys,
+                    bot=bot,
+                )
+            except (RateLimitError, asyncio.CancelledError):
+                raise
+            except Exception as folder_err:
+                LOGGER.error(
+                    f"[Folder Crawl Error] Batch={batch_id} folder='{fname}' ({fid}): "
+                    f"{type(folder_err).__name__}: {folder_err}"
+                )
+                await _send_scan_fail_alert(
+                    bot, stats, batch_id, f"Folder: {fname}",
+                    f"Folder crawl error: {type(folder_err).__name__}: {folder_err}",
+                    subject_name=root_folder_name or fname,
+                )
         else:
             child_parts = list(_active_path or [root_folder_name]) + [fname]
             child_key = _norm_path_key(_join_folder_path(*child_parts))
@@ -3418,28 +3611,43 @@ async def _crawl_folder_tree(
             if selected_norm and not exact_or_anc and not desc_match:
                 continue
             if desc_match:
-                await _crawl_folder_tree(
-                    session,
-                    api_base,
-                    batch_id,
-                    headers,
-                    fid,
-                    root_folder_name,
-                    list(folder_trail) + [fname],
-                    token,
-                    userid,
-                    queue,
-                    stats,
-                    stop_check,
-                    resolution=resolution,
-                    folder_thumb=cur_folder_thumb,
-                    selected_subjects=selected_subjects,
-                    subject_groups=subject_groups,
-                    _unwrap_depth=_unwrap_depth,
-                    _active_path=child_parts,
-                    _parent_selected=False,
-                    _root_sibling_keys=level_sibling_keys,
-                )
+                try:
+                    await _crawl_folder_tree(
+                        session,
+                        api_base,
+                        batch_id,
+                        headers,
+                        fid,
+                        root_folder_name,
+                        list(folder_trail) + [fname],
+                        token,
+                        userid,
+                        queue,
+                        stats,
+                        stop_check,
+                        resolution=resolution,
+                        folder_thumb=cur_folder_thumb,
+                        selected_subjects=selected_subjects,
+                        subject_groups=subject_groups,
+                        _unwrap_depth=_unwrap_depth,
+                        _active_path=child_parts,
+                        _parent_selected=False,
+                        _root_sibling_keys=level_sibling_keys,
+                        bot=bot,
+                    )
+                except (RateLimitError, asyncio.CancelledError):
+                    raise
+                except Exception as folder_err:
+                    trail = FOLDER_PATH_SEP.join(list(folder_trail) + [fname])
+                    LOGGER.error(
+                        f"[Folder Crawl Error] Batch={batch_id} folder='{trail}' ({fid}): "
+                        f"{type(folder_err).__name__}: {folder_err}"
+                    )
+                    await _send_scan_fail_alert(
+                        bot, stats, batch_id, f"Folder: {trail}",
+                        f"Folder crawl error: {type(folder_err).__name__}: {folder_err}",
+                        subject_name=root_folder_name, topic_name=trail,
+                    )
             else:
                 next_trail_parts = list(folder_trail) + [fname]
                 caption_chapter = FOLDER_PATH_SEP.join(next_trail_parts)
@@ -3448,26 +3656,41 @@ async def _crawl_folder_tree(
                     folder_trail[0] if folder_trail else fname,
                     root_sibling_keys=level_sibling_keys,
                 )
-                chapter_items = await _collect_folder_items_recursive(
-                    session, api_base, batch_id, headers, fid, caption_chapter, stop_check
-                )
-                if chapter_items:
-                    await _enqueue_content_items(
-                        session,
-                        api_base,
-                        batch_id,
-                        headers,
-                        chapter_items,
-                        root_folder_name,
-                        caption_chapter,
-                        token,
-                        userid,
-                        queue,
-                        stats,
-                        stop_check,
-                        primary_chapter_name=primary_chap,
-                        resolution=resolution,
-                        chapter_thumb=cur_folder_thumb,
+                try:
+                    chapter_items = await _collect_folder_items_recursive(
+                        session, api_base, batch_id, headers, fid, caption_chapter, stop_check,
+                        bot=bot, stats=stats, _root_name=root_folder_name,
+                    )
+                    if chapter_items:
+                        await _enqueue_content_items(
+                            session,
+                            api_base,
+                            batch_id,
+                            headers,
+                            chapter_items,
+                            root_folder_name,
+                            caption_chapter,
+                            token,
+                            userid,
+                            queue,
+                            stats,
+                            stop_check,
+                            primary_chapter_name=primary_chap,
+                            resolution=resolution,
+                            chapter_thumb=cur_folder_thumb,
+                            bot=bot,
+                        )
+                except (RateLimitError, asyncio.CancelledError):
+                    raise
+                except Exception as folder_err:
+                    LOGGER.error(
+                        f"[Folder Crawl Error] Batch={batch_id} folder='{caption_chapter}' ({fid}): "
+                        f"{type(folder_err).__name__}: {folder_err}"
+                    )
+                    await _send_scan_fail_alert(
+                        bot, stats, batch_id, f"Folder: {caption_chapter}",
+                        f"Folder crawl error: {type(folder_err).__name__}: {folder_err}",
+                        subject_name=root_folder_name, topic_name=caption_chapter,
                     )
 
 
@@ -3482,6 +3705,7 @@ async def stream_batch_apnaex_logic(
     selected_subjects=None,
     resolution: str = "best",
     subject_groups=None,
+    bot=None,
 ):
     headers = {
         "Client-Service": "Appx",
@@ -3520,6 +3744,7 @@ async def stream_batch_apnaex_logic(
                     resolution=resolution,
                     selected_subjects=selected_subjects,
                     subject_groups=subject_groups,
+                    bot=bot,
                 )
                 await _scan_course_level_quizzes(
                     session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects, subject_groups=subject_groups
@@ -3604,13 +3829,27 @@ async def stream_batch_apnaex_logic(
 
                         if merged_chapter_items:
                             base_trail = topic_name if (topic_name and topic_name.lower() != sn.lower()) else sn
-                            await _enqueue_content_items(
-                                session, api_base, batch_id, headers, merged_chapter_items,
-                                sn, base_trail, token, userid, queue, stats, stop_check,
-                                primary_chapter_name=smart_chap,
-                                resolution=resolution,
-                                chapter_thumb=chap_thumb,
-                            )
+                            try:
+                                await _enqueue_content_items(
+                                    session, api_base, batch_id, headers, merged_chapter_items,
+                                    sn, base_trail, token, userid, queue, stats, stop_check,
+                                    primary_chapter_name=smart_chap,
+                                    resolution=resolution,
+                                    chapter_thumb=chap_thumb,
+                                    bot=bot,
+                                )
+                            except (RateLimitError, asyncio.CancelledError):
+                                raise
+                            except Exception as enq_err:
+                                LOGGER.error(
+                                    f"[Enqueue Crash] Batch={batch_id} subject='{sn}' chapter='{topic_name}': "
+                                    f"{type(enq_err).__name__}: {enq_err}"
+                                )
+                                await _send_scan_fail_alert(
+                                    bot, stats, batch_id, f"Chapter: {topic_name or base_trail}",
+                                    f"Enqueue error: {type(enq_err).__name__}: {enq_err}",
+                                    subject_name=sn, topic_name=base_trail,
+                                )
                         else:
                             subtopics = []
 
@@ -3629,13 +3868,27 @@ async def stream_batch_apnaex_logic(
                                 it["_topic_id"] = topic_id
                                 it["_concept_id"] = ""
                         if items:
-                            await _enqueue_content_items(
-                                session, api_base, batch_id, headers, items,
-                                sn, clean_chapter_trail, token, userid, queue, stats, stop_check,
-                                primary_chapter_name=smart_chap,
-                                resolution=resolution,
-                                chapter_thumb=chap_thumb,
-                            )
+                            try:
+                                await _enqueue_content_items(
+                                    session, api_base, batch_id, headers, items,
+                                    sn, clean_chapter_trail, token, userid, queue, stats, stop_check,
+                                    primary_chapter_name=smart_chap,
+                                    resolution=resolution,
+                                    chapter_thumb=chap_thumb,
+                                    bot=bot,
+                                )
+                            except (RateLimitError, asyncio.CancelledError):
+                                raise
+                            except Exception as enq_err:
+                                LOGGER.error(
+                                    f"[Enqueue Crash] Batch={batch_id} subject='{sn}' topic='{topic_name}': "
+                                    f"{type(enq_err).__name__}: {enq_err}"
+                                )
+                                await _send_scan_fail_alert(
+                                    bot, stats, batch_id, f"Topic: {topic_name or clean_chapter_trail}",
+                                    f"Enqueue error: {type(enq_err).__name__}: {enq_err}",
+                                    subject_name=sn, topic_name=clean_chapter_trail,
+                                )
 
             await _scan_course_level_quizzes(
                 session, api_base, batch_id, headers, token, userid, queue, stats, stop_check, selected_subjects=selected_subjects, subject_groups=subject_groups

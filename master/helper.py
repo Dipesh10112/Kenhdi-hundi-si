@@ -28,6 +28,30 @@ from master.database import db_instance
 
 UTC = timezone.utc
 HAS_ARIA2 = bool(shutil.which("aria2c"))
+
+
+def _env_timeout_sec(name: str, default: float) -> float:
+    try:
+        val = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        val = float(default)
+    return val if val > 0 else float(default)
+
+
+# Overall per-command caps so a stalled CDN can never leave a download "in progress" forever.
+FFMPEG_CMD_TIMEOUT = _env_timeout_sec("FFMPEG_CMD_TIMEOUT_SEC", 1800.0)
+YTDLP_CMD_TIMEOUT = _env_timeout_sec("YTDLP_CMD_TIMEOUT_SEC", 3600.0)
+
+_PERMANENT_HTTP_ERROR_RE = re.compile(
+    r"(?:http(?:\s+error)?\s*|server returned\s*|status(?:\s+code)?\s*[:=]?\s*)(?:401|403|404|410|451)\b"
+    r"|(?:401|403)\s+forbidden|404\s+not\s+found|410\s+gone|451\s+unavailable",
+    re.I,
+)
+
+
+def _is_permanent_http_error_text(text: str) -> bool:
+    """True for dead/unauthorized CDN responses where retrying every codec/fallback is pointless."""
+    return bool(_PERMANENT_HTTP_ERROR_RE.search(str(text or "")))
 # Dedicated small pool for segment deobfuscation/AES: keeps the default executor
 # and the asyncio event loop free for Pyrogram heartbeats on low-CPU hosts.
 _HLS_DECRYPT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hls-dec")
@@ -117,7 +141,7 @@ def _looks_like_mp4(path: str) -> bool:
         return False
 
 
-async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
+async def _exec_ffmpeg_cmd(cmd: str, timeout: float | None = None) -> tuple[int, str]:
     """Run ffmpeg directly (no shell) so filter parens like N/(FRAME_RATE*TB) are not syntax errors."""
     try:
         args = shlex.split(cmd)
@@ -128,8 +152,20 @@ async def _exec_ffmpeg_cmd(cmd: str) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
+    limit = FFMPEG_CMD_TIMEOUT if timeout is None else timeout
     try:
-        _, stderr = await proc.communicate()
+        if limit and limit > 0:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=limit)
+        else:
+            _, stderr = await proc.communicate()
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return 124, f"ffmpeg timed out after {limit:.0f}s"
     except BaseException:
         if proc.returncode is None:
             try:
@@ -859,7 +895,21 @@ async def _run_fast_ytdlp(
     stop_ev = asyncio.Event()
     watcher = asyncio.create_task(_monitor_dir_growth(save_dir, video_name, time.time(), progress_cb, stop_ev))
     try:
-        _, stderr = await proc.communicate()
+        if YTDLP_CMD_TIMEOUT and YTDLP_CMD_TIMEOUT > 0:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=YTDLP_CMD_TIMEOUT)
+        else:
+            _, stderr = await proc.communicate()
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        LOGGER.warning(
+            f"[yt-dlp-16x] Timed out after {YTDLP_CMD_TIMEOUT:.0f}s for {video_name} -> aborting"
+        )
+        return None, f"yt-dlp timed out after {YTDLP_CMD_TIMEOUT:.0f}s"
     except BaseException:
         if proc.returncode is None:
             try:
@@ -1164,6 +1214,11 @@ async def _run_ffmpeg_hls(
                     os.remove(output_path)
             except Exception:
                 pass
+            if _is_permanent_http_error_text(tail) or "timed out after" in tail.lower():
+                LOGGER.warning(
+                    f"[ffmpeg-hls] Permanent HTTP/timeout error on '{label}' -> skipping remaining fallback attempts"
+                )
+                break
     finally:
         stop_event.set()
         if watcher is not None:
@@ -1755,7 +1810,13 @@ async def _prepare_hls_manifest(
                 return st, txt, hd_used
 
             st, manifest, active_headers = await _fetch_manifest(stream_url)
-            if st != 200 or "#EXTM3U" not in manifest:
+            if st != 200:
+                if st in (401, 403, 404, 410, 451):
+                    fatal_msg = f"HLS manifest unavailable (HTTP {st})"
+                    LOGGER.warning(f"[HLS Manifest Fast-Skip] {fatal_msg} -> {stream_url[:120]}")
+                    return None, [], fatal_msg
+                return None, [], ""
+            if "#EXTM3U" not in manifest:
                 return None, [], ""
 
             stream_q = urlparse(stream_url).query
@@ -2278,7 +2339,6 @@ async def _download_from_hits(
                         pass
             continue
 
-        hls_checked.append((cand, h_dict, h_str, ref))
         found, err = await _run_fast_ytdlp(
             cand,
             save_dir,
@@ -2299,6 +2359,12 @@ async def _download_from_hits(
             continue
         last_err = err
         LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {_flat(err)}")
+        if _is_permanent_http_error_text(err):
+            LOGGER.warning(
+                f"[Dead Candidate Fast-Skip] yt-dlp permanent HTTP error on {cand[:85]} -> skipping ffmpeg fallbacks"
+            )
+            continue
+        hls_checked.append((cand, h_dict, h_str, ref))
 
     if not is_yt:
         for cand, h_dict, h_str, ref in hls_checked[:4]:
@@ -2514,11 +2580,20 @@ async def download_video(
                 if not verified_hits:
                     _record_err(f"{probe_status} on {clean_url[:160]}", probe=True)
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
-                    # If blocked by non-404 (e.g. 403/timeout/TLS), still attempt mobile ffmpeg/yt-dlp on primary URL
-                    if "404" not in probe_status and not clean_url.split("?", 1)[0].lower().endswith(".mpd"):
+                    # Only fall back to mobile yt-dlp/ffmpeg on transient probe failures (timeout/TLS/5xx).
+                    # HTTP 401/403/404/410 means the CDN URL itself is dead/unauthorized: fast-skip it.
+                    probe_permanent = _is_permanent_http_error_text(str(probe_status))
+                    if (
+                        not probe_permanent
+                        and not clean_url.split("?", 1)[0].lower().endswith(".mpd")
+                    ):
                         m_dict, m_str, m_ref = header_profiles[-1]
                         verified_hits = [(clean_url, m_dict, m_str, m_ref)]
                     else:
+                        if probe_permanent:
+                            LOGGER.warning(
+                                f"[Dead URL Fast-Skip] permanent probe failure ({probe_status}) on {clean_url[:110]}"
+                            )
                         continue
 
             downloaded, err = await _download_from_hits(

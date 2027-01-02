@@ -26,6 +26,43 @@ def _parse_utc_iso(raw_val) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def canonical_url_key(url: str) -> str:
+    """Canonical media URL key: first '||' entry, no query/fragment, no '*key', no duplicate .m3u8."""
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    if "||" in s:
+        s = s.split("||", 1)[0].strip()
+    if "*" in s:
+        s = s.split("*", 1)[0].strip()
+    s = s.split("#", 1)[0].split("?", 1)[0].strip()
+    if not s:
+        return ""
+    while s.lower().endswith(".m3u8.m3u8"):
+        s = s[:-5]
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+        if "/" in rest:
+            host, path = rest.split("/", 1)
+            s = f"{scheme.lower()}://{host.lower()}/{path}"
+        else:
+            s = f"{scheme.lower()}://{rest.lower()}"
+    return s
+
+
+def canonical_url_query(url: str) -> dict | None:
+    """Mongo filter matching canonical key plus legacy keys (optional '*key' / duplicate '.m3u8')."""
+    canon = canonical_url_key(url)
+    if not canon:
+        return None
+    if canon.lower().endswith(".m3u8"):
+        stem = re.escape(canon[:-5])
+        pattern = rf"^{stem}(?:\.m3u8)+(?:\*.*)?$"
+    else:
+        pattern = rf"^{re.escape(canon)}(?:\*.*)?$"
+    return {"$regex": pattern, "$options": "i"}
+
+
 class Database:
     def __init__(self, uri: str, db_name: str = "GutsMediaDownloader"):
         self.client = AsyncIOMotorClient(uri)
@@ -1112,12 +1149,22 @@ class Database:
     # 6. UPLOADED FILES & LOG CACHE TRACKING
     # ==========================================
     async def get_uploaded_file(self, course_id, url: str) -> dict | None:
-        clean_u = str(url).split("?")[0].strip()
+        clean_u = canonical_url_key(url)
+        if not clean_u:
+            return None
         query_ids = (
             [course_id, int(course_id)] if str(course_id).isdigit() else [course_id]
         )
-        return await self.uploaded_files.find_one(
+        doc = await self.uploaded_files.find_one(
             {"course_id": {"$in": query_ids}, "url_key": clean_u}
+        )
+        if doc:
+            return doc
+        legacy_flt = canonical_url_query(url)
+        if not legacy_flt:
+            return None
+        return await self.uploaded_files.find_one(
+            {"course_id": {"$in": query_ids}, "url_key": legacy_flt}
         )
 
     async def get_batch_uploaded_files(self, course_id) -> list[dict]:
@@ -1143,7 +1190,7 @@ class Database:
         title_key: str = "",
         file_seq_id: int | None = None,
     ):
-        clean_u = str(url).split("?")[0].strip()
+        clean_u = canonical_url_key(url) or str(url).split("?")[0].strip()
         fid = int(forum_id) if (forum_id and int(forum_id) > 1) else 0
         cid_str = str(course_id).strip()
         query_ids = [cid_str, int(cid_str)] if cid_str.isdigit() else [course_id]
@@ -1163,6 +1210,12 @@ class Database:
         existing = await self.uploaded_files.find_one(
             {"course_id": {"$in": query_ids}, "url_key": clean_u}
         )
+        if not existing:
+            legacy_flt = canonical_url_query(url)
+            if legacy_flt:
+                existing = await self.uploaded_files.find_one(
+                    {"course_id": {"$in": query_ids}, "url_key": legacy_flt}
+                )
         if existing and "_id" in existing:
             await self.uploaded_files.update_one({"_id": existing["_id"]}, {"$set": set_doc})
         else:
@@ -1246,7 +1299,7 @@ class Database:
         return int(getattr(res, "deleted_count", 0) or 0)
 
     async def save_msg_id(self, url: str, msg_id: int, course_id=None):
-        clean_u = str(url).split("?")[0].strip()
+        clean_u = canonical_url_key(url) or str(url).split("?")[0].strip()
         update_doc = {"url_key": clean_u, "msg_id": int(msg_id)}
         if course_id is not None and str(course_id).strip():
             update_doc["course_id"] = str(course_id).strip()
@@ -1257,8 +1310,14 @@ class Database:
         )
 
     async def get_msg_id(self, url: str):
-        clean_u = str(url).split("?")[0].strip()
+        clean_u = canonical_url_key(url)
+        if not clean_u:
+            return None
         doc = await self.msg_logs.find_one({"url_key": clean_u})
+        if not doc:
+            legacy_flt = canonical_url_query(url)
+            if legacy_flt:
+                doc = await self.msg_logs.find_one({"url_key": legacy_flt})
         return doc.get("msg_id") if doc else None
 
     async def get_bot_session_state(self, bot_key: str) -> dict:
