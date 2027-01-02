@@ -2975,16 +2975,32 @@ async def _enqueue_content_items(
                         topic_name=item_trail,
                     )
         elif is_video:
-            await _send_scan_fail_alert(
-                bot,
-                stats,
-                batch_id,
-                title,
-                "Video item missing id/URL in app response",
-                url_preview="",
-                subject_name=clean_subject,
-                topic_name=item_trail,
+            # Upcoming/live classes can legitimately arrive without an id or playable URL yet.
+            live_hint = (
+                any(tag in material_type for tag in ("LIVE", "UPCOMING", "SCHEDULE"))
+                or item.get("is_live") in (1, True, "1", "true", "True")
+                or any(
+                    item.get(k) not in (None, "", 0, "0", "false", "False")
+                    for k in ("live_start_time", "start_time", "schedule_time", "live_status", "stream_start_time")
+                )
+                or ("live" in title.lower() and not video_id)
             )
+            if live_hint:
+                LOGGER.info(
+                    f"[Scan Skip Upcoming/Live] Batch={batch_id} '{title[:50]}' "
+                    f"(no URL/ID yet, material_type={material_type or 'N/A'})"
+                )
+            else:
+                await _send_scan_fail_alert(
+                    bot,
+                    stats,
+                    batch_id,
+                    title,
+                    "Video item missing id/URL in app response",
+                    url_preview="",
+                    subject_name=clean_subject,
+                    topic_name=item_trail,
+                )
 
         # --- 2. MULTI-PDF HANDLING (Queued AFTER Video) ---
         total_item_pdfs = len(valid_pdfs)
@@ -3140,6 +3156,7 @@ async def _fetch_folder_entries(
     if diagnostics is not None:
         diagnostics["statuses"] = statuses
         diagnostics["found"] = False
+        diagnostics["any_200"] = False
 
     for pid in pid_candidates:
         endpoints = [
@@ -3161,6 +3178,8 @@ async def _fetch_folder_entries(
                 continue
             st = int(_LAST_FETCH_STATUS.get() or 0)
             statuses.append((ep_idx, st))
+            if diagnostics is not None and st == 200:
+                diagnostics["any_200"] = True
             entries = res.get("data", []) if isinstance(res, dict) else []
             if isinstance(entries, list) and entries:
                 _WORKING_FOLDER_EP_CACHE[ckey] = (pid, ep_idx)
@@ -3223,7 +3242,9 @@ async def _collect_folder_items_recursive(
             f"[Folder Empty/Failed] Batch={batch_id} parent={parent_id} trail='{label}' "
             f"statuses={diag.get('statuses', [])}"
         )
-        if failed_statuses and stats is not None:
+        # An older endpoint returning 404 is normal when a fallback endpoint answered 200
+        # with an empty folder. Only alert when NO tried endpoint returned HTTP 200.
+        if failed_statuses and not diag.get("any_200") and stats is not None:
             await _send_scan_fail_alert(
                 bot,
                 stats,
@@ -3390,7 +3411,7 @@ async def _crawl_folder_tree(
             f"[Folder Empty/Failed] Batch={batch_id} parent={parent_id} root='{root_folder_name}' "
             f"trail='{trail_label}' statuses={diag.get('statuses', [])}"
         )
-        if failed_statuses:
+        if failed_statuses and not diag.get("any_200"):
             await _send_scan_fail_alert(
                 bot,
                 stats,

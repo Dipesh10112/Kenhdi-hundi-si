@@ -48,10 +48,26 @@ _PERMANENT_HTTP_ERROR_RE = re.compile(
     re.I,
 )
 
+_HARD_DEAD_HTTP_ERROR_RE = re.compile(
+    r"(?:http(?:\s+error)?\s*|server returned\s*|status(?:\s+code)?\s*[:=]?\s*)(?:404|410|451)\b"
+    r"|404\s+not\s+found|410\s+gone|451\s+unavailable",
+    re.I,
+)
+
 
 def _is_permanent_http_error_text(text: str) -> bool:
     """True for dead/unauthorized CDN responses where retrying every codec/fallback is pointless."""
     return bool(_PERMANENT_HTTP_ERROR_RE.search(str(text or "")))
+
+
+def _is_hard_dead_http_error_text(text: str) -> bool:
+    """True only for permanently missing media (404/410/451); 401/403 may be UA/TLS recoverable."""
+    return bool(_HARD_DEAD_HTTP_ERROR_RE.search(str(text or "")))
+
+
+def _is_cmd_timeout_text(text: str) -> bool:
+    low = str(text or "").lower()
+    return "yt-dlp timed out" in low or "ffmpeg timed out" in low or "timed out after" in low
 # Dedicated small pool for segment deobfuscation/AES: keeps the default executor
 # and the asyncio event loop free for Pyrogram heartbeats on low-CPU hosts.
 _HLS_DECRYPT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hls-dec")
@@ -1797,24 +1813,39 @@ async def _prepare_hls_manifest(
                 async with session.get(u, headers=headers, allow_redirects=True) as r:
                     return r.status, await r.text(errors="ignore")
 
-            async def _fetch_manifest(u: str) -> tuple[int, str, dict]:
+            async def _fetch_manifest(u: str) -> tuple[int, str, dict, bool]:
                 st, txt, hd_used = 0, "", active_headers
+                saw_non_permanent_failure = False
+                attempted = 0
                 for hd in profiles:
+                    attempted += 1
                     try:
                         st, txt = await _fetch_text(u, hd)
                     except Exception:
+                        saw_non_permanent_failure = True
                         continue
                     hd_used = hd
                     if st == 200 and "#EXTM3U" in txt:
-                        return st, txt, hd
-                return st, txt, hd_used
+                        return st, txt, hd, False
+                    if st not in (404, 410, 451):
+                        saw_non_permanent_failure = True
+                all_hard_dead = (
+                    attempted > 0
+                    and not saw_non_permanent_failure
+                    and st in (404, 410, 451)
+                )
+                return st, txt, hd_used, all_hard_dead
 
-            st, manifest, active_headers = await _fetch_manifest(stream_url)
+            st, manifest, active_headers, manifest_fatal = await _fetch_manifest(stream_url)
             if st != 200:
-                if st in (401, 403, 404, 410, 451):
+                if manifest_fatal:
                     fatal_msg = f"HLS manifest unavailable (HTTP {st})"
                     LOGGER.warning(f"[HLS Manifest Fast-Skip] {fatal_msg} -> {stream_url[:120]}")
                     return None, [], fatal_msg
+                if st in (401, 403):
+                    LOGGER.info(
+                        f"[HLS Manifest Auth Fallback] HTTP {st} -> letting yt-dlp/ffmpeg try alternate headers"
+                    )
                 return None, [], ""
             if "#EXTM3U" not in manifest:
                 return None, [], ""
@@ -1841,7 +1872,7 @@ async def _prepare_hls_manifest(
                 for variant_u in _parse_master_variants(
                     pl_text, pl_url, pl_q, resolution=resolution
                 )[:8]:
-                    vst, vtext, v_headers = await _fetch_manifest(variant_u)
+                    vst, vtext, v_headers, _ = await _fetch_manifest(variant_u)
                     if vst != 200 or "#EXTM3U" not in vtext:
                         continue
                     active_headers = v_headers
@@ -2359,9 +2390,9 @@ async def _download_from_hits(
             continue
         last_err = err
         LOGGER.warning(f"[yt-dlp-16x] Fallback triggered on {cand[:85]} -> {_flat(err)}")
-        if _is_permanent_http_error_text(err):
+        if _is_hard_dead_http_error_text(err) or _is_cmd_timeout_text(err):
             LOGGER.warning(
-                f"[Dead Candidate Fast-Skip] yt-dlp permanent HTTP error on {cand[:85]} -> skipping ffmpeg fallbacks"
+                f"[Dead Candidate Fast-Skip] yt-dlp hard-dead/timeout error on {cand[:85]} -> skipping ffmpeg fallback"
             )
             continue
         hls_checked.append((cand, h_dict, h_str, ref))
@@ -2544,6 +2575,11 @@ async def download_video(
                     _record_err(err)
                 else:
                     _record_err(f"{fast_status} on {c_url[:160]}", probe=True)
+                    # Only skip the main-loop retry for hard-dead URLs (404/410/451);
+                    # 401/403 may recover with the mobile header profile fallback.
+                    if not _is_hard_dead_http_error_text(str(fast_status)):
+                        attempted_fast_urls.discard(c_url)
+                        probed_sigs.discard(_url_dedup_sig(c_url))
 
         probed_candidates: set[str] = set(attempted_fast_urls)
 
@@ -2580,19 +2616,19 @@ async def download_video(
                 if not verified_hits:
                     _record_err(f"{probe_status} on {clean_url[:160]}", probe=True)
                     LOGGER.warning(f"[Skip Dead Candidate] {last_err} -> trying next fallback URL...")
-                    # Only fall back to mobile yt-dlp/ffmpeg on transient probe failures (timeout/TLS/5xx).
-                    # HTTP 401/403/404/410 means the CDN URL itself is dead/unauthorized: fast-skip it.
-                    probe_permanent = _is_permanent_http_error_text(str(probe_status))
+                    # Only fast-skip clearly dead URLs (404/410/451). 401/403 can be
+                    # UA/TLS-sensitive, so still try yt-dlp/ffmpeg with the mobile header profile.
+                    probe_hard_dead = _is_hard_dead_http_error_text(str(probe_status))
                     if (
-                        not probe_permanent
+                        not probe_hard_dead
                         and not clean_url.split("?", 1)[0].lower().endswith(".mpd")
                     ):
                         m_dict, m_str, m_ref = header_profiles[-1]
                         verified_hits = [(clean_url, m_dict, m_str, m_ref)]
                     else:
-                        if probe_permanent:
+                        if probe_hard_dead:
                             LOGGER.warning(
-                                f"[Dead URL Fast-Skip] permanent probe failure ({probe_status}) on {clean_url[:110]}"
+                                f"[Dead URL Fast-Skip] hard-dead probe failure ({probe_status}) on {clean_url[:110]}"
                             )
                         continue
 

@@ -11,6 +11,7 @@ import asyncio
 import html
 import inspect
 import os
+import re
 import shutil
 import time
 import uuid
@@ -413,6 +414,14 @@ def _video_url_sig(url: str) -> str:
     return str(url or "").split("?", 1)[0].strip().lower()
 
 
+_PERMANENT_HTTP_FAIL_RE = re.compile(
+    r"(?:http(?:\s+error)?|status(?:\s+code)?|server returned)\s*[:=]?\s*(?:401|403|404|410|451)\b"
+    r"|(?:401|403)\s+(?:unauthorized|forbidden)\b"
+    r"|\b(?:404\s+not\s+found|410\s+gone|451\s+unavailable)\b",
+    re.I,
+)
+
+
 def _is_permanent_video_fail_reason(reason: str) -> bool:
     """True when retrying the same dead/unauthorized/DRM URL will only repeat the same failure."""
     low = str(reason or "").lower()
@@ -420,11 +429,11 @@ def _is_permanent_video_fail_reason(reason: str) -> bool:
         return False
     if "429" in low or "too many requests" in low or "rate limit" in low:
         return False
+    if _PERMANENT_HTTP_FAIL_RE.search(low):
+        return True
     return any(
         tok in low
         for tok in (
-            "http 401", "http 403", "http 404", "http 410", "http 451",
-            "unauthorized", "forbidden", "not found", "gone",
             "drm protected", "hls key missing", "hls manifest unavailable",
             "only web-player wrapper", "empty video url",
         )
@@ -751,6 +760,32 @@ async def process_single_item(
                 target_thread_id,
                 is_pdf=(file_type in ("pdf", "quiz_html")),
             )
+        if (
+            not success
+            and file_type == "video"
+            and (url_data.get("_force_log_forward") or log_cache_rescued)
+            and not url_refreshed_once
+        ):
+            # Log-group copy is gone/deleted: never fall through with an unsigned/canonical
+            # URL that was only kept for cache lookup. Resolve a fresh playable URL first.
+            url_data.pop("_force_log_forward", None)
+            url_data.pop("_log_cache_url", None)
+            refreshed = (await _refresh_video_url(url_data)) or ""
+            url_refreshed_once = True
+            video_url_refresh_count += 1
+            if refreshed and refreshed != url_data.get("url", ""):
+                url_data["url"] = refreshed
+                url = refreshed
+                primary_url = refreshed.split("||")[0].strip()
+                LOGGER.info(
+                    f"[Log-Cache Miss -> Fresh URL] {name} | log copy unavailable, "
+                    f"resolved fresh URL before download"
+                )
+            else:
+                LOGGER.warning(
+                    f"[Log-Cache Miss] {name} | log copy unavailable; "
+                    f"URL refresh returned no different URL"
+                )
         if success:
             copied_mid = getattr(success, "id", None)
             if copied_mid:
@@ -2234,7 +2269,7 @@ async def start_live_stream_batch(
                         target_links = await _build_topic_links_for_batch(bot, course_id, target_cid_str)
                         summary_text = _format_scheduled_classes_summary_banner(
                             group_items,
-                            failed_count=counters["failed"] if target_cid_str == str(chat_id) else 0,
+                            failed_count=total_failed if target_cid_str == str(chat_id) else 0,
                             topic_links=target_links,
                         )
                         await bot.send_message(
@@ -2251,13 +2286,13 @@ async def start_live_stream_batch(
                                 )
                     except Exception as sum_err:
                         LOGGER.warning(f"Could not post scheduled summary banner to {target_cid_str}: {sum_err}")
-            elif counters["failed"] > 0:
+            elif total_failed > 0:
                 try:
                     await bot.send_message(
                         int(chat_id),
                         f"<blockquote><b>⚠️ SCHEDULED SYNC FINISHED WITH SKIPS</b></blockquote>\n\n"
                         f"<blockquote>📚 <b>Batch:</b> {html.escape(str(course_name))} (<code>{course_id}</code>)\n"
-                        f"🎥 <b>Videos:</b> <code>{counters['video']}</code> • 📄 <b>PDFs:</b> <code>{counters['pdf']}</code> • ❌ <b>Skipped:</b> <code>{counters['failed']}</code></blockquote>",
+                        f"🎥 <b>Videos:</b> <code>{counters['video']}</code> • 📄 <b>PDFs:</b> <code>{counters['pdf']}</code> • ❌ <b>Skipped:</b> <code>{total_failed}</code></blockquote>",
                     )
                 except Exception:
                     pass
@@ -2278,7 +2313,7 @@ async def start_live_stream_batch(
         "stopped": bool(stats.get("stopped")),
         "video": counters["video"],
         "pdf": counters["pdf"],
-        "failed": counters["failed"],
+        "failed": counters["failed"] + int(stats.get("failed") or 0),
     }
 
 
